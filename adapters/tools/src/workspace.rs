@@ -81,7 +81,7 @@ use crate::fsutil::{self, FileLock, LockKind};
 use crate::objects::{self, digest_of_hex, FailAfter, Item, Kind, Manifest, Objects};
 use crate::path::{self, Access};
 pub use crate::retention::GcReport;
-use crate::retention::{self, valid_root_key, NO_ROOT, ROOTS_DIR, ROOT_FILE};
+use crate::retention::{self, valid_root_key, NO_ROOT, OPENING_DIR, ROOTS_DIR, ROOT_FILE};
 use crate::vdiff::{self, Node, Tree};
 
 /// How a disposable workspace gets git data.
@@ -1410,7 +1410,7 @@ impl Shared {
         run: &RunId,
         id: &WorkspaceId,
     ) -> Result<Arc<Opening>, ErrorObject> {
-        let dir = self.run_dir(run).join("opening");
+        let dir = self.run_dir(run).join(OPENING_DIR);
         let name = fsutil::encode_name(id.as_str());
         let lock = fsutil::lock_soon(|| try_lock_in(&dir, &name))
             .await
@@ -1691,10 +1691,10 @@ impl Drop for Opening {
     fn drop(&mut self) {
         let run_dir = self.shared.run_dir(&self.run);
         let file = run_dir
-            .join("opening")
+            .join(OPENING_DIR)
             .join(fsutil::encode_name(self.id.as_str()));
-        // When the run was released meanwhile, what was placed went with it, and so did the lock
-        // file: what is there now belongs to another open.
+        // A release waits for this. When somebody else took the run's directory away, the lock file
+        // went with it: what is there now belongs to another open.
         if !*self.unfinished.get_mut() || !self.lock.is_at(&file) {
             return;
         }
@@ -1955,7 +1955,9 @@ impl DirWorkspaces {
     /// removed. The root of a `local` workspace is never touched. The objects and manifests the
     /// run used stay in their partition until [`collect_garbage`](Self::collect_garbage) finds
     /// no other run using them. Releasing a released run succeeds. `Ok(true)` when the run had a
-    /// directory here, `Ok(false)` when there was nothing to release.
+    /// directory here, `Ok(false)` when there was nothing to release. While an open of one of its
+    /// workspaces is still at work, also one that was given up, the run is not released: the
+    /// error's kind is `WouldBlock`, and a later call succeeds.
     pub fn remove_run(&self, run: &RunId) -> io::Result<bool> {
         lock(&self.shared.open).retain(|(owner, _), _| owner != run.as_str());
         let released = retention::release(
@@ -2554,7 +2556,7 @@ impl WorkspaceProvider for DirWorkspaces {
         let here = tokio::task::spawn_blocking(move || provider.remove_run(&run))
             .await
             .map_err(|error| errors::internal(format!("releasing a run failed: {error}")))?
-            .map_err(io_error("releasing a run"))?;
+            .map_err(not_locked("releasing a run"))?;
         Ok(released || here)
     }
 }

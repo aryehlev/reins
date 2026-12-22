@@ -28,7 +28,7 @@ use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{RunStatus, ToolSpec};
 use reins_protocol::config::RunConfig;
 use reins_protocol::controller::{Action, ControllerEvent};
-use reins_protocol::host::{InputResponse, ResolveResponse};
+use reins_protocol::host::{InputResponse, ResolveResponse, StartParams};
 use reins_protocol::ident::{EffectId, RunId};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
@@ -148,6 +148,8 @@ enum Creation {
     Refused,
     /// The run is created, and the caller is told that the store is unavailable.
     Unknown,
+    /// The store has a defect: it panics, and the run is not created.
+    Broken,
 }
 
 /// A view of a store: that of one engine, which can lose sight of it.
@@ -201,6 +203,7 @@ impl Store for View {
                 self.inner.create(commit).await?;
                 Err(lost())
             }
+            Some(Creation::Broken) => panic!("a defect"),
         }
     }
 
@@ -299,6 +302,8 @@ struct Shared {
     patience: Duration,
     opens: Gates,
     failures: Arc<Mutex<HashMap<String, VecDeque<ErrorObject>>>>,
+    /// How long an open takes that fails: it waits for a lock, say.
+    failing: Duration,
     /// The workspaces of this run have a defect: opening one panics.
     broken: Option<&'static str>,
     log: Arc<Mutex<Vec<String>>>,
@@ -312,6 +317,7 @@ impl Shared {
             patience: Duration::from_secs(30),
             opens: Gates::default(),
             failures: Arc::default(),
+            failing: Duration::ZERO,
             broken: None,
             log: Arc::default(),
         }
@@ -354,6 +360,7 @@ impl WorkspaceProvider for Shared {
             next.and_then(VecDeque::pop_front)
         };
         if let Some(error) = failure {
+            tokio::time::sleep(self.failing).await;
             return Err(error);
         }
         if !request.reopen {
@@ -579,10 +586,13 @@ fn family_config(controller: &str, slots: u64) -> RunConfig {
 }
 
 async fn start_family(engine: &Engine, run: &str, controller: &str, slots: u64) -> RunId {
-    let workspace = Some(shout_workspace(&all_grants()));
-    let config = family_config(controller, slots);
-    let params = start_params(run, json!({}), workspace, config);
+    let params = family_params(run, controller, slots);
     engine.start(params).await.unwrap().run
+}
+
+fn family_params(run: &str, controller: &str, slots: u64) -> StartParams {
+    let workspace = Some(shout_workspace(&all_grants()));
+    start_params(run, json!({}), workspace, family_config(controller, slots))
 }
 
 /// Wait until `condition` holds.
@@ -699,7 +709,7 @@ async fn a_start_does_not_wait_for_a_claim_forever() {
 // Failed starts
 
 /// A start that fails after its workspace was opened releases it, before another start can have
-/// the run; one that fails before that has nothing to release.
+/// the run, also when it panics; one that fails before that has nothing to release.
 #[tokio::test]
 async fn a_failed_start_releases_the_workspace_it_opened() {
     let harness = Harness::new();
@@ -719,14 +729,22 @@ async fn a_failed_start_releases_the_workspace_it_opened() {
     start_patching(&engine, "r").await.unwrap_err();
     assert_eq!(workspaces.log(), ["open r, claimed"]);
 
-    *view.creation.lock().unwrap() = Some(Creation::Refused);
-    start_patching(&engine, "r").await.unwrap_err();
-    assert_eq!(
-        workspaces.log()[1..],
-        ["open r, claimed", "release r, claimed"]
-    );
-    assert_eq!(file(&harness, &run_id("r"), "shout.py").await, None);
-    workers.closed().await;
+    for (creation, refused) in [
+        (Creation::Refused, "the answer was lost"),
+        (Creation::Broken, "panicked: a defect"),
+    ] {
+        let before = workspaces.log().len();
+        *view.creation.lock().unwrap() = Some(creation);
+        let error = start_patching(&engine, "r").await.unwrap_err();
+        assert_eq!(code(&error), "internal", "{error}");
+        assert!(error.to_string().ends_with(refused), "{error}");
+        assert_eq!(
+            workspaces.log()[before..],
+            ["open r, claimed", "release r, claimed"]
+        );
+        assert_eq!(file(&harness, &run_id("r"), "shout.py").await, None);
+        workers.closed().await;
+    }
 
     let run = start_patching(&engine, "r").await.unwrap();
     assert_eq!(ended(&engine, &run).await.status, RunStatus::Completed);
@@ -980,6 +998,49 @@ async fn a_child_that_keeps_failing_does_not_keep_the_others_waiting() {
     let tries = log.iter().filter(|line| line.contains("p/0/a")).count();
     assert!((1..50).contains(&tries), "{tries}");
     shut_down(&engine).await;
+}
+
+/// The pauses grow also when each open takes longer than the longest of them, as one that waits for
+/// a lock does. And a child that can be opened has its turn before those that failed, although
+/// there are more of these than places.
+#[tokio::test(start_paused = true)]
+async fn children_that_are_slow_to_fail_rest_like_any_and_let_others_pass() {
+    for places in [1, 64] {
+        let harness = Harness::new();
+        let workspaces = Shared {
+            failing: Duration::from_millis(5_100),
+            ..Shared::over(&harness)
+        };
+        for run in ["p/0/a", "p/0/b"] {
+            for _ in 0..1_000 {
+                workspaces.fail(run, passing("locked"));
+            }
+        }
+        let children = json!([
+            {"key": "a", "controller": "thinker", "input": 0},
+            {"key": "b", "controller": "thinker", "input": 1},
+            {"key": "c", "controller": "thinker", "input": 2}
+        ]);
+        let engine = family(&harness, &Thinker::default())
+            .watch_ms(250)
+            .controller("parent", controller(parent(children)))
+            .workspaces(Arc::new(workspaces.clone()))
+            .children(ChildSettings::default().with_engine_active(places))
+            .build()
+            .unwrap();
+        start_family(&engine, "p", "parent", 3).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let child = engine.result(&run_id("p/0/c"), None).await.unwrap();
+        assert_eq!(child.status, RunStatus::Completed, "{places}");
+        if places > 1 {
+            // An open and a pause take a little more than 10 s together.
+            let before = workspaces.log().len();
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            let tries = workspaces.log().len() - before;
+            assert!((100..130).contains(&tries), "{tries}");
+        }
+        shut_down(&engine).await;
+    }
 }
 
 /// A child that is cancelled while it is opened is let go at the next renewal of its lease: its
@@ -1571,10 +1632,9 @@ async fn a_panic_while_a_run_is_opened_leaves_nothing_open() {
         workers.closed().await;
 
         let (engine, workers) = build(Some("never"));
-        let starting = tokio::spawn(async move {
-            start_family(&engine, "never", "thinker", 1).await;
-        });
-        assert!(starting.await.unwrap_err().is_panic());
+        let starting = engine.start(family_params("never", "thinker", 1));
+        let error = starting.await.unwrap_err();
+        assert_eq!(code(&error), "internal", "{error}");
         workers.closed().await;
 
         let decision = thinker.gates.at("r");
@@ -2190,5 +2250,106 @@ async fn an_engine_that_was_shut_down_changes_no_run() {
         assert!(error.to_string().contains("shut down"), "{error}");
     }
     assert_eq!(harness.store.head(&run).await.unwrap(), before);
+    harness.check.assert_clean();
+}
+
+/// A cancel that is at work when its engine shuts down has ended when the shutdown returns, or
+/// changes nothing any more: it does not cancel the run under the engine that has it next.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_meets_the_shutdown_ends_with_it() {
+    let harness = Harness::new();
+    let thinker = Thinker::default();
+    let next = family(&harness, &thinker).build().unwrap();
+    for (run, active) in [("stored", false), ("active", true)] {
+        // It waits for the workspace of the run, for its partial result, or for a signal that is
+        // being committed.
+        let view = View::of(&harness);
+        let workspaces = Shared::over(&harness);
+        let old = family(&harness, &thinker)
+            .store(view.clone())
+            .workspaces(Arc::new(workspaces.clone()))
+            .build();
+        let old = Arc::new(old.unwrap());
+        let decision = thinker.gates.at(run);
+        let first = family(&harness, &thinker).build().unwrap();
+        let id = start_family(if active { &old } else { &first }, run, "thinker", 1).await;
+        decision.reached().await;
+        shut_down(&first).await;
+        let opens = workspaces.opens.at(run);
+        let commits = view.commits.at(run);
+        let signalling = active.then(|| {
+            let (old, id) = (old.clone(), id.clone());
+            tokio::spawn(async move { old.signal(&id, json!("hi")).await })
+        });
+        if active {
+            commits.reached().await;
+        }
+        let cancelling = tokio::spawn({
+            let (old, id) = (old.clone(), id.clone());
+            async move { old.cancel(&id, None).await }
+        });
+        if !active {
+            opens.reached().await;
+        }
+        tokio::time::sleep(MOMENT).await;
+        let stopping = tokio::spawn({
+            let old = old.clone();
+            async move { shut_down(&old).await }
+        });
+        tokio::time::sleep(MOMENT).await;
+        commits.open();
+        if let Some(signalling) = signalling {
+            let _ = signalling.await.unwrap();
+        }
+        stopping.await.unwrap();
+
+        next.resume(&id).await.unwrap();
+        decision.reached_by(2).await;
+        opens.open();
+        let error = cancelling.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("shut down"), "{error}");
+        let head = harness.store.head(&id).await.unwrap().unwrap();
+        assert_eq!(head.status, Some(RunStatus::Running), "{run}");
+        decision.open();
+        assert_eq!(ended(&next, &id).await.status, RunStatus::Completed);
+    }
+    harness.check.assert_clean();
+}
+
+/// A shutdown that meets a cancel in its commit waits for it: dropped there, it would be said to
+/// have failed, and the run might be cancelled all the same.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_waits_for_the_commit_of_a_cancel() {
+    let harness = Harness::new();
+    let thinker = Thinker::default();
+    let decision = thinker.gates.at("r");
+    let first = family(&harness, &thinker).build().unwrap();
+    let run = start_family(&first, "r", "thinker", 1).await;
+    decision.reached().await;
+    shut_down(&first).await;
+
+    let view = View::of(&harness);
+    let engine = family(&harness, &thinker).store(view.clone()).build();
+    let engine = Arc::new(engine.unwrap());
+    let commits = view.commits.at("r");
+    let cancelling = tokio::spawn({
+        let (engine, run) = (engine.clone(), run.clone());
+        async move { engine.cancel(&run, None).await }
+    });
+    commits.reached().await;
+    let stopping = tokio::spawn({
+        let engine = engine.clone();
+        async move { shut_down(&engine).await }
+    });
+    tokio::time::sleep(MOMENT).await;
+    assert!(!stopping.is_finished());
+    commits.open();
+    stopping.await.unwrap();
+    let head = harness.store.head(&run).await.unwrap().unwrap();
+    assert_eq!(head.status, Some(RunStatus::Cancelled));
+    assert_eq!(
+        cancelling.await.unwrap().unwrap().status,
+        RunStatus::Cancelled
+    );
     harness.check.assert_clean();
 }

@@ -3,7 +3,8 @@
 //!
 //! * **Release.** A run's directory is renamed into `<state>/trash` (atomic, both directories
 //!   flushed), then removed. A removal a crash interrupted is finished by the next start of a
-//!   provider or the next collection, which empty the trash first.
+//!   provider or the next collection, which empty the trash first. A run with an open still at
+//!   work is not released yet.
 //! * **Collection.** First, holding no lock, it reads every use marker of every run
 //!   (`<state>/runs/*/revisions/*.json`) once. A marker is named by its revision, and a revision
 //!   identifier is the digest of its content, so a marker of a given name always names the same
@@ -39,6 +40,9 @@ pub(crate) const CLAIMS_DIR: &str = "claims";
 
 /// The directory of a state directory that released runs pass through.
 pub(crate) const TRASH_DIR: &str = "trash";
+
+/// The directory of a run's directory that holds the lock files of its workspaces' opens.
+pub(crate) const OPENING_DIR: &str = "opening";
 
 /// The file of a run's directory that names the partition of its first workspace.
 pub(crate) const ROOT_FILE: &str = "root";
@@ -95,14 +99,41 @@ pub(crate) fn empty_trash(state: &Path) -> usize {
     removed
 }
 
+/// Fail with `WouldBlock` while an open is at work below `dir`, the directory of a run. One that
+/// nobody waits for any more goes on to the end of its step (a copy, a scan), and what it writes
+/// after the run's directory is gone would come back under the run's name, with nobody to remove
+/// it. The locks are only tried, not kept: a run can have more workspaces than a process may have
+/// files open, and who releases a run opens none of it at the same time.
+fn check_opens_ended(dir: &Path) -> io::Result<()> {
+    let files = match fs::read_dir(dir.join(OPENING_DIR)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    for file in files {
+        match fsutil::try_lock_file(&file?.path(), LockKind::Exclusive) {
+            Ok(Some(_ended)) => {}
+            Ok(None) => {
+                let reason = "a workspace of it is still being opened";
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
+            }
+            // Somebody else released the run meanwhile.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Move the directory `dir` of a run into the trash, then remove it. `Ok(true)` when it was
-/// moved, `Ok(false)` when there is no such directory (nothing to release).
+/// moved, `Ok(false)` when there is no such directory (nothing to release); `WouldBlock` while
+/// an open is at work there.
 pub(crate) fn release(state: &Path, dir: &Path, hook: Option<&FailAfter>) -> io::Result<bool> {
     match fs::symlink_metadata(dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
         Ok(_) => {}
     }
+    check_opens_ended(dir)?;
     let trash = state.join(TRASH_DIR);
     fsutil::create_dirs(&trash)?;
     // Named apart from the run: an encoded run identifier can fill a whole file name.

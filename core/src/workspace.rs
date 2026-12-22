@@ -492,10 +492,11 @@ pub trait WorkspaceProvider: Send + Sync {
     /// (section 10.3, revision 1.4). The engine also calls it, under the [claim](Self::claim) of
     /// the run, when a `start` failed after its workspace was opened and the store has no such
     /// run. It never changes the run's result, events or artifacts, and releasing a released run
-    /// succeeds. `Ok(true)` when the provider held something of
-    /// the run and let it go, `Ok(false)` when there was nothing to release (a repeat, or a run
-    /// without workspaces here), so that a sweeper counts and reports only real work. The
-    /// default keeps everything and returns `Ok(false)`.
+    /// succeeds. `Ok(true)` when the provider held something of the run and let it go, `Ok(false)`
+    /// when there was nothing to release (a repeat, or a run without workspaces here), so that a
+    /// sweeper counts and reports only real work. A provider may refuse with a `retryable` error
+    /// while an open that was given up is still at work on the run. The default keeps everything
+    /// and returns `Ok(false)`.
     async fn release_run(&self, _run: &RunId) -> Result<bool, ErrorObject> {
         Ok(false)
     }

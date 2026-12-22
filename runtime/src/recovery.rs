@@ -8,15 +8,17 @@
 //! that lease lapses (plus [`RETRY_MARGIN_MS`]), reads the head again, and then tries once more:
 //!
 //! * the same owner with a later expiry: the owner is alive and renewing, so the run is left to it;
-//! * another owner: another process took the run, so it is left to that process;
-//! * otherwise (no lease, or the same lease, now expired): `resume`.
+//! * otherwise (no lease, the same lease, now expired, or that of another owner): `resume`. When
+//!   another process has the run by then, its lease is noted and waited for in turn: that process
+//!   may only be trying the run, as this one does, and give it up because it lacks something.
 //!
 //! A run that fails with a retryable error (its workspace is locked by a process that hangs, say, or
 //! the store does not answer) is tried again with growing pauses, for [`AGAIN_FOR_MS`] at most;
 //! nobody else would. So is one whose lease is gone already when it is to be noted: its owner gave
 //! it up during the first pass, as the old runtime of a rolling restart does. A run that fails for
 //! good stays in the store as it is, and the log says why. Each run has pauses of its own, so that
-//! none holds up another.
+//! none holds up another, but at most [`AT_ONCE`] runs are tried at a time: leases that were renewed
+//! together lapse together, and the workers of all those runs would start at once.
 //!
 //! The work is bounded by the runs that were active at startup, in one task that stops with the
 //! process.
@@ -37,6 +39,7 @@ use reins_core::Engine;
 use reins_protocol::ident::RunId;
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 use crate::log::Log;
 
@@ -49,6 +52,10 @@ pub(crate) const RETRY_MARGIN_MS: u64 = DEFAULT_WATCH_MS;
 const AGAIN_FIRST_MS: u64 = 1_000;
 const AGAIN_MAX_MS: u64 = 60_000;
 const AGAIN_FOR_MS: u64 = 600_000;
+
+/// How many runs are tried again at a time: as many as the engine recovers at a time in the first
+/// pass.
+const AT_ONCE: usize = 8;
 
 /// Recover the runs of the store at startup, then try those again that another process held, when
 /// their leases lapse, and those that failed for a passing reason. Returns when that is done.
@@ -72,6 +79,7 @@ pub(crate) async fn recover(
         }
     };
     let mut recovered = 0;
+    let turns = Semaphore::new(AT_ONCE);
     let mut waiting: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
     for (run, outcome) in outcomes {
         match outcome {
@@ -83,6 +91,7 @@ pub(crate) async fn recover(
                     store: store.as_ref(),
                     clock: clock.as_ref(),
                     log: &log,
+                    turns: &turns,
                     run,
                 };
                 waiting.push(Box::pin(later.recover(error.into_object())));
@@ -136,6 +145,8 @@ struct Later<'a> {
     store: &'a dyn Store,
     clock: &'a dyn Clock,
     log: &'a Log,
+    /// The turns of all these runs. One is taken for a try, not for the pauses.
+    turns: &'a Semaphore,
     run: RunId,
 }
 
@@ -177,7 +188,10 @@ impl Later<'_> {
                     }
                 }
             }
-            match self.engine.resume(run).await {
+            let turn = self.turns.acquire().await;
+            let tried = self.engine.resume(run).await;
+            drop(turn);
+            match tried {
                 Ok(snapshot) => {
                     if !snapshot.status.is_final() {
                         log.say(format_args!("recovered the run {run} at another try"));
@@ -198,21 +212,17 @@ impl Later<'_> {
     }
 
     /// Wait until `lease` lapses, and return whether the run is to be tried then: not when its
-    /// owner renews it, nor when another process took the run. A store that does not answer says
-    /// neither.
+    /// owner renews it. Another owner may give the run up again (see the module), and a store that
+    /// does not answer does not say who has it.
     async fn lapsed(&self, lease: &Lease) -> bool {
         let (log, run) = (self.log, &self.run);
         self.clock
             .sleep_until(lease.expires_at_ms.saturating_add(RETRY_MARGIN_MS))
             .await;
         match self.holder().await {
-            Ok(Some(current)) if current.owner != lease.owner => {
-                log.say(format_args!(
-                    "the run {run} was taken over by another process"
-                ));
-                false
-            }
-            Ok(Some(current)) if current.expires_at_ms > lease.expires_at_ms => {
+            Ok(Some(current))
+                if current.owner == lease.owner && current.expires_at_ms > lease.expires_at_ms =>
+            {
                 log.say(format_args!(
                     "the process that owns the run {run} is renewing its lease; \
                      the run is left to it"
@@ -385,6 +395,10 @@ mod tests {
         for_good: bool,
         /// Which run was opened, and when.
         opens: Mutex<Vec<(String, tokio::time::Instant)>>,
+        /// How long an open takes, how many are at work, and how many were at most.
+        takes: Mutex<Duration>,
+        opening: AtomicUsize,
+        most: AtomicUsize,
     }
 
     #[async_trait]
@@ -393,6 +407,11 @@ mod tests {
             let run = request.run.to_string();
             let now = tokio::time::Instant::now();
             self.opens.lock().unwrap().push((run.clone(), now));
+            let opening = self.opening.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(opening, Ordering::SeqCst);
+            let takes = *self.takes.lock().unwrap();
+            tokio::time::sleep(takes).await;
+            self.opening.fetch_sub(1, Ordering::SeqCst);
             {
                 let mut failures = self.failures.lock().unwrap();
                 if let Some(left) = failures.get_mut(&run).filter(|left| **left > 0) {
@@ -593,6 +612,65 @@ mod tests {
         assert_eq!(opens.len(), 2);
         let pause = opens[1] - opens[0];
         assert!(pause < Duration::from_secs(5), "{pause:?}");
+    }
+
+    /// The leases of a process that ended lapse together. The runs are not all opened together: on
+    /// a small machine, none of so many workers would be ready in time.
+    #[tokio::test(start_paused = true)]
+    async fn runs_whose_leases_lapse_together_are_not_all_tried_at_once() {
+        let runs: Vec<String> = (0..20).map(|run| format!("r{run:02}")).collect();
+        let names: Vec<&str> = runs.iter().map(String::as_str).collect();
+        let left = Left::new(&names, locked(&[])).await;
+        *left.workspaces.takes.lock().unwrap() = Duration::from_secs(3);
+        for run in &names {
+            left.owned(run, 5_000).await;
+        }
+        assert_eq!(left.recover().await, names);
+        assert_eq!(left.workspaces.most.load(Ordering::SeqCst), AT_ONCE);
+    }
+
+    /// Two processes wait for the same lease. The other one is first, finds that it cannot drive
+    /// the run, and gives it back.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_another_process_only_tried_is_recovered() {
+        let left = Left::new(&["r1"], locked(&[])).await;
+        left.owned("r1", 5_000).await;
+        let (store, clock) = (left.store.clone(), left.clock.clone());
+        let other = tokio::spawn(async move {
+            let (run, other) = ("r1".parse().unwrap(), "engine_other");
+            tokio::time::sleep(Duration::from_millis(5_110)).await;
+            let now = clock.now_ms();
+            store
+                .inner
+                .acquire(&run, other, now, now + 60_000)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            store.release(&run, other).await.unwrap();
+        });
+        assert_eq!(left.recover().await, ["r1"]);
+        other.await.unwrap();
+    }
+
+    /// One that keeps the run has it: it renews its lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_another_process_took_over_is_left_to_it() {
+        let left = Left::new(&["r1"], locked(&[])).await;
+        left.owned("r1", 5_000).await;
+        let (store, clock) = (left.store.clone(), left.clock.clone());
+        let other = tokio::spawn(async move {
+            let run = "r1".parse().unwrap();
+            tokio::time::sleep(Duration::from_millis(5_110)).await;
+            loop {
+                let now = clock.now_ms();
+                let taken = store.inner.acquire(&run, "engine_other", now, now + 6_000);
+                taken.await.unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        assert!(left.recover().await.is_empty());
+        assert!(!other.is_finished());
+        other.abort();
     }
 
     /// A lease that lapsed here and not in the store, whose clock may differ, is not asked for

@@ -878,6 +878,11 @@ async fn unless<T>(stop: &CancelToken, step: impl Future<Output = T>) -> Result<
     }
 }
 
+/// The error of a `start` that panicked.
+fn start_panicked(message: &str) -> Error {
+    errors::internal(format!("starting the run panicked: {message}")).into()
+}
+
 /// The error of a `start` with the identifier of a stored run.
 fn run_exists(run: &RunId) -> ErrorObject {
     errors::conflict("run_exists", run.as_str(), format!("the run {run} exists"))
@@ -1415,12 +1420,12 @@ impl Engine {
     ///
     /// Takes `&self`, so that an engine shared behind an `Arc` (an [`Agent`](crate::Agent), its
     /// `Run` handles) can be shut down while other references are alive. Afterwards the engine
-    /// starts, resumes and changes no run: such calls fail with `internal` ("the engine has shut
-    /// down") instead of taking a lease again; a start or a recovery in progress stops waiting
-    /// for what it opens, gives back what it has, and fails the same way. A run whose creation had
-    /// begun is left in the store without a lease for another engine to resume, and its `start`
-    /// says so. Reads of the store (`events`, `result`, ...) still work. A second call does
-    /// nothing more.
+    /// starts, resumes, cancels and changes no run: such calls fail with `internal` ("the engine
+    /// has shut down") instead of taking a lease again; a start or a recovery in progress stops
+    /// waiting for what it opens, gives back what it has, and fails the same way. A run whose
+    /// creation had begun is left in the store without a lease for another engine to resume, and
+    /// its `start` says so; a `cancel` that is being committed is waited for. Reads of the store
+    /// (`events`, `result`, ...) still work. A second call does nothing more.
     ///
     /// Tool calls in flight are told to stop, and a run's lease is given up once its calls have
     /// ended, for which `shutdown` waits a moment. The lease of a run whose call goes on all the
@@ -2590,8 +2595,10 @@ impl Inner {
         let stop = self.closed.child();
         let (inner, stopped) = (self.clone(), stop.clone());
         let made = async move {
-            let started = inner.start_unless(params, marks, &stopped);
-            unless(&inner.abandoned, started).await?
+            let started = CatchUnwind::new(inner.start_unless(params, marks, &stopped));
+            unless(&inner.abandoned, started)
+                .await?
+                .unwrap_or_else(|message| Err(start_panicked(&message)))
         };
         Activating {
             made: Some(Box::pin(made)),
@@ -2667,19 +2674,20 @@ impl Inner {
         let resolved = unless(stop, self.resolve_extensions(info)).await?;
         let resolved = resolved.map_err(Error::from)?;
         let mut begun = Begun::Extensions;
-        let created = self
-            .create(
-                run.clone(),
-                task,
-                config,
-                controller_name,
-                resolved,
-                marks,
-                stop,
-                &mut extensions,
-                &mut begun,
-            )
-            .await;
+        // Caught here: what is given back below is not given back by unwinding.
+        let created = CatchUnwind::new(self.create(
+            run.clone(),
+            task,
+            config,
+            controller_name,
+            resolved,
+            marks,
+            stop,
+            &mut extensions,
+            &mut begun,
+        ))
+        .await
+        .unwrap_or_else(|message| Err(start_panicked(&message)));
         // A run that became active is given back to the resolver when it is given up (once per
         // `open`); one that did not is given back here.
         if created.is_err() {
@@ -3453,8 +3461,13 @@ impl Inner {
             }
         }
         // A stored run that is not active here: cancel it in the store, whoever owns it. An engine
-        // that executes it finds out at its next commit and stops.
-        self.cancel_stored(run, reason).await
+        // that executes it finds out at its next commit and stops. `shutdown` waits for it, as for
+        // a `start`: dropped in its commit, it would fail and the run be cancelled all the same.
+        let _opening = self.opening.read().await;
+        if self.closed.is_cancelled() {
+            return Err(shut_down().into());
+        }
+        unless(&self.abandoned, self.cancel_stored(run, reason)).await?
     }
 
     /// Cancel a stored run that is not active here (see [`end_stored`](Self::end_stored)).

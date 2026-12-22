@@ -571,9 +571,47 @@ async fn a_first_open_that_is_given_up_keeps_no_content() {
     );
 }
 
-/// The run of an open that nobody waits for is released, and started again while the open is still
-/// at work: the end of it leaves the new workspace alone. (On Windows such a run cannot be
-/// released yet: a directory with an open file does not move.)
+/// A run is not released while an open of it that nobody waits for is still at work: what that
+/// writes afterwards would come back, and its use marker would keep the content for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_is_released_once_an_open_that_was_given_up_has_ended() {
+    let fixture = Fixture::new();
+    let stop = Stop::default();
+    let _released = stop.release();
+    let provider = fixture.failing(&stop.hook());
+    stop.arm();
+    let opening = tokio::spawn({
+        let (provider, request) = (provider.clone(), fixture.request("run_1", "ws_1"));
+        async move { provider.open(request).await.map(drop) }
+    });
+    stop.reached().await;
+    opening.abort();
+    assert!(opening.await.unwrap_err().is_cancelled());
+    let run_1 = run("run_1");
+    assert_worth_repeating(&provider.release_run(&run_1).await.unwrap_err());
+    let other = fixture.provider();
+    assert_worth_repeating(&other.release_run(&run_1).await.unwrap_err());
+    let runs = fixture.state.join("runs");
+    assert_eq!(names(&runs), ["run_1"]);
+    stop.go_on();
+    let releasing = async {
+        while other.release_run(&run_1).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, releasing).await.expect("it is released");
+    let none: [&str; 0] = [];
+    assert_eq!(names(&runs), none);
+    let report = other.collect_garbage().unwrap();
+    assert!(report.objects > 0, "nothing keeps its content: {report:?}");
+    // Nothing of it comes back: the lock was let go last.
+    drop(provider);
+    assert_eq!(names(&runs), none);
+}
+
+/// The directory of a run is removed by hand while an open that nobody waits for is still at
+/// work, and the run is started again: the end of the open leaves the new workspace alone. (On
+/// Windows a directory with an open file does not move.)
 #[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_that_is_given_up_leaves_what_follows_its_run_alone() {
@@ -590,7 +628,8 @@ async fn an_open_that_is_given_up_leaves_what_follows_its_run_alone() {
     stop.reached().await;
     opening.abort();
     assert!(opening.await.unwrap_err().is_cancelled());
-    assert!(provider.release_run(&run("run_1")).await.unwrap());
+    let run_dir = fixture.state.join("runs").join("run_1");
+    fs::rename(run_dir, fixture.state.join("away")).unwrap();
     let next = fixture.provider();
     let workspace = next.open(fixture.request("run_1", "ws_1")).await.unwrap();
     let mine = Some(b"mine\n".to_vec());

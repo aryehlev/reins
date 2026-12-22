@@ -986,7 +986,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   - A `start` that failed after it had opened the workspace left it behind for good. It is now released, unless
     the run may have been stored; and a workspace that cannot be opened for a passing reason is a retryable error
     instead of `validation_failed` (`a_failed_start_releases_the_workspace_it_opened`,
-    `a_start_with_an_unknown_outcome_keeps_the_workspace`, `a_start_that_may_succeed_later_says_so`).
+    `a_start_with_an_unknown_outcome_keeps_the_workspace`, `a_start_that_may_succeed_later_says_so`). So it is
+    when an extension panics: `start` is then `internal`, and no longer panics in its caller.
   - A `start`, `resume` or `recover_all` that the host stopped waiting for left the workers and the workspace open,
     or the lease held. What was opened is now given back; a run whose creation had begun is created and goes on
     (`a_start_nobody_waits_for_gives_back_what_it_opened`, `a_start_nobody_waits_for_finishes_the_creation_it_began`,
@@ -995,8 +996,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     Children are now opened each on their own, and up to eight runs are recovered at a time
     (`a_child_that_is_slow_to_open_holds_up_nobody`, `a_run_that_is_slow_to_open_holds_up_no_other_recovery`). A
     child that could not be opened for a passing reason was failed; it is now tried again
-    (`a_child_that_cannot_be_opened_for_a_moment_is_tried_again`), with pauses in which others are opened
-    (`a_child_that_keeps_failing_does_not_keep_the_others_waiting`).
+    (`a_child_that_cannot_be_opened_for_a_moment_is_tried_again`), with pauses in which others are opened, and
+    after those that did not fail (`a_child_that_keeps_failing_does_not_keep_the_others_waiting`,
+    `children_that_are_slow_to_fail_rest_like_any_and_let_others_pass`).
   - The lease of a run was not renewed while its workers and workspaces were opened, so another engine could take
     the run over meanwhile and both would drive it. It is now renewed, and confirmed before the run is driven or
     failed and before a tool call forks a workspace (`the_lease_is_renewed_while_the_run_is_opened`,
@@ -1021,7 +1023,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     for an operation that nobody polls (`a_shutdown_drops_the_start_that_waits_for_the_store`,
     `a_shutdown_does_not_wait_for_an_operation_nobody_polls`,
     `a_shutdown_does_not_wait_for_a_store_that_takes_no_lease_back`), and an engine that has shut down no longer
-    cancels runs (`an_engine_that_was_shut_down_changes_no_run`).
+    cancels runs (`an_engine_that_was_shut_down_changes_no_run`), also when the `cancel` had begun before
+    (`a_cancel_that_meets_the_shutdown_ends_with_it`, `a_shutdown_waits_for_the_commit_of_a_cancel`).
   - A signal to a child run that was being admitted at that moment could be recorded after the child's first
     decision request had been sent without it (`a_signal_to_a_child_being_admitted_precedes_its_activation`), and a
     run that was given up, recovered, and given up again at once could be left with nobody recovering it.
@@ -1032,8 +1035,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     about 5 s with a retryable error and occupies no thread.
   - A copy that was given up let go of its lock while git was still writing. The lock is now held until git has
     ended, and what was placed is removed, the use markers of the run's first open included: they kept the content
-    of the snapshot for good. An open that is still at work when its run is released leaves alone what follows
-    (`a_first_open_that_is_given_up_keeps_no_content`, `an_open_that_is_given_up_leaves_what_follows_its_run_alone`).
+    of the snapshot for good. A run is not released while such an open is still at work (a retryable error),
+    because what the open writes afterwards would come back (`a_first_open_that_is_given_up_keeps_no_content`,
+    `a_run_is_released_once_an_open_that_was_given_up_has_ended`).
     A command whose caller goes away ends with everything it started, as at its deadline.
   - An open that fails removes what it placed, and a start whose workspace cannot be opened leaves no directory of
     the run behind.
@@ -1056,8 +1060,10 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   - The startup recovery (`recover`) gave a run up when it failed for a passing reason, a workspace locked by a
     process that hangs, say, and did not say so. It now logs why a run was not recovered (`--log`) and tries again,
     with growing pauses of its own for each run, for ten minutes (`runtime/src/recovery.rs`). So it does with a run
-    whose owner gave it up at that moment, as the old runtime of a rolling restart does, and when the store fails
-    for a moment. `Engine::recover_each` tells an embedding the same.
+    whose owner gave it up at that moment, as the old runtime of a rolling restart does, with one that another
+    process took and gave up again, and when the store fails for a moment. It tries at most eight runs at a time,
+    also when many leases lapse together: the workers of all those runs would start at once and miss their
+    `hello`. `Engine::recover_each` tells an embedding the same.
   - With `recover`, a recovered run could ask the host before the reply to its `hello`, on a busy machine often; a
     host that waits for that reply first lost the request, and its run stood still
     (`the_reply_to_hello_comes_before_the_requests_of_recovered_runs`). And the runs were recovered before the host
@@ -1068,8 +1074,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     `a_startup_recovery_waits_for_context_builders_and_observers`). The protocol says so (sections 3.2 and 8.2).
   - A `start` that was given up while a worker started left the run's empty directory behind
     (`a_start_that_is_given_up_while_its_worker_starts_leaves_no_directory`), and one that failed in another process
-    took the directory away from a sandboxed worker, which could then write nothing
-    (`a_sandboxed_worker_sees_the_directory_of_its_run_after_another_start_failed`).
+    took the directory away from a sandboxed worker, which could then write nothing, or was no longer started
+    (`a_sandboxed_worker_sees_the_directory_of_its_run_after_another_start_failed`,
+    `a_sandboxed_worker_starts_although_the_directory_of_its_run_was_removed`).
 - 1.4 phase 4, found by its review and end-to-end tests (each with a test that fails without the fix):
   `reins-runtime` served a process worker's `artifact` and `put_artifact` requests without a bound, so a worker that
   did not read its replies could make the runtime hold any number of them; at most 16 are now served or answered at

@@ -742,8 +742,8 @@ Each entry was checked against the code as it stands after step 5, and against w
   state cannot be determined (no lock file, a lock that cannot be taken or opened) is honoured until it expires,
   as before. `conflict` `run_owned` carries `data.retry_after_ms`, which the runtime adds from the run's head
   (`runtime/tests/recovery_takeover.rs::run_owned_carries_retry_after_ms`; an embedder of `reins-core` without
-  the runtime does not get it), and the runtime's startup recovery retries, once each, the runs another process
-  held when their leases lapse. A runtime killed with `SIGKILL` has its run resumed at once by a second process
+  the runtime does not get it), and the runtime's startup recovery tries the runs another process held again when
+  their leases lapse. A runtime killed with `SIGKILL` has its run resumed at once by a second process
   (`runtime/tests/recovery_takeover.rs`, the conformance scenario `recovery-kill-takeover`). `MemoryStore` lives
   in one process and has no owner locks. The port still polls `resume` while `run_owned` lasts, which now ends at
   once after a kill on the same machine.

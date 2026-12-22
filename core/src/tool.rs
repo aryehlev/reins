@@ -268,11 +268,13 @@ pub trait Tool: Send + Sync {
     }
 
     /// Determine whether an interrupted call took effect. The engine asks once the future of
-    /// `invoke` has ended or was dropped, and executes the call again after `not_applied`: a tool
-    /// whose work goes on without that future (on a blocking thread, in another process, at a
-    /// server) answers `not_applied` only when the effect cannot happen any more, and `unknown`
-    /// while it still can. Asked only for tools that are not
-    /// idempotent: after a restart, and also when [`invoke`](Tool::invoke) reports
+    /// `invoke` has ended or was dropped, as far as it can tell, and executes the call again after
+    /// `not_applied`. An engine that takes the run over because the lease of another one ran out
+    /// (a process that stood still, a call that no abort ends) asks although that future may still
+    /// be at work there. A tool whose work may go on, in that future or without it (on a blocking
+    /// thread, in another process, at a server), therefore answers `not_applied` only when the
+    /// effect cannot happen any more, and `unknown` while it still can. Asked only for tools that
+    /// are not idempotent: after a restart, and also when [`invoke`](Tool::invoke) reports
     /// `unknown_outcome` (revision 1.4), at once and within what is left of the call's deadline.
     /// During the call, `not_applied` ends the call retryably instead of executing it again, and
     /// `unknown` keeps the error of `invoke` as the cause (section 10.3). The default cannot tell.

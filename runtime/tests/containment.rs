@@ -681,6 +681,65 @@ async fn a_sandboxed_worker_sees_the_directory_of_its_run_after_another_start_fa
     host.assert_clean();
 }
 
+/// Another process that shares the state directory gave a start of the same run up and removed the
+/// empty directory of the run, before the worker of this start is in its sandbox, or before it is
+/// started again. The worker gets the directory all the same.
+#[tokio::test]
+async fn a_sandboxed_worker_starts_although_the_directory_of_its_run_was_removed() {
+    if !sandbox_available() {
+        return;
+    }
+    let scratch = scratch_in_sight();
+    let run_dir = |run: &str| scratch.state.join("workspaces/runs").join(run);
+    // The first hello, outside of the sandbox, is answered once the test says so.
+    let hello = "        if op == \"hello\":\n";
+    assert_eq!(WORKER.matches(hello).count(), 1);
+    let go = scratch.root.join("go");
+    let waiting = format!(
+        "        if op == \"hello\" and not sandboxed():\n            import time\n            \
+         while not os.path.exists({go:?}): time.sleep(0.01)\n{hello}"
+    );
+    std::fs::write(&scratch.program, WORKER.replace(hello, &waiting)).unwrap();
+    let host = runtime(&scratch, json!({}));
+    host.hello(json!({"controllers": [{"name": "driver"}]}))
+        .await;
+
+    let params = driven(&scratch, "r1", worker(&scratch, "declare"), &["boxed"]);
+    let start = tokio::spawn({
+        let host = host.clone();
+        async move { host.ok("start", params).await }
+    });
+    for _ in 0..400 {
+        if starts(&scratch.log) == [false] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    std::fs::remove_dir(run_dir("r1")).unwrap();
+    std::fs::write(&go, "").unwrap();
+    start.await.unwrap();
+    let decide = host.next_request().await;
+    let decide = call(&host, &decide, "boxed").await;
+    assert_eq!(decide["event"]["value"]["sandboxed"], true, "{decide}");
+    finish(&host, &decide, "r1").await;
+
+    // Nothing else makes the directory of a run that has no workspace. (The worker keeps no log
+    // here: the directory of the program is read-only.)
+    let mut quiet = worker(&scratch, "declare");
+    quiet["env"]["WORKER_LOG"] = json!("/dev/null");
+    let mut params = driven(&scratch, "r2", quiet, &["boxed", "crash"]);
+    params["task"].as_object_mut().unwrap().remove("workspace");
+    host.ok("start", params).await;
+    let decide = host.next_request().await;
+    std::fs::remove_dir(run_dir("r2")).unwrap();
+    let decide = call(&host, &decide, "crash").await;
+    let decide = call(&host, &decide, "boxed").await;
+    assert_eq!(decide["event"]["value"]["sandboxed"], true, "{decide}");
+    finish(&host, &decide, "r2").await;
+    host.close().await;
+    host.assert_clean();
+}
+
 #[tokio::test]
 async fn workers_and_mcp_servers_get_the_limits() {
     if !python() {

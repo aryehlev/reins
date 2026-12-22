@@ -1313,7 +1313,9 @@ impl Inner {
     /// of its own: opening a child's extensions may start processes and placing its workspace may
     /// take long, and neither the parent's timer, which must keep renewing its lease, nor the
     /// other children wait for that. A child already being activated here is skipped.
-    fn activate_children(self: &Arc<Self>, runs: Vec<RunId>) {
+    fn activate_children(self: &Arc<Self>, mut runs: Vec<RunId>) {
+        // Those that did not fail first, then the one whose pause ended first.
+        runs.sort_by_cached_key(|run| super::lock(&self.resting).get(run).map(|(until, _)| *until));
         for run in runs {
             let Some(place) = Place::take(self, &run) else {
                 continue;
@@ -1336,8 +1338,9 @@ impl Inner {
         let now = tokio::time::Instant::now();
         let mut resting = super::lock(&self.resting);
         let pause = resting.remove(run).map(|(_, pause)| pause);
-        // One that nobody tried again (it ended, or another engine has it) is forgotten.
-        resting.retain(|_, (until, _)| *until + max > now);
+        // One that nobody tried again for ten minutes (it ended, or another engine has it) is
+        // forgotten. Opening one, or waiting for a place, may take longer than the pause.
+        resting.retain(|_, (until, _)| *until + 120 * max > now);
         if again {
             let first = std::time::Duration::from_millis(super::RECOVER_FIRST_MS);
             let pause = pause.unwrap_or(first);

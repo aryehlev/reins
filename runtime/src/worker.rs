@@ -451,27 +451,58 @@ fn child_job(child: &Child, label: &str, log: Log) -> Option<reins_sys::job::Kil
     }
 }
 
-/// Which directory a sandboxed worker of `launch` sees as that of its run. The sandbox binds the
-/// directory itself, before the run's first workspace is opened. When another process that shares
-/// the state directory starts the same run and fails, it removes the directory it finds: the
-/// next one of that name is not in the sandbox.
+/// The directory a sandboxed worker sees as that of its run. The sandbox binds the directory
+/// itself, before the run's first workspace is opened. When another process that shares the state
+/// directory starts the same run and fails, it removes the directory it finds: the next one of
+/// that name is not in the sandbox.
+///
+/// It is held open. The system takes a directory that is removed out of the sandbox as well, so
+/// that nothing else keeps it, and gives its number to the next one.
 #[cfg(unix)]
-fn run_dir_now(launch: &Launch) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let found = std::fs::metadata(launch.run_dir.as_ref()?).ok()?;
-    Some((found.dev(), found.ino()))
+struct Bound(std::fs::File);
+
+#[cfg(unix)]
+impl Bound {
+    /// The directory of the run of `launch`, made again when somebody removed it since the last
+    /// start. `None` when the run has none.
+    fn now(launch: &Launch) -> std::io::Result<Option<Self>> {
+        let Some(dir) = &launch.run_dir else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(dir)?;
+        std::fs::File::open(dir).map(Self).map(Some)
+    }
+
+    /// Whether the run of `launch` has another directory by now.
+    fn is_replaced(&self, launch: &Launch) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let now = launch.run_dir.as_ref().map(std::fs::metadata);
+        match (self.0.metadata(), now) {
+            (Ok(bound), Some(Ok(now))) => (bound.dev(), bound.ino()) != (now.dev(), now.ino()),
+            _ => false,
+        }
+    }
 }
 
 /// There is no sandbox here.
 #[cfg(not(unix))]
-fn run_dir_now(_launch: &Launch) -> Option<(u64, u64)> {
-    None
+struct Bound;
+
+#[cfg(not(unix))]
+impl Bound {
+    fn now(_launch: &Launch) -> std::io::Result<Option<Self>> {
+        Ok(None)
+    }
+
+    fn is_replaced(&self, _launch: &Launch) -> bool {
+        false
+    }
 }
 
 /// One process and its connection.
 struct Connection {
-    /// The directory of the run in its sandbox, when it has one ([`run_dir_now`]).
-    bound: Option<(u64, u64)>,
+    /// The directory of the run in its sandbox, when it has one.
+    bound: Option<Bound>,
     peer: Arc<Peer>,
     close_input: Arc<Notify>,
     kill: Arc<Notify>,
@@ -483,7 +514,11 @@ impl Connection {
     /// Start the process: through the launcher when there is one, in the sandbox when
     /// `sandboxed`.
     fn start(launch: &Launch, sandboxed: bool, log: Log) -> Result<Self, String> {
-        let bound = sandboxed.then(|| run_dir_now(launch)).flatten();
+        let bound = match sandboxed {
+            false => None,
+            true => Bound::now(launch)
+                .map_err(|error| format!("the directory of the run cannot be used: {error}"))?,
+        };
         let mut command = match &launch.launcher {
             Some(launcher) => {
                 // The launcher reports a program it cannot execute only by exiting; refuse
@@ -1137,8 +1172,8 @@ impl WorkerHandle {
         let mut replaced = false;
         if let Some(connection) = &state.connection {
             if !connection.peer.is_gone() {
-                let now = connection.bound.and_then(|_| run_dir_now(&self.launch));
-                replaced = now.is_some() && now != connection.bound;
+                let bound = connection.bound.as_ref();
+                replaced = bound.is_some_and(|bound| bound.is_replaced(&self.launch));
                 if !replaced {
                     return Ok(connection.clone());
                 }
