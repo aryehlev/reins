@@ -1,6 +1,7 @@
 //! What the executor promises on every platform, Windows and macOS included, with a launcher and
 //! without one. The commands are this binary itself ([`program`]), so nothing here needs a shell or
-//! an interpreter; `tests/exec.rs` and `tests/launch.rs` have the details that only Unix has.
+//! an interpreter; `tests/exec.rs` and `tests/launch.rs` have the details that only Unix has. It
+//! plays `git` too, for a workspace whose copy is given up while git runs.
 //!
 //! Whether a process ended is seen from the outside without asking the system about it: each
 //! process of a command holds a connection to the test, which closes when the process ends.
@@ -9,15 +10,20 @@ mod launcher;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reins_core::call::CancelToken;
-use reins_tools::{Command, ExecConfig, ExecError, Executor};
+use reins_core::workspace::{OpenWorkspace, Workspace};
+use reins_protocol::common::{EffectClass, WorkspaceKind};
+use reins_protocol::ident::{RunId, WorkspaceId};
+use reins_tools::{Command, DirWorkspaces, ExecConfig, ExecError, Executor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use launcher::{block_on, launcher as this_binary, Test};
+use launcher::{block_on, eventually, launcher as this_binary, Test};
 
 /// The first argument that makes this binary play a command, or the host of one.
 const PROGRAM: &str = "--test-program";
@@ -29,8 +35,17 @@ const CHILD: u8 = b'd';
 /// How long a process may take to end or to start before a test gives up on it.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// The variable that makes this binary play `git`: the port of the test.
+const GIT: &str = "REINS_TEST_GIT";
+
+/// What `git clone` says when it connects.
+const CLONE: u8 = b'g';
+
 fn main() -> ExitCode {
     reins_tools::launch::dispatch();
+    if let Ok(port) = std::env::var(GIT) {
+        git(&port);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(PROGRAM) {
         program(&args[1..]);
@@ -56,12 +71,20 @@ const TESTS: &[Test] = &[
         run: the_whole_tree_ends_on_cancellation,
     },
     Test {
+        name: "the_whole_tree_ends_when_the_caller_gives_up",
+        run: the_whole_tree_ends_when_the_caller_gives_up,
+    },
+    Test {
         name: "what_a_command_leaves_behind_ends_with_it",
         run: what_a_command_leaves_behind_ends_with_it,
     },
     Test {
         name: "the_whole_tree_ends_with_its_host",
         run: the_whole_tree_ends_with_its_host,
+    },
+    Test {
+        name: "a_copy_given_up_is_over_when_its_git_command_is",
+        run: a_copy_given_up_is_over_when_its_git_command_is,
     },
 ];
 
@@ -114,6 +137,20 @@ fn program(args: &[String]) -> ! {
         }
         other => panic!("unknown program {other:?}"),
     }
+}
+
+/// `git` as a workspace copy uses it: `clone` waits until the test lets it go on, then writes one
+/// more file into the directory of the copy and fails, so that the copy goes on without git data.
+fn git(port: &str) -> ! {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "clone") {
+        let target = PathBuf::from(args.last().unwrap());
+        std::fs::create_dir_all(&target).unwrap();
+        hold(port, CLONE);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("late.txt"), "late\n").unwrap();
+    }
+    std::process::exit(1)
 }
 
 /// Connect to the test, say which process this is, and wait until the test sends something or is
@@ -302,6 +339,23 @@ fn the_whole_tree_ends_on_cancellation() {
     }
 }
 
+/// A caller that goes away (its future is dropped) can neither cancel the command nor wait for its
+/// end.
+fn the_whole_tree_ends_when_the_caller_gives_up() {
+    for launched in [true, false] {
+        block_on(async {
+            let (listener, port) = Tree::listen().await;
+            let executor = executor(launched);
+            let cancel = CancelToken::new();
+            let tree = tokio::select! {
+                output = executor.run(tree(port), &cancel) => panic!("{output:?}"),
+                tree = Tree::started(&listener) => tree,
+            };
+            tree.ended().await;
+        });
+    }
+}
+
 /// The command exits by itself; the child it leaves behind holds its standard output, which
 /// must not hold the call either.
 fn what_a_command_leaves_behind_ends_with_it() {
@@ -334,4 +388,93 @@ fn the_whole_tree_ends_with_its_host() {
         host.kill().await.unwrap();
         tree.ended().await;
     });
+}
+
+/// An executor whose `git` is this binary ([`git`]), found in `dir`.
+fn executor_with_git(launched: bool, dir: &Path, port: u16) -> Executor {
+    let program = dir.join(format!("git{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(this_binary(), program).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(this_binary(), program).unwrap();
+    let mut parent = BTreeMap::from([("PATH".to_owned(), dir.to_str().unwrap().to_owned())]);
+    if let Ok(value) = std::env::var("SystemRoot") {
+        parent.insert("SystemRoot".to_owned(), value);
+    }
+    Executor::with_config(ExecConfig {
+        launcher: launched.then(this_binary),
+        env: BTreeMap::from([(GIT.to_owned(), port.to_string())]),
+        parent_env: Some(parent),
+        ..ExecConfig::default()
+    })
+    .unwrap()
+}
+
+/// The next `git clone`, waiting for the test.
+async fn clone_started(listener: &TcpListener) -> TcpStream {
+    let connection = tokio::time::timeout(PATIENCE, listener.accept()).await;
+    let mut connection = connection.expect("no `git clone` started").unwrap().0;
+    assert_eq!(connection.read_u8().await.unwrap(), CLONE);
+    connection
+}
+
+/// A fork whose caller goes away while git copies the repository keeps the workspace until git
+/// has ended: another fork of the same identifier waits for that, and neither finds what git
+/// still wrote. When nobody forks it again, what was copied goes.
+fn a_copy_given_up_is_over_when_its_git_command_is() {
+    for launched in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = (dir.path().join("repo"), dir.path().join("bin"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        block_on(async {
+            let (listener, port) = Tree::listen().await;
+            let provider = DirWorkspaces::builder(dir.path().join("state"))
+                .executor(Arc::new(executor_with_git(launched, &bin, port)))
+                .build()
+                .unwrap();
+            let grants = vec![EffectClass::FsRead, EffectClass::FsWrite];
+            let request = OpenWorkspace::new(
+                RunId::new("run_1").unwrap(),
+                WorkspaceId::new("ws_1").unwrap(),
+                DirWorkspaces::spec(WorkspaceKind::Disposable, &root, grants),
+            );
+            let first = provider.open_dir(request).await.unwrap();
+            // From here on a copy of it copies a repository.
+            std::fs::create_dir(first.path().join(".git")).unwrap();
+            let fork = |id: &str| {
+                let (first, id) = (first.clone(), WorkspaceId::new(id).unwrap());
+                tokio::spawn(async move { first.fork(id).await })
+            };
+
+            let given_up = fork("ws_2");
+            let mut clone = clone_started(&listener).await;
+            given_up.abort();
+            assert!(given_up.await.is_err_and(|error| error.is_cancelled()));
+            let again = fork("ws_2");
+            let early = tokio::time::timeout(Duration::from_millis(200), listener.accept());
+            assert!(
+                early.await.is_err(),
+                "two copies of one workspace at once (launched: {launched})"
+            );
+            clone.write_all(b".").await.unwrap();
+            let mut clone = clone_started(&listener).await;
+            clone.write_all(b".").await.unwrap();
+            let forked = again.await.unwrap().unwrap();
+            assert_eq!(
+                forked.revision().await.unwrap(),
+                first.revision().await.unwrap()
+            );
+
+            let given_up = fork("ws_3");
+            let mut clone = clone_started(&listener).await;
+            given_up.abort();
+            assert!(given_up.await.is_err_and(|error| error.is_cancelled()));
+            clone.write_all(b".").await.unwrap();
+            let left = first.path().parent().unwrap().with_file_name("ws_3");
+            let gone = tokio::task::spawn_blocking(move || eventually(PATIENCE, || !left.exists()));
+            assert!(gone.await.unwrap(), "the copy stayed");
+        });
+    }
 }

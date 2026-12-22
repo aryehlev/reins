@@ -661,7 +661,7 @@ impl Executor {
         #[cfg(unix)]
         process.process_group(0);
         let started = Instant::now();
-        let mut child =
+        let child =
             process
                 .spawn()
                 .map_err(|error| match (&self.config.launcher, error.kind()) {
@@ -672,15 +672,18 @@ impl Executor {
                     (None, std::io::ErrorKind::NotFound) => ExecError::NotFound(program.clone()),
                     (None, _) => ExecError::Io(format!("cannot start {program}: {error}")),
                 })?;
-        let pid = child.id();
-        // Windows without a launcher: the command's own kill-on-close job, closed when the
-        // command ends, is cancelled or times out. A process it starts before the assignment
-        // escapes it; the launcher has no such window.
-        #[cfg(windows)]
-        let job = match self.config.launcher {
-            None => own_job(&child),
-            Some(_) => None,
+        let mut running = Running {
+            pid: child.id(),
+            launched: self.config.launcher.is_some(),
+            #[cfg(windows)]
+            job: match self.config.launcher {
+                None => own_job(&child),
+                Some(_) => None,
+            },
+            child,
+            ended: false,
         };
+        let child = &mut running.child;
         let limit = self.config.max_output_bytes;
         let stdout = Arc::new(Mutex::new(Capture::new(limit)));
         let stderr = Arc::new(Mutex::new(Capture::new(limit)));
@@ -708,25 +711,14 @@ impl Executor {
             _ = tokio::time::sleep(command.timeout) => Ended::TimedOut,
             _ = cancel.cancelled() => Ended::Cancelled,
         };
-        // At the deadline and on cancellation the launcher is still running: every descendant
-        // of it ends first, those that left the group (`setsid`) included, which were
-        // reparented to the launcher, a child subreaper on Linux. Killing the group first would
-        // end the launcher and hand them to a process above it.
-        #[cfg(target_os = "linux")]
-        if let (Some(pid), Some(_), false) = (
-            pid,
-            &self.config.launcher,
-            matches!(ended, Ended::Exited(_)),
-        ) {
+        if let (Some(pid), false) = (running.launcher(), matches!(ended, Ended::Exited(_))) {
             let _ = tokio::task::spawn_blocking(move || crate::launch::end_descendants(pid)).await;
         }
         // Whatever happened, nothing of the command's process group survives it.
-        #[cfg(windows)]
-        drop(job);
-        kill_group(pid, &mut child);
+        running.end();
         let status = match &ended {
             Ended::Exited(status) => Some(*status),
-            _ => child.wait().await.ok(),
+            _ => running.child.wait().await.ok(),
         };
         for reader in readers.into_iter().flatten() {
             // A process outside the group (it called setsid) may still hold a pipe: give the
@@ -768,6 +760,53 @@ impl Executor {
             stderr: lock(&stderr),
             duration,
         })
+    }
+}
+
+/// A command that was started. Dropped before it [ended](Self::end), because the caller of
+/// [`Executor::run`] went away, it ends as at its deadline.
+struct Running {
+    child: tokio::process::Child,
+    pid: Option<u32>,
+    /// Whether `child` is the launcher.
+    launched: bool,
+    /// Windows without a launcher: the command's own kill-on-close job, closed when the command
+    /// ends, is cancelled or times out. A process it starts before the assignment escapes it; the
+    /// launcher has no such window.
+    #[cfg(windows)]
+    job: Option<reins_sys::job::KillOnCloseJob>,
+    ended: bool,
+}
+
+impl Running {
+    /// The launcher's process ID. While it runs, every descendant of it must end first, those that
+    /// left the group (`setsid`) included, which were reparented to the launcher, a child
+    /// subreaper on Linux. Killing the group first would end the launcher and hand them to a
+    /// process above it.
+    fn launcher(&self) -> Option<u32> {
+        self.pid.filter(|_| self.launched)
+    }
+
+    /// End the command's process group, or its job on Windows.
+    fn end(&mut self) {
+        self.ended = true;
+        #[cfg(windows)]
+        drop(self.job.take());
+        kill_group(self.pid, &mut self.child);
+    }
+}
+
+impl Drop for Running {
+    /// On the thread that drops it, which it holds up for some milliseconds: when the runtime
+    /// shuts down there is no other.
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        if let Some(pid) = self.launcher() {
+            crate::launch::end_descendants(pid);
+        }
+        self.end();
     }
 }
 

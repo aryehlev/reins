@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -139,10 +140,11 @@ type Observer = Arc<dyn Fn(usize, &'static str) + Send + Sync>;
 
 /// A test seam: counts the file-system writes a provider makes to its state directory, names
 /// each (`object`, `manifest`, `marker`, `root`, `meta`, `tree`, `tree_rename`, `tombstone`,
-/// `remove_tree`, `trash`, `trash_remove`, `gc_manifest`, `gc_object`), and fails every write
-/// from a chosen one on, as a process that crashed just before it would. Optionally an observer
-/// is called before each write, to run something (garbage collection, the release of a run) at
-/// that exact point. Not part of the API.
+/// `remove_tree`, `trash`, `trash_remove`, `gc_manifest`, `gc_object`, and `undo`, the removal
+/// of what an open that failed left), and fails every write from a chosen one on, as a process
+/// that crashed just before it would, or a single one. Optionally an observer is called before
+/// each write, to run something (garbage collection, the release of a run) at that exact point.
+/// Not part of the API.
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct FailAfter {
@@ -151,7 +153,7 @@ pub struct FailAfter {
 
 #[derive(Default)]
 struct FailState {
-    from: Option<usize>,
+    fails: Range<usize>,
     writes: Mutex<Vec<&'static str>>,
     observer: Mutex<Option<Observer>>,
 }
@@ -160,7 +162,7 @@ impl std::fmt::Debug for FailAfter {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("FailAfter")
-            .field("from", &self.inner.from)
+            .field("fails", &self.inner.fails)
             .field("writes", &self.writes())
             .finish_non_exhaustive()
     }
@@ -175,9 +177,18 @@ impl FailAfter {
     /// Fail the write with index `index` (from 0, in the order of [`writes`](Self::writes)) and
     /// every write after it: they are not done, and their operations fail.
     pub fn from(index: usize) -> Self {
+        Self::failing(index..usize::MAX)
+    }
+
+    /// Fail only the write with index `index`: what the failed operation does next works.
+    pub fn once(index: usize) -> Self {
+        Self::failing(index..index + 1)
+    }
+
+    fn failing(fails: Range<usize>) -> Self {
         Self {
             inner: Arc::new(FailState {
-                from: Some(index),
+                fails,
                 ..FailState::default()
             }),
         }
@@ -221,12 +232,12 @@ impl FailAfter {
         if let Some(observer) = observer {
             observer(index, point);
         }
-        match self.inner.from {
-            Some(from) if index >= from => Err(io::Error::other(format!(
+        if self.inner.fails.contains(&index) {
+            return Err(io::Error::other(format!(
                 "injected failure of write {index} ({point})"
-            ))),
-            _ => Ok(()),
+            )));
         }
+        Ok(())
     }
 }
 

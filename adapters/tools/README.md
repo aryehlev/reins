@@ -87,14 +87,19 @@ forks included.
 <state>/runs/<run>/revisions/<revision>.json     use markers: the revisions the run keeps
 <state>/runs/<run>/workspaces/<id>/              meta.json, tree/ (copies), modes.json
 <state>/runs/<run>/opening/<id>                  lock: one open at a time puts a workspace in place
+<state>/claims/<run>                             lock: the run's identifier is claimed for a start
 <state>/trash/                                   released runs on their way out
 ```
 
 The key of a partition is the first 32 hexadecimal digits of the SHA-256 of the root's canonical
 path (the original directory for a disposable copy; a fork's and a workspace opened from a
-revision are their origin's; `none` without a root). Names in the state directory are percent
-encoded; a name whose encoding would exceed 255 bytes is `%%` followed by the SHA-256 of the
-identifier (64 hexadecimal digits), so long identifiers never collide with short ones. Objects, manifests
+revision are their origin's; `none` without a root). Identifiers are percent encoded to one file name
+each: lowercase letters, digits, `_` and `-` stay, everything else becomes `%XX`, capital letters included
+(`Fix-1` is `%46ix-1`), so that two runs whose identifiers differ only in case have directories of their
+own also where the file system folds names (NTFS and APFS by default). A name whose encoding would
+exceed 255 bytes is `%%` followed by the SHA-256 of the identifier (64 hexadecimal digits), so long
+identifiers never collide with short ones. The metadata of a workspace names its run: a directory that
+turns out to hold another run's workspace is never cleared, reused or reopened (`internal`). Objects, manifests
 and metadata are written to a temporary file that is flushed to disk and renamed into place, and
 the directory is flushed after the rename (Unix), so what the state directory holds survives a
 crash of the operating system or a power cut as a durable run journal does; a change of a
@@ -193,6 +198,26 @@ then writes the content from the store into a temporary directory under the work
 directory and renames it to `tree`; the metadata comes last. A crash at any point leaves either
 nothing the run uses or a workspace that opens again; a garbage collection in between finds the
 revision marked and keeps its objects.
+
+**Opening a workspace.** Several processes may share one state directory, so an open that puts content in
+place takes two kinds of lock files:
+
+* The *claim* of the run (`WorkspaceProvider::claim`), which the engine takes for a `start` before it opens the
+  run's workspace and holds until the run is stored. A second process asked to start the same run waits, then
+  finds the run. Whatever an open finds under the claim was therefore left by a start that did not finish, and is
+  cleared. The file is outside the run's directory, so releasing the run leaves the claim alone, and it is removed
+  with the claim. With a fallback provider the claim covers both.
+* The *opening* lock of the workspace, which every open that writes content (a first open, a fork, an open from a
+  revision) holds from its first write to the metadata. Forks need no claim: only the process that holds the run's
+  lease makes them, and a fork clears what a crash left under its identifier.
+
+Both waits are asynchronous (they occupy no thread) and short: after about 5 s (`OPEN_WAIT`) they end with an
+`internal` error that is `retryable`, because the holder may be copying a large repository or may be stopped. An
+open that fails removes what it placed before it returns. When a start's open fails, the run's directory goes too,
+so a start that failed keeps nothing on the disk; an open from a revision keeps the run's marker of it, because the
+engine stores a child run before it opens its workspace. An open that is given up (its future is
+dropped, for example at a tool call's deadline) stops after the step it is in: the git command, copy or scan runs
+to its end, holds the lock until then, and what was placed is removed.
 
 **Retention.** `WorkspaceProvider::discard` (and the `workspace.discard` tool) stores a tombstone
 in the workspace's metadata (the revision it had), then deletes its copy; repeating it finishes
@@ -437,7 +462,8 @@ which is what it should do.
   kill-on-close job object instead (see Platforms);
 * **output caps**: the first and last bytes of each stream up to `max_output_bytes` (8 MiB) with a
   `[... N bytes truncated ...]` marker;
-* **cancellation** through core's `CancelToken` (the group is killed; `cancelled`).
+* **cancellation** through core's `CancelToken` (the group is killed; `cancelled`). A caller that drops
+  the future of `Executor::run` ends the command the same way, before the drop returns.
 
 ### The launcher
 
@@ -466,7 +492,7 @@ process group of its own. The launcher
   when the command ends, and before it kills its group because its parent is gone, it kills with
   `SIGKILL` every process that descends from it, in its group or not
   (`reins_tools::launch::end_descendants`, which walks `/proc` and opens each process as a pidfd
-  before it signals it). At the deadline and on cancellation the executor calls `end_descendants` on
+  before it signals it). At the deadline, on cancellation and when its caller goes away the executor calls `end_descendants` on
   the launcher before it kills the group, while the launcher still runs and adopts the orphans.
   Not reached: the descendants of a launcher killed outright by someone else (a signal to it or to its
   group that it does not survive; they are reparented above it), and a process that is not a
@@ -600,7 +626,7 @@ with `validation_failed`.
   read-only and hides the host user's home directory, but every other path stays readable.
 * Outside the sandbox, a command's child that calls `setsid` leaves the process group, so no group
   kill reaches it. On Linux with a launcher the launcher, a child subreaper, ends it when the command
-  ends, at the deadline, on cancellation and when the host process is gone; it outlives a launcher
+  ends, at the deadline, on cancellation, when the caller goes away and when the host process is gone; it outlives a launcher
   that something else killed outright. Without a launcher, and on macOS, it can outlive the command,
   the launcher and the host process. In the sandbox it is ended with the rest (the sandbox has its
   own PID namespace).
@@ -621,6 +647,10 @@ with `validation_failed`.
 * The stat cache lives in memory; the first revision after a restart rehashes every file.
 * The object store keeps every content a run has seen until the run is released (`remove_run`)
   and a garbage collection runs; a collection skips a partition that is in use at that moment.
+* A claim or an open that waits for another process gives up after about 5 s, also when the other one is only slow:
+  the caller repeats it. A process that is killed gives its locks up at once; one that is stopped keeps them.
+* What a process leaves when it is killed while it opens the first workspace of a run stays in `runs/<run>` until a
+  run with that identifier is started again or released. An empty lock file can stay in `claims/` the same way.
 * A snapshot or a read at a revision waits for a collection that holds the partition's lock
   (only while that one partition is swept), at most 10 minutes (`LOCK_WAIT`), polling every 1 to
   100 ms.
@@ -700,16 +730,19 @@ ignored by a plain `cargo test`; CI runs them. The Windows rules below are there
 * **Modes.** Windows has no executable bit, so a directory workspace takes modes from its manifests instead of
   the disk: a file keeps the mode its base revision recorded (so an untouched script keeps `+x` in a diff), a new
   file is a plain file, and a change's own modes are recorded as written. The set of executable paths is kept in
-  the workspace's state (`modes.json`), so a reopened workspace keeps it.
+  the workspace's state (`modes.json`), so a reopened workspace keeps it. An open answered with a workspace this
+  process has open already takes over what another process stored there since.
 * **Symbolic links.** Links that exist are read as links. A change that creates one is refused with
   `validation_failed`, `data.reason` `links_unsupported` and `data.file`, before anything is written (creating
   links needs a privilege on Windows, and a diff that silently wrote a file instead would lie).
 * **The stat cache** keys files by size, last write time, creation time and attributes (the file index is not
   available on stable Rust); hashing catches what the key misses, as on Unix.
-* **The partition lock** of the object store is the file `<state>/roots/<key>/lock`. On Unix it is locked with
-  `File::try_lock_shared`/`File::try_lock` (`flock`, advisory); on Windows it is opened with `share_mode` (read
-  and write shared for a shared lock, nothing shared for an exclusive one), so a sharing violation means "held".
-  Both come from the standard library (Rust 1.89), without unsafe code.
+* **Lock files** (the partition lock of the object store `<state>/roots/<key>/lock`, `opening/<id>` and `claims/<run>`).
+  On Unix they are locked with `File::try_lock_shared`/`File::try_lock` (`flock`, advisory); on Windows they are
+  opened with `share_mode` (read and write shared for a shared lock, nothing shared for an exclusive one), so a
+  sharing violation means "held". Both come from the standard library (Rust 1.89), without unsafe code. A claim
+  removes its file while it holds it on Unix, where whoever locked a file that is no longer at its path tries again;
+  on Windows an open file cannot be removed, so it is closed first, and stays when the next claimant has it already.
 
 ## Tests
 
@@ -726,14 +759,15 @@ namespaces runs them.
 |---|---|
 | `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files; with the Windows rules (test seam): reserved and forbidden names refused, link creation refused, modes taken from the manifests across forks and restarts; name collisions (letter case, NFC and NFD) refused when the file system folds names. |
 | `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive a command run without a launcher), output caps, cancellation, no sandbox without a launcher (`isolation_unavailable` with `data.reason` `machine`). |
-| `tests/commands.rs` | What the executor does on every platform, with a launcher and without one: arguments (quotes, backslashes, empty, Unicode), working directory, scrubbed environment, no standard input, exit code; a missing program; a command and the child it started both end at the deadline, on cancellation, when the command exits, and when the executor's host is killed (with a launcher). The commands are the test binary itself, so nothing needs a shell. |
+| `tests/commands.rs` | What the executor does on every platform, with a launcher and without one: arguments (quotes, backslashes, empty, Unicode), working directory, scrubbed environment, no standard input, exit code; a missing program; a command and the child it started both end at the deadline, on cancellation, when the caller goes away, when the command exits, and when the executor's host is killed (with a launcher); a fork given up while git copies the repository keeps the workspace until git has ended. The commands are the test binary itself, so nothing needs a shell. |
 | `tests/toolchains.rs` | The detected checks of a Rust and of a Go project with the real toolchains on every platform: the baseline variables are enough for the compiler, its linker and its caches. |
-| `tests/launch.rs` | The resident launcher: a launched group and an executor's command die within 2 s when their parent is killed with `SIGKILL`; limits seen by the program itself (`/proc/self/limits`, a write past `file_size_mb`); exit codes and signals forwarded (with and without limits); core dumps disabled; leftovers of the group killed when the program exits; children that call `setsid` killed (Linux, the launcher is a child subreaper) when the command ends, at the deadline, on cancellation and when the parent is killed; a parent that is already gone refused; the launcher leads its own group; limit bounds, platforms, and limits without a launcher refused. |
+| `tests/launch.rs` | The resident launcher: a launched group and an executor's command die within 2 s when their parent is killed with `SIGKILL`; limits seen by the program itself (`/proc/self/limits`, a write past `file_size_mb`); exit codes and signals forwarded (with and without limits); core dumps disabled; leftovers of the group killed when the program exits; children that call `setsid` killed (Linux, the launcher is a child subreaper) when the command ends, at the deadline, on cancellation, when the caller goes away and when the parent is killed; a parent that is already gone refused; the launcher leads its own group; limit bounds, platforms, and limits without a launcher refused. |
 | `tests/sandbox.rs` | The sandbox: writes outside the writable directories refused or kept private (system directories, the repository, the host's home and temporary directories), its workspace and private temporary directory writable (also below the hidden home directory), home hidden, no network, the runtime sockets (under `/run` and `XDG_RUNTIME_DIR`) out of reach and their variables removed, nothing survives the command (`setsid` included), no capabilities, `no_new_privs`, only its own processes in `/proc`, mounts refused; it works where some mounts lie under others; a hidden working directory is an error unless any directory will do; the probe fails closed when a step fails (a home directory that is a file) or `unshare` fails; the executor's tools report the probed levels through `Tool::contained`. |
 | `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`, `Tool::contained` of every tool (the executor's levels for the tools that run programs, `None` for the others). |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
 | `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly; a path with an alias of `.git` refused while the diff is read, before a stale base shows. On Windows the fixtures with a symbolic link or an executable file (15 of 69) are left out (`tests/vdiff_support`). |
 | `tests/across_runs.rs` | Revisions across runs of one root (diff, read and list), confinement to the root, legacy per-run objects, a snapshot interrupted at each write, the core workspace suite, workspaces opened from a revision source (modes, links, every path, each write interrupted, a collection in between, several opens at once), listings that read no file, 100 000 files. |
+| `tests/opening.rs` | Claims of a run (one at a time across two providers, kept through a release, with a fallback provider, in quick succession), one run started through two providers, locks that stay held (retryable errors within seconds), opens that wait leaving the blocking threads free, opens that fail at each write (nothing left behind), identifiers that differ only in case, a directory of another run refused, file modes taken over from another process. |
 | `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted, one partition locked at a time, a snapshot stored after the markers were read, collection only when something may be garbage); a run's directory created ahead of its first workspace, or left empty by a crash, used as it is. |
 | `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |
 | `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. Child runs (revision 1.4): `children_produce_checked_patches_and_the_controller_resolves_a_conflict` (children C18: two children produce checked patches on a `local` repository, the parent applies them with `diff_ref` and gets the children's revisions, two more rewrite the same file, the second is a conflict with `paths`, `expected` and `actual`, a merging child resolves it and the parent finishes on the merge's joined evidence), and `diff_ref`s refused through `StoreArtifacts` (a run that is not a child, a child not joined yet, a diff its result does not list, a digest that does not match). |

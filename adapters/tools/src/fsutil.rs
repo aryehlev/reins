@@ -594,17 +594,18 @@ fn probe_without_writing(root: &Path) -> Option<bool> {
 /// systems hold (`NAME_MAX`).
 pub(crate) const MAX_ENCODED_NAME: usize = 255;
 
-/// Encode an identifier for use as one file name (specification section 12, rule 7): letters,
-/// digits, `_` and `-` stay, every other byte becomes `%XX`, so `.`, `/` and `..` cannot appear.
+/// Encode an identifier for use as one file name (specification section 12, rule 7): lowercase
+/// letters, digits, `_` and `-` stay, every other byte becomes `%XX`, so `.`, `/` and `..` cannot
+/// appear. Capital letters are encoded too: identifiers are compared exactly, and two that differ
+/// only in case would be one name where the file system folds names (NTFS and APFS by default).
 ///
 /// A name longer than [`MAX_ENCODED_NAME`] bytes (an identifier of 200 dots encodes to 600) is
 /// replaced by its long form: `%%` and the hexadecimal SHA-256 of the identifier. `%` itself is
-/// always encoded (`%25`), so `%%` never occurs in a short form and the two forms never collide;
-/// every name that fits keeps the encoding it always had.
+/// always encoded (`%25`), so `%%` never occurs in a short form and the two forms never collide.
 pub(crate) fn encode_name(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
     for byte in id.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-' {
             out.push(char::from(byte));
         } else {
             out.push_str(&format!("%{byte:02X}"));
@@ -616,14 +617,17 @@ pub(crate) fn encode_name(id: &str) -> String {
     out
 }
 
-/// How long a writer of the object store waits for its lock while garbage collection holds it,
-/// and an open of a workspace while another open of it puts its content in place
+/// How long a writer of the object store waits for its lock while garbage collection holds it
 /// ([`lock_file`]): 10 minutes. A constant, not a setting: garbage collection holds a partition
-/// only while it reads the markers and deletes what they do not name, and an open holds its
-/// workspace only while it copies.
+/// only while it reads the markers and deletes what they do not name.
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(600);
 
-/// The first and the longest pause between two attempts of [`poll_lock`].
+/// How long a claim of a run waits for another claimant, and an open of a workspace for another
+/// open of it ([`lock_soon`]): 5 seconds. A constant, not a setting: the holder may be copying a
+/// large repository, or may be stopped, so the caller is told to try again later instead.
+pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(5);
+
+/// The first and the longest pause between two attempts of [`poll_lock`] and [`lock_soon`].
 const LOCK_POLL_MS: (u64, u64) = (1, 100);
 
 /// The two ways a lock file is held.
@@ -657,7 +661,9 @@ impl Drop for FileLock {
 /// for `Exclusive`, read and write for `Shared`), and a sharing violation means it is held;
 /// elsewhere it is `flock` (`File::try_lock`, `File::try_lock_shared`). Both are per open file,
 /// so two holders in one process exclude each other as two processes do, and both are released
-/// by the system when their holder dies.
+/// by the system when their holder dies. A lock on a file that was removed or moved away between
+/// the opening and the locking excludes nobody who opens `path` now: it is given back and counts
+/// as not taken, so a holder may remove its lock file.
 pub(crate) fn try_lock_file(path: &Path, kind: LockKind) -> io::Result<Option<FileLock>> {
     #[cfg(windows)]
     {
@@ -690,15 +696,36 @@ pub(crate) fn try_lock_file(path: &Path, kind: LockKind) -> io::Result<Option<Fi
             .create(true)
             .truncate(false)
             .open(path)?;
-        let taken = match kind {
-            LockKind::Shared => file.try_lock_shared(),
-            LockKind::Exclusive => file.try_lock(),
-        };
-        match taken {
-            Ok(()) => Ok(Some(FileLock { file })),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(error)) => Err(error),
+        try_lock_opened(file, path, kind)
+    }
+}
+
+/// The second half of [`try_lock_file`]: `file` was opened at `path`.
+#[cfg(not(windows))]
+fn try_lock_opened(file: File, path: &Path, kind: LockKind) -> io::Result<Option<FileLock>> {
+    let taken = match kind {
+        LockKind::Shared => file.try_lock_shared(),
+        LockKind::Exclusive => file.try_lock(),
+    };
+    match taken {
+        Ok(()) => {
+            let lock = FileLock { file };
+            Ok(is_at(&lock.file, path)?.then_some(lock))
         }
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Whether `path` still names the open file `file`.
+#[cfg(not(windows))]
+fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata()?;
+    match fs::metadata(path) {
+        Ok(found) => Ok(found.dev() == held.dev() && found.ino() == held.ino()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -722,19 +749,45 @@ pub(crate) fn poll_lock<T>(
             return Ok(lock);
         }
         if waited >= wait {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "the lock stayed held by another process or task for {} s",
-                    wait.as_secs()
-                ),
-            ));
+            return Err(still_held(wait));
         }
         let step = pause.min(wait - waited);
         sleep(step);
         waited += step;
         pause = (pause * 2).min(Duration::from_millis(LOCK_POLL_MS.1));
     }
+}
+
+/// Run `attempt` until it returns a lock, as [`poll_lock`] does, but in async code and for at most
+/// [`OPEN_WAIT`]: the pauses occupy no thread, and a caller that goes away waits no longer.
+/// `attempt` never waits.
+pub(crate) async fn lock_soon<T>(
+    mut attempt: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    let mut waited = Duration::ZERO;
+    let mut pause = Duration::from_millis(LOCK_POLL_MS.0);
+    loop {
+        if let Some(lock) = attempt()? {
+            return Ok(lock);
+        }
+        if waited >= OPEN_WAIT {
+            return Err(still_held(OPEN_WAIT));
+        }
+        tokio::time::sleep(pause).await;
+        waited += pause;
+        pause = (pause * 2).min(Duration::from_millis(LOCK_POLL_MS.1));
+    }
+}
+
+/// The error of a wait that ran out.
+fn still_held(wait: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!(
+            "the lock stayed held by another process or task for {} s",
+            wait.as_secs()
+        ),
+    )
 }
 
 /// Decode standard base64 (with or without padding; ASCII white space is ignored).
@@ -881,6 +934,17 @@ mod tests {
         assert_eq!(encode_name("run_1"), "run_1");
         assert_eq!(encode_name("../x"), "%2E%2E%2Fx");
         assert_eq!(encode_name("50%"), "50%25");
+        assert_eq!(encode_name("Fix-1"), "%46ix-1");
+    }
+
+    /// Identifiers that differ get names that differ also after folding, in both forms.
+    #[test]
+    fn names_stay_apart_where_the_file_system_folds_them() {
+        for id in ["run_a", "é", "a.b", &"a".repeat(200)] {
+            let capitals = id.to_uppercase();
+            let (first, second) = (encode_name(id), encode_name(&capitals));
+            assert_ne!(first.to_lowercase(), second.to_lowercase(), "{id}");
+        }
     }
 
     /// C21: a name whose encoding exceeds 255 bytes gets the long form `%%<sha256>`; the longest
@@ -947,6 +1011,28 @@ mod tests {
         assert_eq!(waited.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(exclusive);
         lock_file(&path, LockKind::Shared, Duration::ZERO).unwrap();
+    }
+
+    /// A lock file that its holder removed after it was opened here, or that moved away with its
+    /// directory, is not the lock any more: whoever opens the path now gets another file.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_lock_file_that_is_gone_does_not_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let open = || {
+            let mut options = fs::OpenOptions::new();
+            options.create(true).truncate(false).write(true);
+            options.open(&path).unwrap()
+        };
+        let exclusive = LockKind::Exclusive;
+        let (late, later) = (open(), open());
+        fs::remove_file(&path).unwrap();
+        assert!(try_lock_opened(late, &path, exclusive).unwrap().is_none());
+        let next = try_lock_file(&path, exclusive).unwrap().unwrap();
+        assert!(try_lock_opened(later, &path, exclusive).unwrap().is_none());
+        drop(next);
+        assert!(try_lock_opened(open(), &path, exclusive).unwrap().is_some());
     }
 
     /// A lock is released when it is dropped, also while a process that is being started still

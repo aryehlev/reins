@@ -62,6 +62,11 @@ const TESTS: &[Test] = &[
     },
     #[cfg(target_os = "linux")]
     Test {
+        name: "children_in_a_new_session_die_when_the_caller_gives_up",
+        run: unix::children_in_a_new_session_die_when_the_caller_gives_up,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
         name: "children_in_a_new_session_die_with_the_parent",
         run: unix::children_in_a_new_session_die_with_the_parent,
     },
@@ -492,6 +497,35 @@ mod unix {
             gone,
             "the child in a new session {pid} outlived the cancellation"
         );
+    }
+
+    /// A caller that goes away while the command runs (its future is dropped) takes the
+    /// command's descendants with it, as the deadline does.
+    #[cfg(target_os = "linux")]
+    pub fn children_in_a_new_session_die_when_the_caller_gives_up() {
+        if !has_setsid() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session");
+        let (executor, cancel) = (executor(Limits::default()), CancelToken::new());
+        let script = "setsid sh -c 'echo $$ > session; exec sleep 600' >/dev/null 2>&1 & \
+                      exec sleep 600";
+        block_on(async {
+            let command = reins_tools::Command::new(sh(script).to_vec(), dir.path())
+                .timeout(Duration::from_secs(60));
+            let started = async {
+                while read_pid(&session).is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                output = executor.run(command, &cancel) => panic!("{output:?}"),
+                () = started => {}
+            }
+        });
+        let (pid, gone) = ends_within(&session, Duration::from_secs(2));
+        assert!(gone, "the child in a new session {pid} outlived the call");
     }
 
     /// When the launcher's parent is killed, the launcher kills every descendant before its

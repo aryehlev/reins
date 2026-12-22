@@ -33,6 +33,10 @@ pub(crate) const ROOTS_DIR: &str = "roots";
 /// The directory of a state directory that holds the runs.
 pub(crate) const RUNS_DIR: &str = "runs";
 
+/// The directory of a state directory that holds the lock files of claimed runs: beside the runs,
+/// because a release moves a run's directory away while its identifier is claimed.
+pub(crate) const CLAIMS_DIR: &str = "claims";
+
 /// The directory of a state directory that released runs pass through.
 pub(crate) const TRASH_DIR: &str = "trash";
 
