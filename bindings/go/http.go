@@ -179,6 +179,7 @@ func ConnectHTTP(ctx context.Context, endpoint, token string, opts HTTPOptions) 
 		inbound:    map[string]*inbound{},
 		done:       make(chan struct{}),
 		readerDone: make(chan struct{}),
+		updates:    make(chan struct{}, 1),
 		http:       h,
 	}
 	close(c.readerDone)

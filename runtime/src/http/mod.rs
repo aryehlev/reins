@@ -9,7 +9,8 @@
 //! Bounds (section 11.7): connections, requests in flight, waiting requests and event streams
 //! per principal, the time to send a request's head (which is also how long an idle
 //! connection stays open) and its body, the size of a body, a request target and a header
-//! section, and the queue of each event stream. See the crate README for the numbers.
+//! section, and the queue of each event stream. The numbers are in docs/reference/runtime.md
+//! ("HTTP limits", "Order of checks").
 //!
 //! Shutting down stops accepting connections, answers every waiting request at once, closes
 //! every event stream, lets the requests in flight finish for a moment, those whose clients left

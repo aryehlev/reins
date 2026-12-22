@@ -1,5 +1,8 @@
 package reins_test
 
+// ConnectHTTP against the real runtime: served handlers, event streams, long polls, refusals and a runtime
+// that restarts; and against small servers whose answers are outside the protocol.
+
 import (
 	"context"
 	"encoding/json"

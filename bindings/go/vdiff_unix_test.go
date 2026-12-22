@@ -2,6 +2,8 @@
 
 package reins_test
 
+// Verified diffs that meet a file that only Unix has: a named pipe.
+
 import (
 	"path/filepath"
 	"reflect"

@@ -1,5 +1,8 @@
 package reins_test
 
+// Spawn, Join and MCPCall of a script, one decision at a time: what is recorded, what is refused, and how
+// an MCP server's requests are answered.
+
 import (
 	"encoding/json"
 	"fmt"

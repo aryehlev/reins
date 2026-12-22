@@ -1008,7 +1008,11 @@ class Leaser:
                     raise Error(Code.NOT_FOUND, f"the remote worker serves no {kind} item {name!r}", data={"kind": kind, "name": name})
         handlers.release(named)
         handlers.withhold(_peer._selection(withdrawal))
-        await self.announce()
+        try:
+            await self.announce()
+        except BaseException:
+            handlers.withhold(named)  # the runtime may not know them: an agent that needs them announces them again
+            raise
         provides = (self.announced or {}).get("provides") or {}
         return ProvidedNames(**{
             kind: sorted(item["name"] for item in provides.get(kind) or []) for kind in _peer.KINDS

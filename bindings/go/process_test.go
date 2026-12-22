@@ -2,6 +2,9 @@
 
 package reins_test
 
+// The runtime is killed in the middle of calls: every call, handler and subscription ends at once and says
+// how it exited. Many runs at a time on one runtime.
+
 import (
 	"context"
 	"errors"

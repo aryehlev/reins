@@ -11,9 +11,7 @@
 //! `{"task": string, "context"?: string, "paths"?: [string], "checks"?: [check]}` — what
 //! `Task::controller_input()` produces. `context` is extra text from the host; `paths` are files
 //! the loop reads (with `workspace.read`, when it is known) before the first model call and puts
-//! into the first message; `checks` adds checks for this task (same form as the option), which is
-//! how `CodingAgent` (feature `tools`) passes per-task checks (see
-//! `docs/missing-primitives.md`).
+//! into the first message; `checks` adds checks for this task (same form as the option).
 //!
 //! # Flow
 //!
@@ -217,9 +215,9 @@ impl Repair {
         self
     }
 
-    /// Make tool specifications known: the tools of the run, from `Tool::spec()`. The protocol
-    /// gives a controller no way to learn them (see `docs/missing-primitives.md`), and the model
-    /// request needs their descriptions and input schemas.
+    /// Make tool specifications known: the tools of the run, from `Tool::spec()`. The model
+    /// request needs their descriptions and input schemas. [`configure`](Self::configure) and the
+    /// factories of [`register_run_aware`](crate::register::register_run_aware) do this for you.
     #[must_use]
     pub fn tools(mut self, specs: &[ToolSpec]) -> Self {
         for spec in specs {

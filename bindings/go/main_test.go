@@ -1,5 +1,8 @@
 package reins_test
 
+// What the tests of this package share: finding or building the runtime, connecting to it, and checking
+// every line the package sends against the protocol's schemas.
+
 import (
 	"bytes"
 	"context"

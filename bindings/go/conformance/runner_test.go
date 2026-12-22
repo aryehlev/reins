@@ -1,5 +1,8 @@
 package conformance
 
+// The compatibility suite of conformance/scenarios for this package, over a pipe and over HTTP. With
+// REINS_CONFORMANCE_RESULTS set to a directory it writes go.json there.
+
 import (
 	"bufio"
 	"bytes"

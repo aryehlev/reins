@@ -1,5 +1,8 @@
 package reins_test
 
+// Agents end to end: one that repairs a file in a disposable workspace with coding.Repair, a served model
+// and a check of the host, gates that name checks of the run, and run IDs that the host chooses.
+
 import (
 	"context"
 	"encoding/json"
@@ -7,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	reins "github.com/aryehlev/reins/bindings/go"
 	"github.com/aryehlev/reins/bindings/go/coding"
@@ -243,6 +247,48 @@ func TestAnAgentProvidesWhatAGivenClientLacks(t *testing.T) {
 	again := reins.New(reins.Config{Client: client, Loop: reins.HostLoop("finisher", finisher)})
 	if _, err := again.Start(ctx, reins.Task{Goal: "echo"}); err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+}
+
+// Agents on one client that need the same controller take turns: until the runtime took the provide of
+// the first, the second starts nothing, because the runtime would refuse its run; and a provide that
+// failed is sent again.
+func TestAgentsOnAGivenClientWaitForItsProvide(t *testing.T) {
+	client, fake := attachWireListing(t, reins.Options{}, reins.CapProvide)
+	start := func(ctx context.Context) error {
+		agent := reins.New(reins.Config{Client: client, Loop: reins.HostLoop("finisher", finisher)})
+		_, err := agent.Start(ctx, reins.Task{Goal: "echo"})
+		return err
+	}
+	refuse := func(request map[string]any, code reins.Code) {
+		fake.send(map[string]any{"v": 1, "id": request["id"], "error": map[string]any{"code": code, "message": "no"}})
+	}
+	first := make(chan error, 1)
+	go func() { first <- start(timeout(t)) }()
+	request, index := fake.await(0, 10*time.Second, op("provide"))
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := start(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the second agent did not wait: %v", err)
+	}
+	if sent := fake.all(); len(sent) != index+1 {
+		t.Fatalf("the second agent sent %v", sent[index+1:])
+	}
+	refuse(request, reins.CodeInternal)
+	if err := <-first; !reins.IsCode(err, reins.CodeInternal) {
+		t.Fatalf("the provide failed, and Start answered %v", err)
+	}
+
+	go func() { first <- start(timeout(t)) }()
+	request, index = fake.await(index+1, 10*time.Second, op("provide"))
+	fake.send(map[string]any{"v": 1, "id": request["id"], "result": map[string]any{"provides": map[string]any{
+		"controllers": []string{"finisher"}, "tools": []string{}, "models": []string{},
+		"policies": []string{}, "context_builders": []string{}, "observers": []string{},
+	}}})
+	request, _ = fake.await(index+1, 10*time.Second, op("start"))
+	refuse(request, reins.CodeConflict)
+	if err := <-first; !reins.IsCode(err, reins.CodeConflict) {
+		t.Fatalf("Start answered %v", err)
 	}
 }
 

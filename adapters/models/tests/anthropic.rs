@@ -1,5 +1,10 @@
-//! The Anthropic adapter against a local mock server: request bodies, stream decoding, usage and
-//! cost, errors, retries, cancellation, deadlines and credential handling.
+//! The Anthropic adapter against a local mock server: request bodies, stream decoding (also split
+//! at every byte), stop reasons, the raw round trip, refusal fallbacks and tool-call indexes around
+//! them, usage and cost, HTTP errors, retries and `retry-after`, errors in the middle of a stream,
+//! malformed streams, cancellation (the server sees the connection close), deadlines, credentials
+//! and their redaction, refused redirects (the second host receives nothing), blank text, structured
+//! answers, images and documents. Also the wire recordings (replay, scrubbing, the recorder) and the
+//! live tests, which are ignored unless they are asked for.
 
 mod support;
 

@@ -3,7 +3,7 @@
 //
 //     new Agent({ tools: tools.combine(tools.editing(), tools.host(lint)), ... })
 //
-// The built-in tools are those of the runtime's toolbox (runtime/README.md); exec.run exists only
+// The built-in tools are those of the runtime (docs/reference/tools.md, "Tools"); exec.run exists only
 // when the runtime's settings list commands under tools.exec.
 
 import { ToolSet, builtinTools, hostTools, workerTools } from "./agent.ts";

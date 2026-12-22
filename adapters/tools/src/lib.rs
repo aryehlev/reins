@@ -15,7 +15,39 @@
 //!   result hashes; [`verified`] reads it on the host side and applies it to a directory after
 //!   checking every base hash.
 //!
-//! See `README.md` for the design and its limits.
+//! # With an `EngineBuilder`
+//!
+//! `README.md` shows the tools in an `Agent`. The same parts in an engine you build yourself:
+//!
+//! ```
+//! use std::path::Path;
+//! use std::sync::Arc;
+//!
+//! use reins_core::engine::Engine;
+//! use reins_core::store::{MemoryStore, Store};
+//! use reins_tools::{DirWorkspaces, Executor, StoreArtifacts, Toolbox};
+//!
+//! async fn engine(state: &Path) -> Result<Engine, Box<dyn std::error::Error>> {
+//!     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+//!     let executor = Arc::new(Executor::new());
+//!     let workspaces = DirWorkspaces::builder(state)
+//!         .executor(executor.clone())
+//!         .build()?;
+//!     let toolbox =
+//!         Toolbox::new(executor.clone()).artifacts(StoreArtifacts::new(store.clone()));
+//!
+//!     let mut builder = Engine::builder()
+//!         .store(store)
+//!         .workspaces(Arc::new(workspaces))
+//!         .isolation(&executor.available().await);
+//!     for tool in toolbox.tools() {
+//!         builder = builder.tool(tool);
+//!     }
+//!     Ok(builder.build()?) // add your controllers and models before this
+//! }
+//! ```
+//!
+//! What each part does, its options and its limits: `docs/reference/tools.md` in the repository.
 
 pub mod artifacts;
 pub mod exec;
@@ -44,3 +76,8 @@ pub use verified::{fetch, VerifiedDiff, VerifiedFile};
 pub use workspace::{
     DirWorkspace, DirWorkspaces, DirWorkspacesBuilder, GcReport, GitMode, WorkspaceOptions,
 };
+
+/// The examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

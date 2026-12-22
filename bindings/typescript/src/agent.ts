@@ -393,41 +393,43 @@ export class Agent {
       );
     }
     const need = this.#needed();
-    const missing: string[] = [];
-    const controllers: Record<string, Controller> = {};
-    const tools: Tool[] = [];
-    const models: Record<string, ModelProvider> = {};
-    const policies: Record<string, Policy> = {};
-    for (const [name, controller] of need.controllers) {
-      if (client.serves("controller", name)) continue;
-      missing.push(`controller ${name}`);
-      controllers[name] = controller;
-    }
-    for (const tool of need.tools) {
-      if (client.serves("tool", tool.spec.name)) continue;
-      missing.push(`tool ${tool.spec.name}`);
-      tools.push(tool);
-    }
-    for (const [name, model] of need.models) {
-      if (client.serves("model", name)) continue;
-      missing.push(`model ${name}`);
-      models[name] = model;
-    }
-    for (const [name, policy] of need.policies) {
-      if (client.serves("policy", name)) continue;
-      missing.push(`policy ${name}`);
-      policies[name] = policy;
-    }
-    if (missing.length > 0) {
-      if (!client.canServe) {
-        missing.sort();
-        throw composition(
-          `reins: AgentConfig.client does not serve what the configuration needs (${missing.join(", ")}) and cannot provide it (the host capability provide was not negotiated); serve it in the ClientOptions of Client.connect, or leave client unset so that the agent connects`,
-        );
+    await client.exclusive(async () => {
+      const missing: string[] = [];
+      const controllers: Record<string, Controller> = {};
+      const tools: Tool[] = [];
+      const models: Record<string, ModelProvider> = {};
+      const policies: Record<string, Policy> = {};
+      for (const [name, controller] of need.controllers) {
+        if (client.provides("controllers", name)) continue;
+        missing.push(`controller ${name}`);
+        controllers[name] = controller;
       }
-      // A shared client that negotiated provide serves the rest itself (revision 1.4).
-      await client.serve({ controllers, tools, models, policies });
-    }
+      for (const tool of need.tools) {
+        if (client.provides("tools", tool.spec.name)) continue;
+        missing.push(`tool ${tool.spec.name}`);
+        tools.push(tool);
+      }
+      for (const [name, model] of need.models) {
+        if (client.provides("models", name)) continue;
+        missing.push(`model ${name}`);
+        models[name] = model;
+      }
+      for (const [name, policy] of need.policies) {
+        if (client.provides("policies", name)) continue;
+        missing.push(`policy ${name}`);
+        policies[name] = policy;
+      }
+      if (missing.length > 0) {
+        if (!client.canServe) {
+          missing.sort();
+          throw composition(
+            `reins: AgentConfig.client does not serve what the configuration needs (${missing.join(", ")}) and cannot provide it (the host capability provide was not negotiated); serve it in the ClientOptions of Client.connect, or leave client unset so that the agent connects`,
+          );
+        }
+        // A shared client that negotiated provide serves the rest itself (revision 1.4).
+        await client.serveNow({ controllers, tools, models, policies });
+      }
+    });
     checkCapabilities(client, need.controllers);
   }
 

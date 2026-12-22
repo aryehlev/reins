@@ -1,5 +1,8 @@
 package worker_test
 
+// worker.Serve on pipes: the handshake and what depends on it, requests, cancelling, deadlines, broken
+// input, and how it stops.
+
 import (
 	"bufio"
 	"bytes"

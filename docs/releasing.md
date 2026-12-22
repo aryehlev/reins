@@ -258,7 +258,7 @@ The commands below do the same by hand on the release machine; steps 1 and 8 to 
    bench/run.sh
    ```
 8. **Live smoke tests and live wire recordings** (with the owner's own keys in the environment, never
-   committed): see "Wire recordings" and the live tests in [`adapters/models/README.md`](../adapters/models/README.md).
+   committed): see [wire recordings](reference/models.md#wire-recordings) and [live tests](reference/models.md#live-tests).
    They are not part of the offline verification and were never run here. To record (section 2, item 4):
 
    ```sh

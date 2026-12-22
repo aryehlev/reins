@@ -1,3 +1,6 @@
+// ReinsError and the registry: the 28 codes of version 1 against the protocol's schema, codes of
+// applications (x_...), and errors to and from the objects of the wire.
+
 import assert from "node:assert/strict";
 import { test } from "node:test";
 

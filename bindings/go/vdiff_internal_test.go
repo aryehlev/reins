@@ -1,5 +1,8 @@
 package reins
 
+// Verified diffs when writing fails or another process interferes, simulated from inside the package, and
+// the rules of Windows on every system.
+
 import (
 	"encoding/json"
 	"errors"

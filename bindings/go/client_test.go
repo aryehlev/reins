@@ -1,5 +1,8 @@
 package reins_test
 
+// The host operations against the runtime: hello, start, events, cancel, run IDs that exist already or not
+// at all, and the wire form of pending requests.
+
 import (
 	"context"
 	"encoding/json"

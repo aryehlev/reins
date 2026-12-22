@@ -1,3 +1,6 @@
+// The JSON layer: strict parsing (duplicate members, unpaired surrogates, lines over the limit, depth),
+// numbers kept exactly, the RFC 8785 form with its digests, and the text that serde_json writes.
+
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";

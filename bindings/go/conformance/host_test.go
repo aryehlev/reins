@@ -1,5 +1,8 @@
 package conformance
 
+// The host of the compatibility suite: the controllers, tools, models and policies that a scenario
+// describes, served through the public package.
+
 import (
 	"context"
 	"encoding/json"

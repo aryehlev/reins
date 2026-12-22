@@ -1,3 +1,10 @@
+// The client against the real runtime: every host operation; the flags of the runtime process, with
+// isolationClaims "refuse" disabling a host tool that declares process isolation (not_contained),
+// which runs by default; aborted waits, which never cancel a run; wait near its deadline; events of
+// types this version does not know; artifacts checked against their descriptor; subscriptions ended by
+// either side. The last test runs a host program without a terminal: in a new session, with its
+// standard input closed and an empty environment, it answers an approval and prints the result.
+
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";

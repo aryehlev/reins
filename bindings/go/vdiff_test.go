@@ -1,5 +1,8 @@
 package reins_test
 
+// Verified diffs that are malformed, that name .git in any disguise, or that meet links and large files;
+// and reading one from a run.
+
 import (
 	"encoding/json"
 	"os"

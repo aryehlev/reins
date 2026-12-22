@@ -52,12 +52,17 @@
 //! 1 to 64 characters of `a-z`, `0-9`, `_` and `-` get a file (the engine's owners do); the
 //! leases of other owners are honoured until they expire.
 //!
-//! The crate's `README.md` describes the file layout, the concurrency and durability guarantees
-//! and the limits.
+//! `docs/reference/sqlite.md` of the repository describes the file layout, the concurrency and
+//! durability guarantees and the limits.
 
 pub mod fs;
 mod owners;
 mod schema;
+
+/// The examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -250,6 +255,7 @@ impl SqliteStore {
     /// Fails with `internal` and `data.reason`: `schema_too_new` (written by a newer release;
     /// `data.found`, `data.supported`), `not_a_reins_store` (an SQLite database of another
     /// application), `schema_incomplete` (a store of this version that lacks tables),
+    /// `schema_unreadable` (the stored schema version is missing or not a number),
     /// `not_a_database`, `corrupt` (a damaged file), `wal_unavailable` (an in-memory database, or a
     /// file system without the shared memory WAL needs), `busy` (locked beyond the busy timeout;
     /// retryable), `network_filesystem` (the file's directory is on a network or FUSE file system;

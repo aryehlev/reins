@@ -1,5 +1,8 @@
 package reins_test
 
+// Two languages in one run: a script of this Go host calls a tool of a Python worker that the runtime
+// starts. Skipped without python3.
+
 import (
 	"encoding/json"
 	"fmt"

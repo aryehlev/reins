@@ -108,8 +108,9 @@ export interface ServeOptions {
    */
   contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
   /**
-   * Observers by name (section 7.9, revision 1.4), served as observer:<name>; a run names one in
-   * observers. They are provided only when the runtime's hello offers the worker capability provide.
+   * Observers by name (section 7.9, revision 1.4), served as observer:<name>. No run names one: it
+   * receives the events of the runs whose configuration names this worker. They are provided only
+   * when the runtime's hello offers the worker capability provide.
    */
   observers?: Readonly<Record<string, Observer | ObserverFunction>>;
   /** Names the worker in hello. Default "reins-ts-worker". */

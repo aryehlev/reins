@@ -1,5 +1,7 @@
 package reins
 
+// A script that waits for something else than its context is found out, and one that computes is not.
+
 import (
 	"context"
 	"encoding/json"

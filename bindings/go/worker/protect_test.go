@@ -2,6 +2,9 @@
 
 package worker_test
 
+// A worker whose tool prints, by itself and through a child process: standard output carries only the
+// protocol.
+
 import (
 	"bufio"
 	"bytes"

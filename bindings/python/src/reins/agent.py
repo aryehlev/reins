@@ -191,7 +191,8 @@ class Agent:
     cannot be combined with ``client``. ``runtime`` and ``runtime_options`` (keyword arguments of
     :func:`reins.aio.connect`) start that runtime on first use; the agent adds what it serves (the loop's
     controllers, host tools, served models and policy). ``client`` is an existing connection to use
-    instead; it must serve what the configuration needs, and the agent does not close it.
+    instead: the agent serves on it what the configuration needs and the connection does not serve yet, and
+    refuses it when that is not possible (``client.can_serve``). The agent does not close it.
     """
 
     def __init__(
@@ -325,29 +326,30 @@ class Agent:
                 "runtime with --store (store= of reins.aio.connect), or leave client out"
             )
         need = self._served()
-        handlers = client._conn.handlers
-        missing = {
-            kind: {name: item for name, item in items.items() if name not in getattr(handlers, kind)}
-            for kind, items in need.items()
-        }
-        missing = {kind: items for kind, items in missing.items() if items}
-        if missing:
-            if not client.can_serve:
-                listed = sorted(
-                    f"{kind[:-1] if kind != 'policies' else 'policy'} {name}" for kind, items in missing.items() for name in items
+        async with client._updates:
+            provided = client._conn.handlers.names()
+            missing = {
+                kind: {name: item for name, item in items.items() if name not in getattr(provided, kind)}
+                for kind, items in need.items()
+            }
+            missing = {kind: items for kind, items in missing.items() if items}
+            if missing:
+                if not client.can_serve:
+                    listed = sorted(
+                        f"{kind[:-1] if kind != 'policies' else 'policy'} {name}" for kind, items in missing.items() for name in items
+                    )
+                    raise _composition(
+                        f"the client does not serve what the configuration needs ({', '.join(listed)}) and cannot provide "
+                        "it (the host capability provide was not negotiated); serve it in the options of reins.aio.connect, "
+                        "or leave client out so that the agent connects"
+                    )
+                # A shared client that negotiated provide serves the rest itself (revision 1.4).
+                await client._serve(
+                    missing.get("controllers"),
+                    list((missing.get("tools") or {}).values()),
+                    missing.get("models"),
+                    missing.get("policies"),
                 )
-                raise _composition(
-                    f"the client does not serve what the configuration needs ({', '.join(listed)}) and cannot provide "
-                    "it (the host capability provide was not negotiated); serve it in the options of reins.aio.connect, "
-                    "or leave client out so that the agent connects"
-                )
-            # A shared client that negotiated provide serves the rest itself (revision 1.4).
-            await client.serve(
-                controllers=missing.get("controllers"),
-                tools=list((missing.get("tools") or {}).values()),
-                models=missing.get("models"),
-                policies=missing.get("policies"),
-            )
         _check_capabilities(client, need["controllers"])
 
     async def start(self, task: Task | Mapping[str, Any], *, run: str | None = None) -> "Run":

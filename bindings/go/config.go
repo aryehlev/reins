@@ -112,7 +112,7 @@ type ControllerSpec struct {
 }
 
 // Builtin selects a controller compiled into the runtime: "one-pass", "repair",
-// "coding.repair" or "coding.review" (see the runtime's README).
+// "coding.repair" or "coding.review" (see docs/reference/coding.md).
 func Builtin(name string, options map[string]any) ControllerSpec {
 	return ControllerSpec{Kind: KindBuiltin, Name: name, Options: options}
 }
@@ -157,7 +157,7 @@ func ServedModel(provider string, model Model) ModelBinding {
 }
 
 // Anthropic binds a role to the runtime's built-in Anthropic adapter. The adapter reads its
-// credential from the runtime's environment (see the reins-models README); options such as
+// credential from the runtime's environment (see docs/reference/models.md); options such as
 // {"api_key_env": "NAME"} name the variable, never the value.
 func Anthropic(model string) ModelBinding {
 	return ModelBinding{Provider: "anthropic", Model: model}

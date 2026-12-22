@@ -1,4 +1,5 @@
-//! The event-stream parser gives the same events however the bytes are split.
+//! The event-stream parser gives the same events however the bytes are split (at every byte and in
+//! random pieces), accepts every line ending and refuses events that are too large.
 
 use reins_models::sse::{SseEvent, SseParser};
 

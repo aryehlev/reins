@@ -31,6 +31,7 @@ import {
   servedOf,
   servedProvides,
   servedProvision,
+  shownNames,
   splitLines,
   surrogateError,
   versionError,
@@ -81,7 +82,7 @@ import { type VerifiedDiff, verifiedDiffOf } from "./vdiff.ts";
 export const RUNTIME_ENV = "REINS_RUNTIME";
 
 /**
- * Flags of the runtime process (see the runtime's README). The allowlists are settings of the
+ * Flags of the runtime process (docs/reference/runtime.md, "Flags"). The allowlists are settings of the
  * runtime, not of a run: they decide which endpoint and which variable of the runtime's
  * environment a run configuration may name.
  */
@@ -416,6 +417,16 @@ class RuntimeProcess {
 
 const described = new WeakSet<Error>();
 
+/** What Client.serve adds: the kinds of ClientOptions, by the same names. */
+export interface ServeItems {
+  controllers?: Readonly<Record<string, Controller | ControllerFunction>>;
+  tools?: readonly Tool[];
+  models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
+  policies?: Readonly<Record<string, Policy | PolicyFunction>>;
+  contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
+  observers?: Readonly<Record<string, Observer | ObserverFunction>>;
+}
+
 /**
  * A connection to a runtime. Every operation returns a promise and takes an AbortSignal, which
  * stops waiting for the reply; aborting never cancels a run (only cancel does).
@@ -439,6 +450,7 @@ export class Client implements SubscriptionOwner {
   /** The capabilities each controller declared in a provide the runtime took (revision 1.4). */
   private readonly declared = new Map<string, string[]>();
   private readonly served: Served;
+  private updating: Promise<unknown> = Promise.resolve();
   private readonly responder: Responder;
   private readonly readerDone: Promise<void>;
   private closing: Promise<void> | undefined;
@@ -696,6 +708,11 @@ export class Client implements SubscriptionOwner {
     return this.negotiated.includes(name);
   }
 
+  /** @internal Whether the runtime was told that this connection serves the item. */
+  provides(kind: Kind, name: string): boolean {
+    return shownNames(this.served, kind).includes(name);
+  }
+
   /** Whether this connection serves a controller, tool, model provider, policy, context builder or observer of that name. */
   serves(kind: "controller" | "tool" | "model" | "policy" | "context_builder" | "observer", name: string): boolean {
     const served = this.served;
@@ -813,16 +830,24 @@ export class Client implements SubscriptionOwner {
    * not provided.
    */
   async serve(
-    items: {
-      controllers?: Readonly<Record<string, Controller | ControllerFunction>>;
-      tools?: readonly Tool[];
-      models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
-      policies?: Readonly<Record<string, Policy | PolicyFunction>>;
-      contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
-      observers?: Readonly<Record<string, Observer | ObserverFunction>>;
-    },
+    items: ServeItems,
     options: CallOptions = {},
   ): Promise<ProvidedNames> {
+    return this.exclusive(() => this.serveNow(items, options));
+  }
+
+  /**
+   * @internal Runs change once the changes of what this client serves before it have ended: before
+   * the runtime took a provide, its handlers are in place, but a run that needs them is refused.
+   */
+  exclusive<T>(change: () => Promise<T>): Promise<T> {
+    const turn = this.updating.then(change);
+    this.updating = turn.catch(() => undefined);
+    return turn;
+  }
+
+  /** @internal serve for a caller in exclusive. */
+  async serveNow(items: ServeItems, options: CallOptions = {}): Promise<ProvidedNames> {
     const added = servedMaps(items);
     const names: Selection = {};
     for (const kind of KINDS) {

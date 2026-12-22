@@ -1,5 +1,8 @@
 package reins_test
 
+// Every conversation of protocol/fixtures/journal, played to a served script, and the digests of its
+// actions computed again.
+
 import (
 	"bufio"
 	"bytes"

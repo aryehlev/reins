@@ -207,10 +207,15 @@ type Trial struct {
 // not apply is the tool's error. The fork stays a workspace of the run until it is discarded:
 //
 //	trial, err := ctx.Trial(patch)
-//	if err != nil { return ctx.Blocked("the patch does not apply", nil) }
 //	defer trial.Close()
-//	if _, err := trial.Tool("check.run", nil); err != nil { return ctx.Blocked("checks fail", nil) }
+//	if err != nil { return ctx.Blocked("the patch does not apply", nil) }
+//	checked, err := trial.Tool("check", map[string]any{"name": "go.test"})
+//	if err != nil { return reins.Outcome{}, err }
+//	if !checked.Evidence[0].Passed { return ctx.Blocked("the tests fail", nil) }
 //	return trial.Success(output)
+//
+// When the patch does not apply, Trial returns the fork together with the error, so that Close
+// discards it. Close of a nil trial does nothing.
 func (s *ScriptContext) Trial(patch string) (*Trial, error) {
 	forked, err := s.Tool("workspace.fork", nil)
 	if err != nil {

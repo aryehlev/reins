@@ -1,5 +1,8 @@
 package reins_test
 
+// How errors and panics of handlers reach a run, what the runtime refuses and with which data, and a
+// runtime that does not start.
+
 import (
 	"context"
 	"encoding/json"

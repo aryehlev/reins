@@ -1,0 +1,1 @@
+windows_of() returns every run of size neighbouring numbers.

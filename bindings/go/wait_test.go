@@ -1,5 +1,7 @@
 package reins_test
 
+// Client.Wait close to its deadline asks a few times, not again and again.
+
 import (
 	"context"
 	"errors"

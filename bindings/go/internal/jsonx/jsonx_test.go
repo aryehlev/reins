@@ -1,5 +1,7 @@
 package jsonx
 
+// Canonical JSON (RFC 8785) and the text of numbers, compared with the hashes of the protocol's fixtures.
+
 import (
 	"crypto/sha256"
 	"encoding/hex"

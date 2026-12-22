@@ -39,9 +39,9 @@
 //! A modern tool may answer with an `InputRequiredResult` (multi round-trip requests). Roots
 //! requests are answered by the adapter from the call's workspace ([`ServerConfig::roots`]);
 //! elicitation and sampling become the error `tool_failed` with `data.reason` `input_required`,
-//! a continuation handle and the requests in the shape of the specification's section 6.8.8,
+//! a continuation handle and the requests in the shape of the protocol's section 6.8.8,
 //! which a script's `mcp_call` loop answers with `input` and `model` actions before it calls the
-//! companion tool. See the crate README.
+//! companion tool. The whole exchange is in `docs/reference/mcp.md`, "Input requests".
 //!
 //! # What a tool may do
 //!
@@ -56,11 +56,12 @@
 //! # Results
 //!
 //! A tool's value is `{"content": [...], "structured": ...}`: the content blocks of the MCP
-//! result, converted (see the crate README for the shapes), and its `structuredContent` when there
-//! is one. Content beyond [`McpOptions::max_inline_bytes`] is stored as an artifact of the run
-//! when a store is configured ([`McpOptions::artifacts`]) and appears as an artifact reference,
-//! as the large outputs of other tools do. A result with `isError` is the error `tool_failed`,
-//! whose message carries the server's text so that a model can correct its call.
+//! result, converted (the shapes are in `docs/reference/mcp.md`, "Values"), and its
+//! `structuredContent` when there is one. Content beyond [`McpOptions::max_inline_bytes`] is stored
+//! as an artifact of the run through the call's artifacts handle
+//! ([`ToolCall::artifacts`](reins_core::tool::ToolCall::artifacts)) and appears as an artifact
+//! reference, as the large outputs of other tools do. A result with `isError` is the error
+//! `tool_failed`, whose message carries the server's text so that a model can correct its call.
 //!
 //! # Processes
 //!
@@ -212,3 +213,8 @@ pub fn companion_server(name: &str) -> Option<&str> {
     config::check_server_name(server).ok()?;
     Some(server)
 }
+
+/// The examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

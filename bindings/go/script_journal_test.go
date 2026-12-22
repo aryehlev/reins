@@ -1,5 +1,8 @@
 package reins_test
 
+// Journals shared with Rust: a small Rust program and a Go script take the same decisions from journals
+// that either of them wrote. Skipped without cargo.
+
 import (
 	"bufio"
 	"bytes"

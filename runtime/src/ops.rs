@@ -347,7 +347,8 @@ impl Ops {
         for (name, record) in later {
             if let Err(error) = self.store.put_artifact(run, record).await {
                 // The run goes on; a process that recovers it needs the announcement in effect
-                // there, which it cannot have before it recovered (see the README).
+                // there, which it cannot have before it recovered (docs/reference/runtime.md,
+                // "Announce").
                 self.remote.log().say(format_args!(
                     "the announcement of the remote worker {name} could not be stored with the run {run}: {error}"
                 ));

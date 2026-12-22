@@ -1,2 +1,2 @@
-def slug(title):
-    return title.lower().replace(" ", "-")
+def slug_of(title):
+    return title

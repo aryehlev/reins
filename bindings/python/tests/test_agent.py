@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import pytest
 import reins
 from reins import _json, _schema, coding, tools
 
+import test_fake
 from conftest import Tracer, run
 
 
@@ -153,6 +155,48 @@ def test_an_agent_on_a_shared_client_serves_what_is_missing_by_provide(runtime: 
             assert "finisher" not in client._conn.handlers.controllers
         finally:
             await client.close()
+
+    run(main())
+
+
+def test_agents_on_a_shared_client_wait_for_its_provide(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Agents on one client that need the same controller take turns: until the runtime took the provide of the
+    first, the second starts nothing, because the runtime would refuse its run; and a provide that failed is sent
+    again."""
+    monkeypatch.setattr(test_fake, "FAKE_CAPABILITIES", [*test_fake.FAKE_CAPABILITIES, "provide"])
+
+    async def main() -> None:
+        client, fake = await test_fake.attach_fake()
+
+        async def start() -> None:
+            await reins.Agent(client=client, loop=reins.host_loop("finisher", finisher)).start(reins.Task(goal="x"))
+
+        def refuse(request: dict[str, Any], code: str) -> None:
+            fake.send({"v": 1, "id": request["id"], "error": {"code": code, "message": "no"}})
+
+        first = asyncio.create_task(start())
+        request = await fake.next()
+        assert request["op"] == "provide"
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(start(), 0.1)
+        await fake.silent(0.05)
+        refuse(request, "internal")
+        with pytest.raises(reins.Error, match="no"):
+            await first
+
+        first = asyncio.create_task(start())
+        request = await fake.next()
+        assert request["op"] == "provide" and request["params"]["provides"] == {"controllers": [{"name": "finisher"}]}
+        names = {kind: [] for kind in ("tools", "models", "policies", "context_builders", "observers")}
+        fake.send({"v": 1, "id": request["id"], "result": {"provides": {"controllers": ["finisher"], **names}}})
+        request = await fake.next()
+        assert request["op"] == "start"
+        refuse(request, "conflict")
+        with pytest.raises(reins.Error) as raised:
+            await first
+        assert raised.value.code == reins.Code.CONFLICT
+        fake.check()
+        await client.close()
 
     run(main())
 

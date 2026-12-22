@@ -1,5 +1,10 @@
 package conformance
 
+// The HTTP transport of the Go runner (conformance/README.md, "Transports"): the runtime serves
+// its HTTP endpoint only; the scenario's host is a client of reins.ConnectHTTP that serves the
+// host's controllers, tools and models as the remote worker "conformance-host"; other
+// principals' steps go through clients of their own.
+
 import (
 	"bufio"
 	"bytes"
@@ -18,11 +23,6 @@ import (
 	reins "github.com/aryehlev/reins/bindings/go"
 	"github.com/aryehlev/reins/bindings/go/internal/httpruntime"
 )
-
-// The HTTP transport of the Go runner (conformance/README.md, "Transports"): the runtime serves
-// its HTTP endpoint only; the scenario's host is a client of reins.ConnectHTTP that serves the
-// host's controllers, tools and models as the remote worker "conformance-host"; other
-// principals' steps go through clients of their own.
 
 // hostWorker is the remote worker name the runner's host announces.
 const hostWorker = "conformance-host"

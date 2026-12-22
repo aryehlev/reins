@@ -1,5 +1,8 @@
 package conformance
 
+// The scenario format's templates and patterns (conformance/README.md, "Templates" and
+// "Patterns"). JSON values are decoded with UseNumber, so numbers are json.Number.
+
 import (
 	"bytes"
 	"encoding/json"
@@ -10,9 +13,6 @@ import (
 	"strings"
 	"unicode/utf8"
 )
-
-// The scenario format's templates and patterns (conformance/README.md, "Templates" and
-// "Patterns"). JSON values are decoded with UseNumber, so numbers are json.Number.
 
 // vars holds what earlier steps saved.
 type vars map[string]any

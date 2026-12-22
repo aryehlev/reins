@@ -79,8 +79,8 @@ pub fn review_run_factory() -> Arc<RunControllerFactory> {
 /// "options": {...}}`; the factory builds the controller from `options`
 /// (`repair-options.schema.json`, `review-options.schema.json`) when the run starts and whenever
 /// it is recovered. `specs` are the specifications of the tools the engine offers (from
-/// `Tool::spec()`): the protocol gives a controller no way to learn them, and the engine gives a
-/// factory nothing but the options, so the factories capture them here. Tools a run gets from an
+/// `Tool::spec()`): the engine gives such a factory nothing but the options, so the factories
+/// capture the specifications here. Tools a run gets from an
 /// [`Extensions`](reins_core::extensions::Extensions) resolver are not among them; build the
 /// controller with [`builtin`] in the resolver for those (see the [module documentation](self)).
 /// Bad options refuse `start` with `validation_failed` (stage `config`).

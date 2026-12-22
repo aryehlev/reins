@@ -1,1 +1,1 @@
-total() leaves out the first price.
+total_price() leaves out the first price.

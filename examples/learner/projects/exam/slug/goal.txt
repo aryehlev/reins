@@ -1,1 +1,1 @@
-slug() makes bad URLs from some titles.
+Make slug_of() pass its tests.

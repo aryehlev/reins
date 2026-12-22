@@ -1,5 +1,9 @@
 package reins_test
 
+// What a host serves, end to end against the runtime, over a pipe and over HTTP: capabilities of single
+// controllers, run information, changing what is served, context builders and observers, artifacts of a tool,
+// images, structured answers, Trial and Ask.
+
 import (
 	"context"
 	"encoding/base64"
@@ -17,12 +21,6 @@ import (
 	reins "github.com/aryehlev/reins/bindings/go"
 	"github.com/aryehlev/reins/bindings/go/tools"
 )
-
-// The tests of this file play protocol revision 1.4 (run information, per-controller
-// capabilities, provide and the remote worker's update, served context builders and observers,
-// artifacts of host-served tools, media and structured requests, Trial and Ask) end to end
-// against the runtime built from the tree, over pipes (Connect) and over HTTP (ConnectHTTP
-// serving as the remote worker go-host).
 
 var transports = []string{"pipes", "http"}
 

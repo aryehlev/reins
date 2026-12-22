@@ -1,4 +1,5 @@
-//! Recording and replaying calls; binding roles to providers with the router.
+//! Recording and replaying calls; binding roles to providers with the router, its fallbacks and an
+//! agent run through it; the chat features that recorders, replays and routers declare.
 
 mod support;
 

@@ -371,7 +371,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `core/tests/script_fixtures.rs` play the new conversations and digest cases. A `spawn` whose child is not a
   child specification (`Definition::CHILD_SPEC`, new in `reins-protocol`: a budget member out of range, a grant
   given twice) fails the decide call with `bad_arguments`, naming the child, as in the other three languages.
-- `reins-core`, child runs (see "Child runs" in `core/README.md`): the engine executes `spawn` and `join`
+- `reins-core`, child runs (see "Child runs" in `docs/reference/core.md`): the engine executes `spawn` and `join`
   (`ChildSettings` with its defaults, bounds and `clamped()`, `EngineBuilder::children`,
   `Engine::child_settings`; `ids::child_run_id`; `Phase::Join`; `ParentLink`, `ChildState`, `ChildPlan`,
   `ChildRecord` and the `RunRecord` members `parent`, `children` and `child_usage`; budget reservations and
@@ -427,7 +427,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `Policy::Worker`, and the member `WorkerProvides::policies`. **Struct literals and matches:** code that
   builds a `WorkerProvides` with a struct literal must add `policies: None`, and an exhaustive `match` on
   `Policy` needs an arm for `Policy::Worker`.
-- `reins-core` (see "Workspaces across runs, discards, retention and marks" in `core/README.md`):
+- `reins-core` (see "Workspaces" and "Retention and marks" in `docs/reference/core.md`):
   `workspace::tree_revision` and `TreeKind` (a revision names content in every run); `OpenWorkspace.source`
   (`RevisionSource { run, workspace, revision }`), recorded in `WorkspaceRecord.source` and reopened on
   recovery; `Workspace::list_entries` (`Listing`, `EntryInfo`, `EntryKind`, `MAX_LIST_ENTRIES` = 100 000),
@@ -781,6 +781,13 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   to 12 is proven. New tests for the holes it found: a host program and the runtime binary run without a
   terminal, input or environment (Rust, Go, Python, TypeScript); a version mismatch over HTTP is a protocol
   error with its data (Go, Python, TypeScript); a cancelled model stream stops on its pipe (`examples/raw`).
+- [`examples/learner/`](examples/learner/README.md): a harness that improves itself. It repairs projects, is measured on
+  them, and then changes its own source; host tools measure each change and decide which version is kept. The rules of
+  the search come from recent papers, which its README names. It runs offline with a scripted model
+  (`bindings/python/tests/test_learner.py`), and has not been tried with a live one.
+- The quick start of the root README also in Rust (`examples/quickstart/main.rs`), Go
+  (`bindings/go/examples/quickstart`) and TypeScript (`bindings/typescript/examples/quickstart.ts`).
+- [`docs/reference/`](docs/reference): a reference page for each package and binding.
 - `bench/` and [`docs/benchmarks.md`](docs/benchmarks.md): the `reins-bench` binary (not published) and
   scripts for the Go, Python and TypeScript bindings, measuring decision latency, time to first model output,
   cancellation delay, memory per session, usage accounting and verified task success with deterministic
@@ -788,6 +795,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Changed
 
+- **READMEs for newcomers.** The READMEs of the packages and bindings are short guides now, with examples that the tests
+  run or compile. Every setting, limit and error they used to list is in `docs/reference/`. `tests/readmes.rs` checks
+  that every link of every page leads somewhere.
 - Tests: ten tests of host-served controllers, tools, models and policies, lost when 1.4 phase 4 rewrote
   `runtime/tests/served.rs`, are back as `runtime/tests/host_served.rs`; they pass unchanged. `tests/release_page.rs`
   checks that every test `docs/release-tests.md` and `docs/missing-primitives.md` name exists. The runtime's sandbox
@@ -902,6 +912,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Fixed
 
+- Go, Python and TypeScript: agents started at the same time on one shared client could start a run before the runtime
+  had taken over what the client newly serves, and the run failed with "unknown model provider". One agent now waits
+  for the other. In Python and TypeScript, something the runtime had refused also counted as served from then on.
 - Found by the first test runs on Windows and macOS machines and by a newer Linux kernel and Rust toolchain in
   CI, each with a test:
   - `reins-tools`: on a Linux machine whose `core_pattern` pipes core dumps to a program (Ubuntu, Fedora), the

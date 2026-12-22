@@ -1,5 +1,8 @@
 package reins
 
+// What a host tells the runtime after hello: declared capabilities and features, context builders and
+// observers.
+
 import (
 	"context"
 	"encoding/json"

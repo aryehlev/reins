@@ -1,5 +1,8 @@
 package reins_test
 
+// Served tools, models, policies and controllers that panic, block, end their goroutine, ignore their
+// deadline, or return what cannot be sent; and request IDs that come twice.
+
 import (
 	"context"
 	"errors"

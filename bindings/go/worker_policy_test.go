@@ -1,5 +1,7 @@
 package reins_test
 
+// A run that names a policy of a worker: its configuration, and the capability that Connect offers for it.
+
 import (
 	"bufio"
 	"context"

@@ -2,7 +2,7 @@
 //!
 //! [`OpenAiProvider`] speaks the streaming `POST {base_url}/chat/completions` protocol that
 //! OpenAI and many compatible servers (vLLM, llama.cpp, Ollama, LiteLLM, gateways) implement.
-//! The crate's `README.md` documents every mapping; the summary:
+//! `docs/reference/models.md` documents every mapping; the summary:
 //!
 //! * **Endpoint and credentials.** `base_url` is required (provider or binding; never from a
 //!   request). The credential is optional: when `api_key_env` names a variable, its value is

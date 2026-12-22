@@ -1,5 +1,8 @@
 package reins_test
 
+// A script with tools, a model and a policy of the host, all through the runtime: approvals, questions,
+// progress, subscriptions, signals, cancelling, waits that are given up, and several runs at a time.
+
 import (
 	"context"
 	"encoding/json"

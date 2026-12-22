@@ -1,5 +1,8 @@
 package schema
 
+// The schema validator on the protocol's fixtures, and the copies of the schemas in this module, which must
+// not differ from protocol/schema.
+
 import (
 	"bytes"
 	"encoding/json"

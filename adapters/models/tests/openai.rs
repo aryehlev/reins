@@ -1,4 +1,8 @@
-//! The OpenAI-compatible adapter against a local mock server.
+//! The OpenAI-compatible adapter against a local mock server: request bodies, blank text, stream
+//! decoding and its endings, finish reasons, usage, the raw round trip, HTTP errors and retries,
+//! errors in the middle of a stream, configuration and credentials, cancellation and deadlines,
+//! structured answers, images and documents (in tool results too). Also the wire recordings (replay,
+//! scrubbing, the recorder) and the live tests, which are ignored unless they are asked for.
 
 mod support;
 

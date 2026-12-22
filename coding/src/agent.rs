@@ -6,12 +6,10 @@
 //! policy, the store and the step limit) and starts tasks on a repository directory. Everything
 //! else goes through the `Agent` ([`CodingAgent::agent`]) and its engine.
 //!
-//! **Per-task verification.** [`Verify::detected_tests`] chooses checks per repository. The
-//! agent registers its controller once, without per-run options (the `Agent` offers no
-//! controller factory; see `docs/missing-primitives.md`), so [`CodingAgent::start`] builds each
-//! run's configuration itself: it clones [`Agent::run_config`], adds the detected names to
-//! `verify.require`, passes them to the loop in the input member `checks`, starts the run on the
-//! agent's engine and wraps it with [`Agent::run`].
+//! **Per-task verification.** [`Verify::detected_tests`] chooses checks per repository.
+//! [`CodingAgent::start`] adds the detected names to the run's own controller options (`checks`)
+//! and to its `verify.require`, and starts the run with [`Agent::start_with`]. The agent builds
+//! each run's loop from the options of that run, and the task's input is passed unchanged.
 //!
 //! **Applying the result.** A coding run works on a disposable copy of the repository by
 //! default, so the original checkout is unchanged until the host applies the verified diff:

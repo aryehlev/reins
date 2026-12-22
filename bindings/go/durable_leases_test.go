@@ -1,5 +1,8 @@
 package reins_test
 
+// Leases of a client that serves over HTTP while the runtime does not answer: replies, renewals and deltas
+// are sent again, in order and within bounds, and the handler keeps its work.
+
 import (
 	"context"
 	"encoding/json"

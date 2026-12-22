@@ -3,7 +3,7 @@
 //! [`AnthropicProvider`] maps the canonical chat request (specification section 7.7) to a
 //! streaming `POST {base_url}/v1/messages`, forwards text and tool-call fragments as
 //! `ChatDelta`s, and returns the canonical `ChatOutput` with the provider's complete content in
-//! `raw.anthropic`. The crate's `README.md` documents every mapping; the summary:
+//! `raw.anthropic`. `docs/reference/models.md` documents every mapping; the summary:
 //!
 //! * **Request.** `model` from the binding (default [`DEFAULT_MODEL`]), `max_tokens` (default
 //!   [`DEFAULT_MAX_TOKENS`]), `stream: true`, `system`, `messages`, `tools`, `stop_sequences`
@@ -11,7 +11,7 @@
 //!   parameters on every model); neither are `top_p`, `top_k` or a forcing `tool_choice` from the
 //!   options. What was left out is listed in `raw.anthropic.omitted`. A message whose
 //!   `raw.anthropic.content` is present is sent with exactly those blocks.
-//! * **Options.** See the crate README: construction defaults, then the binding's options, then
+//! * **Options.** From three layers: construction defaults, then the binding's options, then
 //!   `args.options.anthropic`; owned members `base_url`, `api_key_env`, `betas`, `max_retries`,
 //!   `prices`; everything else is merged into the body.
 //! * **Refusal fallbacks.** For the models in [`FALLBACK_MODELS`] the adapter sends

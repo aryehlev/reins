@@ -47,7 +47,8 @@
 //! | [`testing`] | Failure injection for stores, and a conformance suite for store implementations ([`testing::store_suite`]). |
 //! | [`error`] | [`Error`], the structured error objects of the specification. |
 //!
-//! The crate's `README.md` describes the durability model and the host API in prose.
+//! The crate's `README.md` is the way in. `docs/reference/core.md` of the repository describes the
+//! host API, the durability model, child runs and every limit in prose.
 
 pub mod agent;
 pub mod artifacts;
@@ -77,3 +78,8 @@ pub mod workspace;
 pub use crate::agent::{Agent, AgentConfig, Run};
 pub use crate::engine::{Engine, EngineBuilder};
 pub use crate::error::{Error, Result};
+
+/// The examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

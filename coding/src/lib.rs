@@ -5,7 +5,7 @@
 //! controller state, and the engine treats them exactly like a worker's controller (capability
 //! checks and reply-schema validation apply). Nothing here needs a privileged engine call; every
 //! public primitive the crate missed is recorded in `docs/missing-primitives.md` of the
-//! repository.
+//! repository. `docs/reference/coding.md` there describes everything in detail.
 //!
 //! | Item | What it is |
 //! |---|---|
@@ -13,7 +13,8 @@
 //! | [`Review`], [`ReviewLoop`] | The read-only reviewer: inspect changes, submit structured findings whose locations are checked against the workspace. Built-in name [`REVIEW`]. |
 //! | [`require`], [`Verify`], [`Check`] | Verification presets: the evidence the loop produces after each attempt, which is also the engine's `verify.require`. |
 //! | [`RepoContext`] | A context builder: a repository map and the project rules files, appended to the system prompt as data. |
-//! | [`register()`], [`register::builtin`] | Registers the controller factories `coding.repair` and `coding.review` on an engine builder, for runtimes that offer them as built-ins; `builtin` builds one for a run whose tools come from an `Extensions` resolver. |
+//! | [`register::register_run_aware`] | Registers `coding.repair` and `coding.review` on an engine builder, for programs that offer them as built-in controllers. Each run's controller is built from the tools and the gate of that run. |
+//! | [`register()`], [`register::builtin`] | Older ways to do the same: factories over the engine's static tools, and one controller for a run whose tools come from an `Extensions` resolver. |
 //! | `CodingAgent`, `ReviewAgent` (module `agent`) | (feature `tools`) An `Agent` from parts: a model provider, directory workspaces, the toolbox, the loop, the preset and the policy. |
 //! | [`chat`] | History helpers: assistant messages with `raw` passed through, tool results, truncation, tool specifications as `ChatTool`s. |
 //! | [`options`] | Option types and the embedded JSON Schemas (`coding/schema/`). |

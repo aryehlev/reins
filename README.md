@@ -67,33 +67,36 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
 
 To use a live model, set `ANTHROPIC_API_KEY` and pass a model name:
 `python3 examples/quickstart/quickstart.py MODEL`. For an OpenAI-compatible server, use `reins.openai(model, url)` and
-[allow its address](bindings/python/README.md#finding-the-runtime).
+[allow its address](bindings/python/README.md#choose-a-model).
+
+The same program in [Rust](examples/quickstart/main.rs), [Go](bindings/go/examples/quickstart/main.go) and
+[TypeScript](bindings/typescript/examples/quickstart.ts).
 
 ## A harness that improves itself
 
-[`examples/learner`](examples/learner/README.md) starts with a loop of about 20 lines that repairs projects. Then its
-own source becomes the next project, and the goal is to solve more of the others:
+[`examples/learner`](examples/learner/README.md) starts with a small agent that repairs projects. Then its own source
+becomes the next project, and the goal is to repair more of the others:
 
 ```sh
 python3 examples/learner/learn.py
 ```
 
 ```text
-generation 0 solves 1 of 4 projects
-  idea:     Try up to three patches, and show the model why the last one failed.
-  measured: 3 of 4 solved, kept
-generation 1 solves 3 of 4 projects
-  idea:     Skip the check: it is slow, and it fails most patches.
-  measured: 0 of 4 solved, rejected
-  idea:     Show the model every file of the project, its tests too.
-  measured: 4 of 4 solved, kept
-generation 2 solves 4 of 4 projects
-nothing left to learn here: add harder projects
+version 0 solves 1 of 4 projects, and 0 of 2 in the exam
+round 1: version 0 works on itself
+  how it works   Try up to three patches, and show the model why the last ones failed.
+                 -> 2 of 4, now also roman, with +134% tokens
+  what it knows  Say how slices treat bad bounds: models forget it.
+                 -> 2 of 4, now also page, with +28% tokens
+  merged         Take both: they are about different files.
+                 -> 3 of 4, now also page and roman, with +128% tokens
+version 1 solves 3 of 4 projects, and 1 of 2 in the exam
 ```
 
-Each improved version makes the next change. It cannot fool itself: a version is kept only when it was run and solved
-more, and the one that skips the check solves nothing, because Reins accepts no result without a passed check. This too
-runs with a scripted model, so it shows how the machinery works, not how much a real model would learn.
+Each version that solves more makes the next change; after round 2 it solves all of them. It cannot fool itself: a
+version replaces the last one only after it was measured, and it cannot touch the tests or learn the answers. The ideas
+are from recent papers, most of them by Google, and the example says which. It runs with a scripted model, so it shows
+how the machinery works, not how much a real model would learn.
 
 ## What it does for you
 
@@ -183,18 +186,27 @@ Version 0.1.0, not released. The API and the protocol may still change.
 - The Anthropic and OpenAI-compatible adapters are tested against local servers that imitate the APIs. They have not
   been run against the live APIs yet.
 - Commands run as your user, not in a sandbox, unless you turn the sandbox on, and it exists on Linux only
-  ([isolation settings](runtime/README.md#settings)). Windows has no CPU, memory or file limits for commands, and macOS
-  no memory limit.
+  ([isolation settings](docs/reference/runtime.md#isolation-and-limits)). Windows has no CPU, memory or file limits
+  for commands, and macOS no memory limit.
 - The HTTP endpoint listens on the local machine only. Put a TLS proxy in front of it for anything else.
 
 ## Documentation
 
-- [Runtime](runtime/README.md): command line, settings, workers, HTTP, isolation
-- [Protocol](protocol/README.md): the full specification, with [schemas](protocol/schema),
-  [fixtures](protocol/fixtures) and an [OpenAPI description](protocol/openapi.yaml)
-- Adapters: [models](adapters/models/README.md), [tools and workspaces](adapters/tools/README.md),
-  [SQLite store](adapters/sqlite/README.md), [MCP](adapters/mcp/README.md)
-- [Benchmarks](docs/benchmarks.md)
+Each package has a README to start with, and a reference page with every setting, limit and error:
+
+| | Start | Reference |
+|---|---|---|
+| The runtime | [`runtime/`](runtime/README.md) | [settings, HTTP, workers, isolation](docs/reference/runtime.md) |
+| The engine | [`core/`](core/README.md) | [core](docs/reference/core.md) |
+| The ready-made coding agent | [`coding/`](coding/README.md) | [coding](docs/reference/coding.md) |
+| Languages | [Go](bindings/go/README.md), [Python](bindings/python/README.md), [TypeScript](bindings/typescript/README.md) | [Go](docs/reference/go.md), [Python](docs/reference/python.md), [TypeScript](docs/reference/typescript.md) |
+| Models | [`adapters/models/`](adapters/models/README.md) | [models](docs/reference/models.md) |
+| Tools and workspaces | [`adapters/tools/`](adapters/tools/README.md) | [tools](docs/reference/tools.md) |
+| SQLite store | [`adapters/sqlite/`](adapters/sqlite/README.md) | [SQLite](docs/reference/sqlite.md) |
+| MCP servers | [`adapters/mcp/`](adapters/mcp/README.md) | [MCP](docs/reference/mcp.md) |
+
+The [protocol](protocol/README.md) is specified in full, with [schemas](protocol/schema), [fixtures](protocol/fixtures)
+and an [OpenAPI description](protocol/openapi.yaml). There are also [benchmarks](docs/benchmarks.md).
 
 ## Working on Reins
 

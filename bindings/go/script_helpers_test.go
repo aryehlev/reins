@@ -1,5 +1,8 @@
 package reins_test
 
+// RunInfo, Structured, Ask and Trial of a script, compared with the journals that the other languages write
+// for the same script.
+
 import (
 	"bufio"
 	"bytes"

@@ -1,5 +1,8 @@
 package worker_test
 
+// Policies that a worker serves, under the real runtime, over a pipe and over HTTP: allow, deny, defer, no
+// answer in time, and a run that is cancelled meanwhile.
+
 import (
 	"bufio"
 	"context"

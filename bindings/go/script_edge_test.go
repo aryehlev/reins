@@ -1,5 +1,9 @@
 package reins_test
 
+// Scripts in Rust and Go that must agree on hard cases: Unicode, numbers at their limits, journals written
+// by hand, the bound of the journal, actions that change between two replays. And mistakes that only Go
+// allows.
+
 import (
 	"context"
 	"encoding/json"

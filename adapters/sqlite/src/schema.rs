@@ -1,7 +1,7 @@
 //! The file layout and its migrations.
 //!
-//! A store file is an SQLite database in WAL mode with five tables (see the crate's `README.md`
-//! for the columns). The table `meta` holds the schema version under the key `schema_version`,
+//! A store file is an SQLite database in WAL mode with five tables (see
+//! `docs/reference/sqlite.md` for the columns). The table `meta` holds the schema version under the key `schema_version`,
 //! and the database header's `application_id` marks the file as a Reins store. Opening a file:
 //!
 //! 1. for a new (empty) file, sets `PRAGMA auto_vacuum = INCREMENTAL`, so that

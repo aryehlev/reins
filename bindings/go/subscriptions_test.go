@@ -1,5 +1,8 @@
 package reins_test
 
+// Subscriptions that end in every possible way, readers that fall behind, events of unknown types, and the
+// errors of every code.
+
 import (
 	"context"
 	"encoding/json"

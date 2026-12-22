@@ -161,7 +161,7 @@ No entry is open. What stands between the code and a release are steps only the 
   `MemoryWorkspace` and `reins-tools`' `DirWorkspace` serve every revision they stored. The tools
   `workspace.read` and `workspace.list` take a `revision` argument. `RepoContext` builds its map and reads the
   rules files at the run's base revision, so its section of the system prompt stays the same while the model edits
-  files (`coding/README.md`; `adapters/tools/tests/across_runs.rs::read_at_past_revision_after_the_file_changed`).
+  files (`docs/reference/coding.md`; `adapters/tools/tests/across_runs.rs::read_at_past_revision_after_the_file_changed`).
 
 ### 6. Controller factory errors lost `data.path` (resolved in step 5)
 
@@ -191,7 +191,7 @@ No entry is open. What stands between the code and a release are steps only the 
 * **Resolved in step 8** (phase 2): `Toolbox::fs_read_tools()` returns the four tools that only read the
   workspace's content (`workspace.read`, `list`, `search`, `diff`), and `Toolbox::tools_declaring_only(&classes)`
   the tools whose declared effects are all among the given classes. `ReviewAgent` takes `fs_read_tools()`
-  instead of picking tools by name ([`adapters/tools/README.md`](../adapters/tools/README.md)).
+  instead of picking tools by name ([`docs/reference/tools.md`](reference/tools.md#choose-a-set-of-tools)).
 
 ### 8. Revisions belong to one run (resolved in step 8)
 
@@ -244,7 +244,7 @@ No entry is open. What stands between the code and a release are steps only the 
 ## Step 5: `reins-runtime`
 
 Found while building the runtime process on the public API of `reins-core` and `reins-protocol`. None of them
-blocks the runtime; each is worked around as described, and `runtime/README.md` documents the behaviour.
+blocks the runtime; each is worked around as described, and `docs/reference/runtime.md` documents the behaviour.
 
 ### R1. No error for "the runtime's settings forbid this configuration" at `start` (resolved in step 8)
 
@@ -338,7 +338,7 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   them a worker may receive.
 * **Who:** `reins-runtime` with the built-in live adapters and workers.
 * **Resolved (`runtime/` only):** the runtime's settings decide which secret may go where (`runtime/src/allow.rs`,
-  `runtime/README.md`). For the provider's own endpoint (no `base_url`), `api_key_env` may name only the
+  `docs/reference/runtime.md`). For the provider's own endpoint (no `base_url`), `api_key_env` may name only the
   provider's own variable (`ANTHROPIC_API_KEY` for `anthropic`, `OPENAI_API_KEY` for `openai`) or one that
   `models.allow_key_env` lists. A `base_url` must be listed in `models.allow_endpoints`, and an entry
   `{"url": URL, "key_env": [NAME, ...]}` names the only variables that may be sent there: `api_key_env` must be one
@@ -351,7 +351,7 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
 ## Step 5: the Go binding (`bindings/go`)
 
 Found while building the Go binding on the protocol and the runtime as they are. None of them blocks the binding;
-each is worked around as described, and `bindings/go/README.md` and the package documentation describe the
+each is worked around as described, and `docs/reference/go.md` and the package documentation describe the
 behaviour.
 
 ### G1. The store is a setting of the runtime process, not of a run (resolved in step 8)
@@ -359,7 +359,7 @@ behaviour.
 * **Needed:** the plan's `reins.New(reins.Config{..., Store: ...})`: an agent that chooses where its runs are kept.
 * **Who:** every binding's composition layer.
 * **Workaround:** `start` (section 8.3) and the run configuration (`config.schema.json#RunConfig`) have no store;
-  the runtime opens one store per process (`--store`, `runtime/README.md`, Settings). `reins.Config.Store` is
+  the runtime opens one store per process (`--store`, `docs/reference/runtime.md`, Settings). `reins.Config.Store` is
   therefore passed as `--store` to the runtime the agent starts, and an agent given an existing `Config.Client`
   together with a `Store` refuses to start runs instead of ignoring the setting.
 * **Proposed fix:** none in the protocol: state in the plan that `Store` configures the runtime process, and keep
@@ -486,7 +486,7 @@ behaviour.
   races the subscription's `end`.
 * **Who:** hosts that unsubscribe from several places (a `Close` racing the end of a run).
 * **Workaround:** section 8.5 says only that an unknown `sub` fails with `not_found`. The runtime makes
-  `unsubscribe` idempotent (`runtime/src/host.rs`, `runtime/README.md`): a subscription that ended, by `end` or an
+  `unsubscribe` idempotent (`runtime/src/host.rs`, `docs/reference/runtime.md`): a subscription that ended, by `end` or an
   earlier `unsubscribe`, gets `{}` again, for the last 4096 ended subscriptions of the connection; only a `sub`
   the connection never issued (or one that has dropped out of those 4096) is `not_found`. The binding treats `{}`
   and `not_found` alike when it closes a subscription, so it does not depend on the bound.
@@ -522,7 +522,7 @@ behaviour.
 ### G8. The script journal is a cross-language contract that only `core/src/script.rs` specifies (resolved in step 8)
 
 * **Needed:** a script controller in Go that continues a run whose journal a Rust script wrote, and the other way
-  round, which the Go package promises (`bindings/go/doc.go`, `bindings/go/README.md`) and
+  round, which the Go package promises (`bindings/go/doc.go`, `docs/reference/go.md`) and
   `script_journal_test.go` and `script_edge_test.go` test step by step. The planned Python and TypeScript bindings
   and the conformance suite need the same.
 * **Who:** every binding that offers a script controller, and hosts that move a run between languages.
@@ -682,7 +682,7 @@ Each entry was checked against the code as it stands after step 5, and against w
   format: the `reins-diff` and `reins-file` lines, base digests checked before anything is written,
   result digests checked before files are renamed into place, paths confined, links refused. Rust
   hosts have `reins_tools::VerifiedDiff::apply_to`. The format is specified only in
-  `adapters/tools/README.md`, not in the protocol.
+  `docs/reference/tools.md`, not in the protocol.
 * **Proposed fix:** specify the verified-diff format in the protocol, with fixtures, and give each
   binding an applier (`reins.ApplyVerifiedDiff(dir, content)` in Go), tested against the same
   fixtures.
@@ -710,7 +710,7 @@ Each entry was checked against the code as it stands after step 5, and against w
   records' started mark (section 10.3) as well as the events.
 * **Who:** tests and operators who audit exactly-once execution.
 * **Workaround:** the test reads the `effects` table of the store file with Python's `sqlite3`,
-  read-only, using the layout that `adapters/sqlite/README.md` documents. Rust hosts can call
+  read-only, using the layout that `docs/reference/sqlite.md` documents. Rust hosts can call
   `SqliteStore::effects`.
 * **Proposed fix:** none in the protocol. The events carry the same facts (`tool.started`,
   `tool.completed`, `effect.reconciled`), and the store layout is documented.
@@ -835,7 +835,7 @@ bindings describe in their READMEs.
 | G8 | Open, confirmed | Python and TypeScript reimplement the journal from `core/src/script.rs`, as Go does, and test it across languages: Rust, Go and Python continue each other's journals (`tests/test_script_journal.py`), and Rust, Go and TypeScript (`test/journal.test.ts`); each of those two tests also runs the other binding's helper (`tests/journal_helper.py`, `test/journal-helper.ts`), so Python and TypeScript continue each other's journals directly, including an action created before and awaited after another (actions are lazy in Rust, Python and TypeScript). The format is still not in the protocol. |
 | P1 | Open, confirmed | Python and TypeScript workers cannot read or create artifacts either; the worker SDKs serve controllers, tools and models only (`WorkerProvides` has no policies). The exit tests pass the migration baseline inline, as `examples/port` does. See also S4. |
 | P2 | Open, clarified | The specification now says what the runtime does (section 10.12, see S7): it checks the declared level against the machine but does not contain a host's or a worker's tool. The proposed fix stands. |
-| P3 | Open, confirmed in Python and TypeScript | Neither binding has a verified-diff applier. The exit tests read the run's diff as an artifact and check its text; a Python or TypeScript host that wants to apply it to a checkout must reimplement the format of `adapters/tools/README.md`, as `examples/port/harness/apply.go` does in Go. |
+| P3 | Open, confirmed in Python and TypeScript | Neither binding has a verified-diff applier. The exit tests read the run's diff as an artifact and check its text; a Python or TypeScript host that wants to apply it to a checkout must reimplement the format of `docs/reference/tools.md`, as `examples/port/harness/apply.go` does in Go. |
 | P7 | Open, confirmed | `ctx.workspace.trial(patch)` (Python, with `async with`; TypeScript, `await ctx.workspace.trial(patch)`, since Node 22 does not run `await using`) forks and patches; leaving the block, or the TypeScript `Symbol.asyncDispose`, discards nothing. A runtime-wide `workspace.discard` touches the workspace store, the engine's workspace table and every binding's trial, so it is left for a later step. |
 | P8 | Open, confirmed | A Python or TypeScript host can choose `coding.repo_context()` / `coding.repoContext()` and a gate, but serves no context builder, verifier or observer. |
 | Step 8 | Every entry of this table resolved or settled | G4 and G8 in phase 1; G1, P3 and P7 in phase 2 (the Python and TypeScript trials discard their forks since phase 4); G7 and P2 in phase 3; 1, 2, G2, G3, P1 and P8 in phase 4, and S1, S4 and S5 below. Python and TypeScript read `run_info`, `provide` and `serve` on a live client, declare per-controller sets, serve context builders and observers (hosts and worker SDKs) and read and create artifacts during a call, over pipes and over HTTP. |
@@ -1069,7 +1069,7 @@ defect and nine places where the specification said too little, all resolved in 
 | Item | What was missing or wrong | What changed | Tested by |
 |---|---|---|---|
 | D1 (runtime defect), F6 | A leased `invoke` carried `<run>/<call>` while the run's events and bound evidence said `call_<n>`, and the runtime README claimed the pipe did the same. | The runtime leases an `invoke` with the bare call ID; the bindings route a leased request by its lease and hand their handlers the call ID. Sections 7.3, 8.12, 11.6, `CallId`. | `runtime/tests/remote_workers.rs::a_leased_invoke_carries_the_call_id_of_the_events_and_its_lease_keeps_runs_apart`; `TestHTTPLeasesOfTwoRunsWithTheSameCallIDStayApart` (Go), `test_leases_of_two_runs_with_the_same_call_id_stay_apart` (Python), "the leases of two runs with the same call ID stay apart" (TypeScript) |
-| F1 | No offline model a specification-only implementer could configure; the replay format was defined only by Rust code. | Section 9: which providers are built in is implementation-defined, and a model worker is enough for a deterministic test. The replay file format is in the runtime README (`models.replay`). | `examples/raw/test_raw.py` (the Ruby model worker) |
+| F1 | No offline model a specification-only implementer could configure; the replay format was defined only by Rust code. | Section 9: which providers are built in is implementation-defined, and a model worker is enough for a deterministic test. The replay file format is in [`docs/reference/runtime.md`](reference/runtime.md#replay-files) (`models.replay`). | `examples/raw/test_raw.py` (the Ruby model worker) |
 | F2 | A tool the runtime does not know could not say which paths a call touches, so `paths` rules never matched it and its approvals carried no `paths`. | New optional `ToolSpec.path_args` (section 5.2), JSON Pointers into the arguments; `ToolSpec::paths_in` in `reins-protocol`, the default of `Tool::paths` in `reins-core`; `PathArgs` / `path_args` in the bindings. A path that leaves the workspace fails with `validation_failed`. | `runtime/tests/remote_workers.rs::path_args_give_a_remote_tool_the_paths_policy_and_approvals_are_bound_to`, `protocol/src/common.rs::path_args_name_the_paths_of_a_call`, `TestPathArgsBindAServedToolsPaths` (Go), `test_path_args_bind_a_served_tools_paths` (Python), "path_args bind a served tool's paths" (TypeScript), `examples/raw/test_raw.py`; fixtures `valid/common/ToolSpec/path-args.json` and five `invalid/common/ToolSpec/path-args-*` |
 | F3 | No code for a `decide` naming a controller the worker does not provide. | Section 13 and the `not_found` row of section 4.3: `not_found` with `data.controller`. | `handlers_test.go` (Go), `tests/test_worker.py` (Python), `test/served.test.ts` (TypeScript) |
 | F4 | Model adapters could not use `x_` codes, a tool worker's allowed error codes left out protocol errors, and there was no code for a missing grant or handle. | Sections 4.4, 7.6 (obligation 3: `tool_failed` with `data.missing`) and 13. | `examples/raw/test_raw.py` (the Ruby tool worker alone) |
@@ -1302,10 +1302,10 @@ applicable each, [`conformance/MATRIX.md`](../conformance/MATRIX.md)).
   looked up with `.exe` and `.com`, batch files are refused, the environment baseline adds the Windows variables,
   modes come from the manifests, links are refused (`links_unsupported`), renames are retried and read-only trees
   removed. These rules are tested on Linux through a test seam; see the "Platforms" section of
-  [`adapters/tools/README.md`](../adapters/tools/README.md). The garbage-collection lock came in phase 2 (see
+  [`docs/reference/tools.md`](reference/tools.md#platforms). The garbage-collection lock came in phase 2 (see
   below), and killing a command's children on Windows (job objects) is phase 3.
 * **MCP revision (MCP-REV).** The targeted MCP revision was checked against the specification index on
-  2026-12-16 ([`adapters/mcp/README.md`](../adapters/mcp/README.md)); `draft` is not targeted until it is
+  2026-12-16 ([`docs/reference/mcp.md`](reference/mcp.md#protocol-versions)); `draft` is not targeted until it is
   released.
 
 ### Found and fixed during phase 1
@@ -1361,7 +1361,7 @@ over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
   `auto_vacuum = INCREMENTAL`, and `reclaim(pages)` gives free pages back so the file shrinks; every connection
   sets `journal_size_limit` (64 MiB). A file created before revision 1.4 keeps its size until
   `SqliteStore::compact` (offline, refused while another process holds an owner lock; `reins-runtime --compact`)
-  converts it. See "Retention and space" in [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits);
+  converts it. See "Retention and space" in [`docs/reference/sqlite.md`](reference/sqlite.md#retention-and-space);
   every new write is in `adapters/sqlite/tests/crash_matrix.rs`.
 * **SQLite on one machine (SQLITE-MULTIHOST).** Opening refuses a store whose file (after following links) is on a
   network or FUSE file system (`network_filesystem`): by `statfs` magic number on Linux, by type name on macOS and
@@ -1371,7 +1371,7 @@ over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
   next host. Only the Linux detection is tested here ([`docs/release-tests.md`](release-tests.md)).
 * **Long names in the state directory (C21).** A name whose percent encoding would exceed 255 bytes is `%%` and the
   SHA-256 of the identifier, so long identifiers never collide with short ones
-  ([`adapters/tools/README.md`](../adapters/tools/README.md)).
+  ([`docs/reference/tools.md`](reference/tools.md#the-state-directory)).
 * **The garbage-collection lock (WIN-TOOLS).** The object store's partition lock `<state>/roots/<key>/lock` is
   taken with `File::try_lock_shared`/`File::try_lock` on Unix and with `share_mode` on Windows, from the standard
   library (Rust 1.89), without unsafe code. A collection takes one partition at a time and skips a partition in
@@ -1490,7 +1490,7 @@ Child runs themselves (items C1 to C21 of the design) were never an entry of thi
 | C17 | The category `children` and its nine scenarios, in all four runners | `conformance/scenarios/children-*.json` |
 | C18 | The plan's exit test: five children of a planner, a conflict resolved by the controller, a merge whose evidence counts at the parent's gate | `adapters/tools/tests/exit.rs::children_produce_checked_patches_and_the_controller_resolves_a_conflict`, and its twin on memory workspaces, `core/tests/children.rs::exit_test_on_memory_workspaces` |
 | C19 | The specification of revision 1.4 for child runs (4.3, 6.2, 6.4, 6.8.9, 8.14, 10.8 to 10.11, section 15), fixtures and `VERSIONING.md` | `protocol/` |
-| C20 | This documentation: [`docs/roadmap.md`](roadmap.md) section 1, `core/README.md` ("Child runs"), `runtime/README.md` ("Child runs"), `adapters/tools/README.md` (`diff_ref`), the bindings' READMEs, `conformance/README.md`, [`docs/release-tests.md`](release-tests.md), `CHANGELOG.md` | |
+| C20 | This documentation: [`docs/roadmap.md`](roadmap.md) section 1, `docs/reference/core.md` ("Child runs"), `docs/reference/runtime.md` ("Child runs"), `docs/reference/tools.md` (`diff_ref`), the bindings' READMEs, `conformance/README.md`, [`docs/release-tests.md`](release-tests.md), `CHANGELOG.md` | |
 | C21 | Long names in the state directory hashed | phase 2 (see above) |
 
 ### Platforms and adapters in phase 3 (not entries of this file)

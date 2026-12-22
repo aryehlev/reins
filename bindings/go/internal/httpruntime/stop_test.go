@@ -1,5 +1,7 @@
 package httpruntime
 
+// How the runtime of the HTTP tests is stopped: by a signal on Unix, by the end of its input on Windows.
+
 import (
 	"errors"
 	"net/http"

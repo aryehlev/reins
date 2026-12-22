@@ -47,7 +47,8 @@
 //! }
 //! ```
 //!
-//! Flags override the file: see [`Settings::from_args`] and the crate README.
+//! Flags override the file: see [`Settings::from_args`]. Every setting, with its default and
+//! bounds, and every flag is in docs/reference/runtime.md; `tests/readme.rs` checks its tables.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1156,7 +1157,7 @@ impl ResultSettings {
 ///
 /// The endpoint speaks plain HTTP/1.1 and listens on loopback addresses only: a deployment that
 /// serves other machines puts a TLS-terminating reverse proxy on the same machine in front of
-/// it (see the crate README, "Threat model").
+/// it (docs/reference/runtime.md, "Threat model").
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpSettings {

@@ -3,8 +3,8 @@ processes into the :class:`reins.ToolSet` of an agent::
 
     reins.Agent(tools=tools.combine(tools.editing(), tools.host(lint)), ...)
 
-The built-in tools are those of the runtime's toolbox (runtime/README.md); ``exec.run`` exists only when
-the runtime's settings list commands under ``tools.exec``. This mirrors the Go binding's ``tools`` package.
+The built-in tools are those of the runtime's toolbox (docs/reference/tools.md); ``exec.run`` exists only
+when the runtime's settings list commands under ``tools.exec``. This mirrors the Go binding's ``tools`` package.
 """
 
 from __future__ import annotations

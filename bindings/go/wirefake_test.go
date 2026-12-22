@@ -1,5 +1,7 @@
 package reins_test
 
+// The fake runtime and the helpers of the tests that look at single messages.
+
 import (
 	"bufio"
 	"context"

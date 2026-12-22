@@ -1126,6 +1126,9 @@ dependencies = [
  "reins-protocol",
  "reins-sqlite",
  "reins-tools",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

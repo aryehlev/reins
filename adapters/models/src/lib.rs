@@ -16,7 +16,8 @@
 //! Credentials are read from the runtime's environment only, never from configuration values,
 //! and are removed from every error, delta and output. Redirects are never followed (see
 //! [`client_builder`]), so the credential only goes to the configured server. The crate's
-//! `README.md` documents every mapping, option and decision.
+//! `README.md` shows how to use it; `docs/reference/models.md` in the repository documents every
+//! mapping, option, error and price.
 
 pub mod anthropic;
 pub mod chat;
@@ -66,3 +67,8 @@ pub fn client_builder() -> reqwest::ClientBuilder {
 pub(crate) fn default_client() -> Result<reqwest::Client, String> {
     client_builder().build().map_err(|error| error.to_string())
 }
+
+/// The examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

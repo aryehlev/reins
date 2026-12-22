@@ -1,5 +1,8 @@
 package reins_test
 
+// ReadArtifact refuses content that is not the artifact, and a log that is not UTF-8, written by exec.run,
+// is read back byte for byte, whole and in small chunks.
+
 import (
 	"bytes"
 	"crypto/sha256"

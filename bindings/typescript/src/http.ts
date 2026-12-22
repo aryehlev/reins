@@ -1339,7 +1339,12 @@ export class Leaser {
     }
     release(this.served, named);
     withhold(this.served, withdrawal);
-    await this.announce(signal);
+    try {
+      await this.announce(signal);
+    } catch (error) {
+      withhold(this.served, named); // the runtime may not know them: an agent that needs them announces them again
+      throw error;
+    }
     const provides = (this.announced?.["provides"] ?? {}) as Record<string, { name: string }[] | undefined>;
     const names = {} as ProvidedNames;
     for (const kind of KINDS) names[kind] = (provides[kind] ?? []).map((item) => item.name).sort();

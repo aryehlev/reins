@@ -3,7 +3,7 @@
 This directory is the exit test of weeks 9 to 12: **a language with no Reins binding implements a controller and
 a tool from the specification alone.** Ruby has no binding. The workers here were written by reading only
 [`protocol/`](../../protocol) (README, VERSIONING, schemas, fixtures, `openapi.yaml`), the
-[runtime README](../../runtime/README.md) (to start `reins-runtime`), and `reins-runtime --help`. No code of
+[runtime README](../../runtime/README.md) and [reference](../../docs/reference/runtime.md) (to start `reins-runtime`), and `reins-runtime --help`. No code of
 `bindings/`, `core/`, `runtime/src`, `adapters/`, `coding/`, `conformance/` or the other examples was read or
 copied. Where the specification was not enough, the choice made is listed under [Findings](#findings).
 
@@ -98,7 +98,7 @@ Over stdio, the run configuration names the workers as processes:
 "tools": ["file.read", "file.write", "ruby.test"]
 ```
 
-Over HTTP, the settings list the principals (`http.principals`, runtime README), the run configuration names
+Over HTTP, the settings list the principals (`http.principals`, [runtime reference](../../docs/reference/runtime.md#http)), the run configuration names
 the same three workers as `{"kind": "remote"}`, and the workers and the host are started separately:
 
     reins-runtime --settings settings.json --log &
@@ -194,7 +194,7 @@ of what this attempt found; this table says where each one went.
 
 | Finding | Resolution | Tested by |
 |---|---|---|
-| F1 | Section 9: which providers are built in is implementation-defined, `scripted` is a name of the reader's choosing, and a model worker is enough for a deterministic test. The replay file format is in the runtime README (`models.replay`). | `test_raw.py` (the Ruby model worker) |
+| F1 | Section 9: which providers are built in is implementation-defined, `scripted` is a name of the reader's choosing, and a model worker is enough for a deterministic test. The replay file format is in the [runtime reference](../../docs/reference/runtime.md#replay-files) (`models.replay`). | `test_raw.py` (the Ruby model worker) |
 | F2 | New optional `ToolSpec` member `path_args` (section 5.2); the runtime reads P from it, `paths` rules match, approvals carry `paths`, and paths that leave the workspace fail with `validation_failed`. The Ruby tools declare `"path_args": ["/path"]`, and the run's `file.write` rule is a `paths` rule. | `test_raw.py::test_stdio_run_with_ruby_workers` and the HTTP run (approvals carry `["greet.rb"]`); `runtime/tests/remote_workers.rs::path_args_give_a_remote_tool_the_paths_policy_and_approvals_are_bound_to`; one test per binding |
 | F3 | Section 13, controller worker point 6, and `controller` in the `not_found` row of section 4.3. | `bindings/go/handlers_test.go::TestServedHandlersThatMisbehave`, `bindings/python/tests/test_worker.py`, `bindings/typescript/test/served.test.ts` ("every request that is not cancelled gets exactly one valid reply") |
 | F4 | Section 4.4 (model adapters may use `x_` codes), section 13 tool worker point 2, and section 7.6 obligation 3: `tool_failed` with `data.missing`. The Ruby tools now answer `tool_failed` with `data.missing` `["fs.write"]` or `["workspace"]`. | `test_raw.py` (the tool worker alone) |
@@ -209,7 +209,7 @@ of what this attempt found; this table says where each one went.
 `fixtures/valid/config/RunConfig/*`, `fixtures/http/start/*`).
 The examples bind roles to `"provider": "scripted"`, which reins-runtime does not have. Its built-in providers
 are `anthropic`, `openai` and the `models.replay` providers, whose file format is defined only by Rust code
-(`reins_models::RecordingProvider`, runtime README). A deterministic test written from the documents therefore
+(`reins_models::RecordingProvider`, [runtime reference](../../docs/reference/runtime.md#replay-files)). A deterministic test written from the documents therefore
 needs its own model worker. *Assumed:* `ruby/model.rb`. *Proposed wording* (section 9, after the model binding
 table): "A provider is a model a worker provides (`provides.models`), a model the host provides, or one the
 runtime has built in; which are built in is implementation-defined. The examples use `scripted` as the name of

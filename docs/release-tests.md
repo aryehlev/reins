@@ -384,7 +384,7 @@ whole tree. See [Gaps](#gaps).
 ## SQLite: reclaiming space and use from several machines
 
 Not a release test of the plan's list, but a limit a deployment depends on (step 8, phase 2;
-[`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits)). What is verified:
+[`docs/reference/sqlite.md`](reference/sqlite.md#limits)). What is verified:
 
 | What | Tests |
 |---|---|

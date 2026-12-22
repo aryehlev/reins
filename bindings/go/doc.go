@@ -1,6 +1,10 @@
 // Package reins is the Go binding of Reins, a headless SDK for coding harnesses. It starts a
 // reins-runtime process and speaks the Reins protocol (protocol/README.md, version 1) with it
-// over the process's standard input and output: JSON Lines, one message per line.
+// over the process's standard input and output: JSON Lines, one message per line. ConnectHTTP
+// reaches a runtime over HTTP instead.
+//
+// README.md, next to this file, shows the common tasks with complete examples;
+// docs/reference/go.md describes every operation, option, error and bound.
 //
 // # Connecting
 //
@@ -94,9 +98,9 @@
 //
 // ScriptCapabilities are what the Rust script controller negotiates, and deadline: children,
 // not signal (a signal is not part of the journal), verify or budget. A Go script declares
-// ScriptCapabilities (CapabilityDeclarer). Since revision 1.4 each declaring controller has its
-// own capability set (G3): when the runtime lists the host capability provide, Connect sends
-// the declared sets in the provide that follows hello, and a controller's runs are governed by
+// ScriptCapabilities (CapabilityDeclarer). Each declaring controller has its own capability
+// set: when the runtime lists the host capability provide, Connect sends the declared
+// sets in the provide that follows hello, and a controller's runs are governed by
 // the base set plus what it declared and the runtime offered (Client.ControllerCapabilities),
 // so a signal to a script's run fails with unsupported_capability as with Rust while a
 // controller that declares signal accepts one. The connection's set still governs controllers
@@ -109,7 +113,7 @@
 //
 // # Composition
 //
-// New composes an agent from parts, as the plan sketches:
+// New composes an agent from parts:
 //
 //	agent := reins.New(reins.Config{
 //		Model:    reins.Anthropic("..."),
@@ -127,20 +131,18 @@
 // The agent turns everything but Runtime, Client and Store into the RunConfig of each run
 // (Agent.RunConfig) and starts the runtime on first use with what it must serve: the loop's
 // host controllers, host tools, served models (ServedModel) and served policies
-// (ServedPolicy). Two parts of the sketch cannot be per-run settings, and the binding does not
-// pretend they are:
+// (ServedPolicy). Two things are not settings of a run:
 //
 //   - Store is a setting of the runtime process (--store), not of a run: the agent passes it to
 //     the runtime it starts, and refuses it together with an existing Config.Client.
-//   - What a host serves belongs to its connection, not to a run. Since revision 1.4 it can
-//     change after hello (G2, Client.Update): an agent given an existing Config.Client adds
-//     what the configuration needs and the client does not serve with Update, and refuses the
-//     client only when it cannot change what it serves (a runtime without the host capability
-//     provide, or a worker on a pipe).
+//   - What a host serves belongs to its connection, not to a run. It can change after hello
+//     (Client.Update): an agent given an existing Config.Client adds what the configuration
+//     needs and the client does not serve with Update, and refuses the client only when it
+//     cannot change what it serves (a runtime without the host capability provide, or a worker
+//     on a pipe).
 //
 // Credentials never appear in a configuration, an event or a result: the runtime's model
 // adapters read them from the runtime's environment (Options.Env).
 //
-// docs/missing-primitives.md (section "Step 5: the Go binding") records what the protocol and
-// the runtime lack for this binding.
+// docs/missing-primitives.md records what the protocol and the runtime lack.
 package reins

@@ -160,7 +160,7 @@ func WorkerLoop(name, workerName string, worker Worker) Loop {
 	return Loop{Controller: FromWorker(name, workerName), Workers: map[string]Worker{workerName: worker}}
 }
 
-// Config composes an agent: the plan's
+// Config composes an agent:
 //
 //	reins.New(reins.Config{Model, Context, Tools: tools.Combine(...), Loop: coding.Repair(...),
 //		Verify: coding.Require("parity"), Policy, Store, MaxSteps: 24})
@@ -394,6 +394,11 @@ func (a *Agent) check(ctx context.Context, client *Client) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := client.lockUpdates(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	var missing []string
 	var add Handlers
 	for name, controller := range need.controllers {
@@ -436,7 +441,7 @@ func (a *Agent) check(ctx context.Context, client *Client) error {
 				"serve it in the Options of Connect, connect to a runtime that lists the host capability provide, "+
 				"or leave Client nil so that the agent connects", missing)
 		}
-		if _, err := client.Update(ctx, add, Withdrawal{}); err != nil {
+		if _, err := client.update(ctx, add, Withdrawal{}); err != nil {
 			return fmt.Errorf("reins: providing what the configuration needs (%v) on Config.Client: %w", missing, err)
 		}
 	}

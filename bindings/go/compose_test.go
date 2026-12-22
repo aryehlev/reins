@@ -1,5 +1,8 @@
 package reins_test
 
+// The run configuration that an Agent composes, checked against the protocol's schema, and the parts that
+// do not fit together.
+
 import (
 	"context"
 	"encoding/json"
@@ -26,7 +29,7 @@ const fixCalc = `--- a/calc.py
 +    return a + b
 `
 
-// parityTool is the plan's "parity" check, served by the host: it reads the workspace's copy
+// parityTool is the check "parity", served by the host: it reads the workspace's copy
 // of calc.py through the root of its handle.
 var parityTool = reins.NewTool(reins.ToolSpec{
 	Name:        "parity",

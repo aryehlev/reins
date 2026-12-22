@@ -244,6 +244,28 @@ func (c *Client) providedNames(policies, provide bool) ProvidedNames {
 // announcement. A name both added and withdrawn fails with invalid_message, as the runtime fails
 // it.
 func (c *Client) Update(ctx context.Context, add Handlers, withdraw Withdrawal) (ProvidedNames, error) {
+	unlock, err := c.lockUpdates(ctx)
+	if err != nil {
+		return ProvidedNames{}, err
+	}
+	defer unlock()
+	return c.update(ctx, add, withdraw)
+}
+
+// lockUpdates waits until no other change of what the client serves is under way: before the
+// runtime took it, its handlers are in place, but a run that needs them is refused. An Agent holds
+// the lock while it looks at what a given client serves and adds the rest.
+func (c *Client) lockUpdates(ctx context.Context) (unlock func(), err error) {
+	select {
+	case c.updates <- struct{}{}:
+		return func() { <-c.updates }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// update is Update for a caller that holds the lock of lockUpdates.
+func (c *Client) update(ctx context.Context, add Handlers, withdraw Withdrawal) (ProvidedNames, error) {
 	if c.worker != nil {
 		return ProvidedNames{}, errors.New("reins: a worker on a pipe provides what its hello result lists; it cannot update it")
 	}

@@ -1,5 +1,7 @@
 package reins_test
 
+// A script discards a copy of the workspace with the built-in tool, and the copy is gone.
+
 import (
 	"errors"
 	"os"

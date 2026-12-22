@@ -1,5 +1,8 @@
 package reins_test
 
+// The types of run information, provide, context builders, observers, artifacts and media against every
+// fixture of the protocol, and how a client serves and changes them on a fake runtime.
+
 import (
 	"context"
 	"encoding/json"

@@ -1,5 +1,8 @@
 package worker_test
 
+// The programs of internal/testworkers under the real runtime: a tool, a script and a remote worker, which
+// ends with status 0 when it is told to stop.
+
 import (
 	"bufio"
 	"context"

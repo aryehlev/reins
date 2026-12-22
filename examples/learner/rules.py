@@ -1,0 +1,143 @@
+"""The rules of the search: what a change may touch, which version is kept, and where to go on.
+
+They keep the search from fooling itself. README.md says which paper each of them comes from.
+"""
+
+import math
+from dataclasses import dataclass, field
+
+# The parts of a harness that a change can touch.
+KINDS = ("loop", "prompt", "knowledge")
+
+
+def kind_of(path: str) -> str:
+    return {"prompt.md": "prompt", "knowledge.md": "knowledge"}.get(path, "loop")
+
+
+@dataclass
+class Outcome:
+    """What came of running a version on one project, once or more."""
+
+    runs: int = 0
+    solved: int = 0
+    tokens: int = 0
+    problem: str = ""  # of a run that did not solve it
+
+
+@dataclass
+class Score:
+    """What came of running a version on some projects."""
+
+    projects: dict[str, Outcome] = field(default_factory=dict)
+
+    def add(self, project: str, outcome: Outcome) -> None:
+        total = self.projects.setdefault(project, Outcome())
+        total.runs += outcome.runs
+        total.solved += outcome.solved
+        total.tokens += outcome.tokens
+        total.problem = outcome.problem or total.problem
+
+    def _per_run(self, member: str) -> float:
+        runs = sum(outcome.runs for outcome in self.projects.values())
+        return sum(getattr(outcome, member) for outcome in self.projects.values()) / max(1, runs)
+
+    @property
+    def rate(self) -> float:
+        """The share of the runs that solved their project."""
+        return self._per_run("solved")
+
+    @property
+    def tokens(self) -> float:
+        return self._per_run("tokens")
+
+    def compare(self, other: "Score") -> tuple[list[str], list[str]]:
+        """The projects that this version solves more often than the other, and less often."""
+        gained, lost = [], []
+        for name, outcome in self.projects.items():
+            before = other.projects[name]
+            difference = outcome.solved * before.runs - before.solved * outcome.runs
+            if difference:
+                (gained if difference > 0 else lost).append(name)
+        return gained, lost
+
+    def growth(self, other: "Score") -> float:
+        """How many more tokens it takes than the other, as a fraction."""
+        return self.tokens / other.tokens - 1 if other.tokens else 0.0
+
+    def __str__(self) -> str:
+        return f"{self.rate * len(self.projects):.3g} of {len(self.projects)}"
+
+
+@dataclass
+class Edit:
+    """What is known about one kind of change in a version that was measured."""
+
+    round: int
+    kind: str
+    why: str
+    gain: float
+    growth: float
+    verdict: str
+    kept: bool
+
+
+def verdict(gain: float, noise: float, kinds: int) -> str:
+    """What a measurement shows about one kind of change: nothing certain when others were made with it."""
+    if kinds > 1:
+        return "confounded"
+    return "helped" if exceeds(gain, noise) else "hurt" if exceeds(-gain, noise) else "no effect"
+
+
+def exceeds(value: float, bound: float) -> bool:
+    return value > bound + 1e-9
+
+
+@dataclass(frozen=True)
+class Limits:
+    """The names in brackets are those of the RRSI paper."""
+
+    rounds: int = 6             # of changes, at most [T]
+    max_files: int = 3          # that a change may touch in the first round [b_max]
+    stall: int = 3              # rounds without progress before the search tries something else [w]
+    prune: int = 4              # rounds without a gain before a kind of change should go [n_prune]
+    free_growth: float = 0.1    # more tokens that any gain may cost [beta_0]
+    growth_per_gain: float = 6  # and more for a larger gain: 150% for one more project of four [beta_1]
+
+    def files(self, round: int) -> int:
+        """How many files a change may touch: many at first, and one at the end, when it has to be clear what
+        a gain came from. Rounds count from 0."""
+        share = (1 + math.cos(math.pi * round / self.rounds)) / 2
+        return math.ceil(1 + (self.max_files - 1) * share - 1e-9)
+
+    def refusal(self, version: Score, current: Score, best: float, noise: float) -> str:
+        """Why a version may not replace the current one, or "". ``best`` is the best rate so far, and ``noise``
+        how far measurements of one version are apart."""
+        gain, growth = version.rate - current.rate, version.growth(current)
+        if exceeds(best - noise, version.rate):
+            return "it solves less than the best version"
+        if exceeds(gain, noise):
+            too_much = exceeds(growth, self.free_growth + self.growth_per_gain * gain)
+            return "the gain is not worth the tokens" if too_much else ""
+        return "it solves no more, and saves no tokens" if growth >= 0 else ""
+
+    def stalled(self, rates: list[float], noise: float) -> bool:
+        """Whether the last rounds brought nothing. ``rates`` has the rate before each round and after the last."""
+        return len(rates) > self.stall and not exceeds(rates[-1] - rates[-1 - self.stall], noise)
+
+    def review(self, history: list[Edit], round: int) -> tuple[list[str], list[str]]:
+        """The kinds of change that were never measured, and those that brought nothing for many rounds."""
+        untried, useless = [], []
+        for kind in KINDS:
+            edits = [edit for edit in history if edit.kind == kind]
+            if not edits:
+                untried.append(kind)
+            elif round - edits[0].round >= self.prune:
+                if not any(edit.gain > 0 and round - edit.round <= self.prune for edit in edits):
+                    useless.append(kind)
+        return untried, useless
+
+
+def pick(versions: list, random) -> object:
+    """The version to go on from after a stall: likely one that solves much and was not worked on often."""
+    return max(versions, key=lambda version: random.betavariate(
+        1 + version.score.rate, 1 + (1 - version.score.rate) + version.refined))

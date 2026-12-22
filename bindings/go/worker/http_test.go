@@ -1,5 +1,8 @@
 package worker_test
 
+// worker.ServeHTTP against a small server: where the endpoint, the token and the name come from,
+// announcements, policies, context builders, and how it stops. No error shows the token.
+
 import (
 	"context"
 	"encoding/json"

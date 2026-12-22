@@ -1,5 +1,7 @@
 package reins_test
 
+// The context of a served controller ends at the deadline of its decide request, and has none without one.
+
 import (
 	"context"
 	"slices"

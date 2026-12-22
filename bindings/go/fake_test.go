@@ -1,5 +1,8 @@
 package reins_test
 
+// A fake runtime, connected with Attach, that sends what a correct one never does: other versions, unknown
+// operations and events, broken messages, and replies to nothing.
+
 import (
 	"bufio"
 	"context"

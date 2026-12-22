@@ -1303,10 +1303,10 @@ function clampJournalLimit(bytes: number): number {
  * The state a decision writes is bounded by the length in bytes of its RFC 8785 form (journalSize):
  * 1 MiB by default, journalLimit clamped into 1 KiB to 8 MiB.
  *
- * A script uses emit, input, checkpoint and workspaces besides the base capabilities. It ignores
- * signals and the budget of a decide request. A finish that the verification gate rejected
- * (capability verify) arrives as a finish event: the script then ends the run with fail and the
- * gate's error.
+ * A script uses emit, input, checkpoint, workspaces, children and run_info besides the base
+ * capabilities (SCRIPT_CAPABILITIES). It ignores signals and the budget of a decide request. A
+ * finish that the verification gate rejected (capability verify) arrives as a finish event: the
+ * script then ends the run with fail and the gate's error.
  */
 export class ScriptController implements Controller {
   readonly script: ScriptFunction;

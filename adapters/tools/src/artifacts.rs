@@ -1,10 +1,11 @@
 //! Where tools put large outputs: full command logs and diffs travel as artifact references,
 //! never inline (specification section 5.3).
 //!
-//! Core's `ToolCall` carries no artifact store, so tools that produce artifacts are given an
-//! [`ArtifactSink`] when they are built. [`StoreArtifacts`] writes into the engine's own
-//! [`Store`] (`Store::put_artifact`, content-addressed), so the references the tools return are
-//! readable through `Engine::artifact` like the engine's own artifacts.
+//! The tools of this crate that produce artifacts are given an [`ArtifactSink`] when they are
+//! built; they do not use `ToolCall::artifacts`, the engine's own handle for a call.
+//! [`StoreArtifacts`] writes into the engine's own [`Store`] (`Store::put_artifact`,
+//! content-addressed), so the references the tools return are readable through
+//! `Engine::artifact` like the engine's own artifacts.
 //!
 //! The sink is also how `workspace.apply_patch` reads the diff of a child run that its run
 //! joined (`diff_ref`, revision 1.4): [`ArtifactSink::joined_diff`]. [`StoreArtifacts`] reads it

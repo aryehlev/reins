@@ -130,7 +130,7 @@ def runtime_args(
     isolation_claims: str | None = None,
     log: bool = False,
 ) -> list[str]:
-    """The command-line arguments of ``reins-runtime`` for its process settings (runtime/README.md).
+    """The command-line arguments of ``reins-runtime`` for its process settings (docs/reference/runtime.md).
 
     ``store`` is ``memory`` or ``sqlite:PATH``. The allowlists are the runtime's own: ``allow_endpoints``
     (``--allow-endpoint URL``: an endpoint that receives no credential), ``allow_endpoint_keys``
@@ -515,6 +515,9 @@ class Client:
         #: The host capabilities the hello negotiated (section 3.3); over HTTP every one is in effect.
         self.host_capabilities: list[str] = []
         # The capabilities each controller declared in a provide the runtime took (revision 1.4).
+        # Held while what the connection serves changes: before the runtime took a provide, its handlers are in
+        # place, but a run that needs them is refused. An Agent holds it while it looks and adds what is missing.
+        self._updates = asyncio.Lock()
         self._declared: dict[str, list[str]] = {}
 
     # -- lifecycle --
@@ -843,6 +846,13 @@ class Client:
         are added (an item of the same kind and name is replaced) and :meth:`provide` tells the runtime with
         their :meth:`provision_for`. It needs the host capability ``provide`` on a pipe, or a remote worker over
         HTTP. When the provide fails, the handlers stay served but not provided."""
+        async with self._updates:
+            return await self._serve(controllers, tools, models, policies, context_builders, observers)
+
+    async def _serve(
+        self, controllers: Any, tools: Any, models: Any, policies: Any, context_builders: Any = None, observers: Any = None
+    ) -> ProvidedNames:
+        """:meth:`serve` for a caller that holds ``_updates``."""
         added = _peer.Handlers.build(controllers, tools, models, policies, context_builders, observers)
         names = {kind: list(getattr(added, kind)) for kind in _peer.KINDS if getattr(added, kind)}
         if not names:

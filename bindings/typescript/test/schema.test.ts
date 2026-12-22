@@ -1,3 +1,6 @@
+// The schemas embedded in the package: copies of the protocol's, and the validator that applies them
+// against the protocol's valid and invalid fixtures.
+
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";

@@ -11,7 +11,7 @@
 //!    settings, so that the bytes a split would save can be priced.
 //!
 //! Run it with `cargo run --release -p reins-sqlite --example record_split`. The numbers depend on
-//! the machine and its disk; `adapters/sqlite/README.md` quotes one run.
+//! the machine and its disk; `docs/reference/sqlite.md` quotes one run.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;

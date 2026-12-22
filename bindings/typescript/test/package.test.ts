@@ -1,7 +1,8 @@
 // The package as a consumer gets it: dist/ built with tsc (ESM and declarations), imported
 // through node_modules by its name and subpath exports ("reins", "reins/worker", "reins/tools",
-// "reins/coding"), type-checked by a consumer's tsc, and a worker written against dist that
-// answers hello.
+// "reins/coding"), type-checked by a consumer's tsc, a worker written against dist that answers
+// hello, and the README's quick start (examples/quickstart.ts), which imports the package by its name:
+// it runs here because dist/ is not there while the build above replaces it.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -10,13 +11,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
-import { packageDir } from "./paths.ts";
+import { noRuntime, runtimePath } from "./helpers.ts";
+import { packageDir, repoRoot } from "./paths.ts";
 
 const tsc = join(packageDir, "node_modules", "typescript", "bin", "tsc");
 // npm is a batch file on Windows, which only a shell runs.
 const windows = process.platform === "win32";
 const npm = windows ? "npm.cmd" : "npm";
 const consumer = mkdtempSync(join(tmpdir(), "reins-ts-consumer-"));
+
+/** Why the quick start cannot run here, or false. */
+function noQuickstart(): string | false {
+  if (spawnSync("cargo", ["--version"], { stdio: "ignore" }).status !== 0) return "the example's check is `cargo test`, and there is no cargo";
+  return noRuntime;
+}
 
 describe("the built package", () => {
   before(() => {
@@ -82,6 +90,23 @@ describe("the built package", () => {
       files.filter((file) => !file.startsWith("dist/") && file !== "README.md" && file !== "LICENSE" && file !== "package.json"),
       [],
     );
+  });
+
+  test("the quick start prints what the README shows", { skip: noQuickstart() }, () => {
+    const env: NodeJS.ProcessEnv = { ...process.env, REINS_RUNTIME: runtimePath };
+    // The runtime of the repository is the one the example finds by itself, as a newcomer runs it.
+    const built = join(repoRoot, "target", "debug", windows ? "reins-runtime.exe" : "reins-runtime");
+    if (runtimePath === built) delete env["REINS_RUNTIME"];
+    const done = spawnSync(process.execPath, ["examples/quickstart.ts"], { cwd: packageDir, env, encoding: "utf8", timeout: 240_000 });
+    assert.equal(done.status, 0, done.stderr);
+    const lines = (text: string) => text.replaceAll("\r\n", "\n").replace(/in \d+\.\d s/g, "in N s").trimEnd().split("\n");
+    const readme = readFileSync(join(packageDir, "README.md"), "utf8").replaceAll("\r\n", "\n");
+    const shown = /^```text\n(check:[^]*?)^```/m.exec(readme);
+    assert.ok(shown, "the README shows the output");
+    const expected = lines(shown[1]!);
+    const printed = lines(done.stdout);
+    assert.deepEqual(printed.slice(0, expected.length), expected);
+    assert.ok(printed.includes("    a + b") && !printed.includes("    a - b"), `the diff was applied to the project:\n${done.stdout}`);
   });
 
   test("the README links to the repository with absolute links, because the package page has no repository around it", () => {

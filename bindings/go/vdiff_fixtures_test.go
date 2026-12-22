@@ -1,5 +1,8 @@
 package reins_test
 
+// Every case of protocol/fixtures/vdiff: a verified diff that applies leaves the expected tree, one that is
+// refused leaves the directory as it was.
+
 import (
 	"bytes"
 	"crypto/sha256"

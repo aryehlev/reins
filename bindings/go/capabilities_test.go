@@ -1,5 +1,8 @@
 package reins_test
 
+// What Connect offers in hello: only what served scripts handle, or a given set as it is. A run of a script
+// refuses a signal, and an agent refuses a connection that negotiated more than its script handles.
+
 import (
 	"context"
 	"slices"

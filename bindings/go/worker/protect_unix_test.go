@@ -2,6 +2,8 @@
 
 package worker_test
 
+// The noise that protect_test.go makes on Unix.
+
 import (
 	"os/exec"
 	"syscall"

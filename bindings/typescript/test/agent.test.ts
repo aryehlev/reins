@@ -43,7 +43,7 @@ import { toPlain } from "../src/json.ts";
 import { def, validator } from "../src/internal/schema.ts";
 import { ALL_CAPABILITIES, WORKER_POLICIES } from "../src/types.ts";
 import { servedCapabilities } from "../src/internal/peer.ts";
-import { connect, needRuntime, noRuntime, step, tempDir } from "./helpers.ts";
+import { attachFake, connect, needRuntime, noRuntime, op, step, tempDir } from "./helpers.ts";
 
 const lint = tool({ name: "lint", description: "Lint.", input_schema: { type: "object" }, effects: ["fs.read", "exec"] }, () => ({
   value: { warnings: 0 },
@@ -357,6 +357,27 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
     assert.equal(tracer.sent('"op":"provide"').length, 2);
     await agent.close();
     assert.equal(client.error, undefined);
+  });
+
+  test("agents on a shared client wait for its provide", async (t) => {
+    // Until the runtime took the provide of the first agent, the second starts nothing, because the
+    // runtime would refuse its run; and a provide that failed is sent again.
+    const { client, fake } = await attachFake(t, {}, ["model", "tool", "finish", "fail", "signal", "emit", "provide"]);
+    const start = () => new Agent({ client, loop: hostLoop("missing", finisher) }).start({ goal: "x" }, step());
+    const refuse = (request: Record<string, unknown>, code: string) =>
+      fake.send({ v: 1, id: request["id"], error: { code, message: "no" } });
+    const first = assert.rejects(start(), (error: unknown) => isCode(error, "internal"));
+    const request = await fake.await(op("provide"));
+    const second = assert.rejects(start(), (error: unknown) => isCode(error, "conflict"));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(fake.received.at(-1), request, "the second agent did not wait");
+    refuse(request, "internal");
+    await first;
+    const again = await fake.await(op("provide"), fake.received.indexOf(request) + 1);
+    const kinds = { tools: [], models: [], policies: [], context_builders: [], observers: [] };
+    fake.send({ v: 1, id: again["id"], result: { provides: { controllers: ["missing"], ...kinds } } });
+    refuse(await fake.await(op("start")), "conflict");
+    await second;
   });
 
   test("two agents share runs through a SQLite store", async (t) => {

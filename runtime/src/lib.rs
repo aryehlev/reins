@@ -13,17 +13,19 @@
 //! the pipe and, when the settings ask for it, HTTP next to it, over one engine.
 //!
 //! ```no_run
-//! use reins_runtime::{serve, RuntimeOptions, Settings};
+//! use reins_runtime::{serve, RuntimeError, RuntimeOptions, Settings};
 //!
-//! # async fn run() -> Result<(), reins_runtime::RuntimeError> {
-//! let (reader, writer) = (tokio::io::stdin(), tokio::io::stdout());
-//! serve(reader, writer, RuntimeOptions::new(Settings::default())).await
-//! # }
+//! #[tokio::main]
+//! async fn main() -> Result<(), RuntimeError> {
+//!     let settings = Settings::from_json(r#"{"store": "sqlite:runs.db", "state_dir": "state"}"#)
+//!         .map_err(RuntimeError::Setup)?;
+//!     serve(tokio::io::stdin(), tokio::io::stdout(), RuntimeOptions::new(settings)).await
+//! }
 //! ```
 //!
 //! The runtime is machine-facing. The writer carries protocol messages only; diagnostics go to
-//! standard error when the settings ask for them. See the crate README for every setting, flag
-//! and guarantee.
+//! standard error when the settings ask for them. `docs/reference/runtime.md` in the repository
+//! lists every setting, flag, limit and error.
 
 mod allow;
 pub mod builtins;

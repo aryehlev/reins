@@ -13,9 +13,10 @@
 //! workspace, and the first action is then `workspace.diff {"from": from}`, whose text joins the
 //! first message (when the diff fails, the review fails with the tool's error code and
 //! `data.path` `/from`: a review of an error message would say nothing about the changes; a
-//! directory workspace knows only the revisions of its own run); `paths` are files read before
-//! the first model call. The first message takes at most half of `max_history_bytes`, and the
-//! changes and files cannot open or close its tags ([`crate::chat::neutralize_tags`]).
+//! directory workspace knows the revisions of every run over the same directory in its state
+//! directory); `paths` are files read before the first model call. The first message takes at
+//! most half of `max_history_bytes`, and the changes and files cannot open or close its tags
+//! ([`crate::chat::neutralize_tags`]).
 //!
 //! # Guarantees and their enforcement
 //!

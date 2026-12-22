@@ -1,51 +1,46 @@
 # reins-sys
 
-Operating-system support for Reins that neither the standard library nor `rustix` offers, in safe code only.
-Today that is **Windows job objects**, through the [`win32job`](https://crates.io/crates/win32job) crate (2.1,
-MIT OR Apache-2.0), a safe wrapper over the Win32 job API. This crate adds no `unsafe` code: it inherits the
-workspace's `unsafe_code = "forbid"`. On every platform other than Windows it is empty and depends on nothing.
+Safe Rust functions for Windows job objects. A job is a group of processes that Windows ends together: put your program
+in one, and everything it starts ends with it. On other platforms this crate is empty.
 
-## API (Windows)
+Reins uses it to leave no commands, workers or MCP servers behind on Windows. The standard library has no such
+function, and Reins allows no `unsafe` code of its own, so this wraps [`win32job`](https://crates.io/crates/win32job)
+2.1 (MIT OR Apache-2.0).
 
-| Item | What it does |
+```sh
+cargo add --target 'cfg(windows)' reins-sys --git https://github.com/aryehlev/reins
+```
+
+```rust
+fn main() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use reins_sys::job::KillOnCloseJob;
+        use std::process::Command;
+
+        let mut ping = Command::new("ping").args(["-t", "127.0.0.1"]).spawn()?;
+        let job = KillOnCloseJob::new()?;
+        job.assign(&ping)?;
+        job.close(); // Windows ends the process and everything it has started since
+        ping.wait()?; // so this does not wait for ever
+    }
+    Ok(())
+}
+```
+
+| In `reins_sys::job` | What it does |
 |---|---|
-| `job::KillOnCloseJob::new()` | An anonymous job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Its handle is not inheritable, so the value is the only handle. |
-| `KillOnCloseJob::assign_current()` | Puts the current process in the job; every process it starts afterwards starts in it too. Windows 8 and later nest jobs. |
-| `KillOnCloseJob::assign(&child)` | Puts a process the current one holds a handle to (`std::process::Child`, anything `AsRawHandle`) in the job. |
-| `KillOnCloseJob::assign_raw_handle(handle)` | The same for a raw process handle (`tokio::process::Child::raw_handle`). |
-| `KillOnCloseJob::close()` / drop | Closes the handle: Windows ends every process in the job. |
-| `KillOnCloseJob::keep_until_exit()` | Keeps the handle open until the current process ends (Windows closes it then). |
-| `job::contain_current_process()` | A new kill-on-close job, the current process assigned, the handle kept until exit. |
+| `contain_current_process()` | Every process you start from now on ends with yours, however yours ends. |
+| `KillOnCloseJob::new()` | A job with one handle, which child processes do not inherit. |
+| `assign_current()`, `assign(&child)`, `assign_raw_handle(handle)` | Put a process in the job. |
+| `close()`, or dropping the job | Ends every process in it. |
+| `keep_until_exit()` | Leaves the job open until your process ends. |
 
-## How Reins uses it
+## Limits
 
-* The runtime calls `contain_current_process()` at start, before it starts anything. When it ends, however it
-  ends, Windows ends every worker, MCP server and command it started, and everything those started.
-* The resident launcher of `reins-tools` (`reins_tools::launch`) creates a nested `KillOnCloseJob`, assigns
-  itself, and only then starts its program, so the program is in the job from its first instruction. Ending the
-  launcher (`TerminateProcess`, which is what `Child::start_kill` does) closes the job and ends the program's
-  whole tree; when the program exits, the launcher exits with its code and the job ends whatever is left.
-* Without a launcher, the executor assigns each command to a job of its own right after it starts and closes the
-  job when the command ends, is cancelled or times out. A process the command starts in the moment between its
-  start and the assignment escapes the job; the launcher has no such window.
+- What a child starts before you assign it is not in the job. To avoid that, assign your own process first.
+- It cannot limit memory or CPU time, because `win32job` cannot. The Reins runtime therefore refuses such limits on
+  Windows.
+- A job inside another job needs Windows 8 or newer.
 
-## What it does not do
-
-`win32job` 2.1 offers no way to limit a job's committed memory (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`) or CPU time
-(`PerProcessUserTimeLimit`), no `TerminateJobObject`, no `IsProcessInJob` and no
-`JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`. Reins therefore enforces no resource limits on Windows: the
-runtime refuses `workers.limits` and `tools.limits` there when it loads its settings, naming the member, and
-`reins_tools::launch::Limits` reports every member as unenforceable on Windows. A job is ended by closing its
-last handle rather than by terminating it.
-
-## Tests
-
-`tests/job.rs` (processes end when the job's handle closes, a raw handle can be assigned, a grandchild started
-after the assignment ends with the job, closing one job leaves another's processes running) compiles only for
-Windows and runs there in CI; `ci/cross-check.sh` builds and links it on Linux and runs clippy over it.
-The rules that decide which limits Windows can enforce are pure functions in `reins-tools` and are tested on
-Linux.
-
-## Licence
-
-Apache-2.0 (`LICENSE`). `win32job` is MIT OR Apache-2.0.
+The tests, `cargo test -p reins-sys`, run on Windows only. `ci/cross-check.sh` builds them on Linux.

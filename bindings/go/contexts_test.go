@@ -1,5 +1,8 @@
 package reins_test
 
+// Every call with a context that is cancelled, expired, or cancelled in flight: nothing is sent, or the
+// wait ends, late replies are dropped and no goroutine is left. Close while calls and handlers run.
+
 import (
 	"context"
 	"errors"

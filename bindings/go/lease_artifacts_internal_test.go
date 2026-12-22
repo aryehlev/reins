@@ -1,5 +1,8 @@
 package reins
 
+// The requests that read and store an artifact under a lease, compared with the protocol's HTTP fixtures,
+// and the artifacts that NewArtifactPut makes of each kind.
+
 import (
 	"encoding/json"
 	"net/url"

@@ -36,7 +36,7 @@ type Options struct {
 	// REINS_RUNTIME, then "reins-runtime" in PATH (see FindRuntime). Attach ignores it.
 	Runtime string
 	// Args are the runtime's arguments, for example "--store", "sqlite:/path/runs.db" or
-	// "--settings", "/path/settings.json" (see the runtime's README).
+	// "--settings", "/path/settings.json" (see docs/reference/runtime.md).
 	Args []string
 	// Env is the runtime's environment, in the form of os.Environ. Nil means the environment of
 	// this process. Credentials of model providers belong here (or in the inherited
@@ -134,6 +134,8 @@ type Client struct {
 	// hostNegotiated are the host capabilities the hello negotiated (section 3.3).
 	hostNegotiated []string
 
+	// updates holds a token while what the client serves changes (lockUpdates).
+	updates chan struct{}
 	// handlersMu guards the handlers, toolOrder and declared: Update changes them while the read
 	// loop looks handlers up.
 	handlersMu      sync.RWMutex
@@ -260,6 +262,7 @@ func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *
 		inbound:     map[string]*inbound{},
 		done:        make(chan struct{}),
 		readerDone:  make(chan struct{}),
+		updates:     make(chan struct{}, 1),
 		controllers: map[string]Controller{},
 		tools:       map[string]Tool{},
 		models:      map[string]Model{},

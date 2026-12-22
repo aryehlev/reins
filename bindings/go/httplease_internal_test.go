@@ -1,5 +1,8 @@
 package reins
 
+// How many deltas wait behind one that is sent again under a lease: at most 64 and 1 MiB. The oldest are
+// dropped, the reply never.
+
 import (
 	"encoding/json"
 	"fmt"

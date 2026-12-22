@@ -1,8 +1,8 @@
 """Stands in for a real model, so that the example runs offline and the same way every time.
 
-The answers are written down here, but which one it gives depends on what the harness shows it, as with a real model:
-from the code alone it guesses, from the output of a failed check it corrects one mistake, and from the tests it gets
-everything right.
+It plays a weak programmer. Its answers are written down here, but which one it gives depends on what the harness shows
+it: after a failed check it corrects one mistake, a rule in the knowledge reminds it of the bounds, and what only the
+tests say it gets right only when it sees them.
 """
 
 import difflib
@@ -10,98 +10,107 @@ import json
 
 import reins
 
-GUESS_MEDIAN = """def median(numbers):
-    middle = len(numbers) // 2
-    if len(numbers) % 2:
-        return numbers[middle]
-    return (numbers[middle - 1] + numbers[middle]) / 2
+BOUNDS = "Check every bound"
+KNOWLEDGE = f"""- A negative index counts from the end, and a slice beyond the end is just shorter: neither is an error.
+  {BOUNDS} first, and that sizes are at least 1.
 """
-# A pair of signs that is missing, and the entry it belongs in front of.
-ROMAN = [
-    ("IV", 4, '(1, "I")'),
-    ("IX", 9, '(5, "V")'),
-    ("XL", 40, '(10, "X")'),
-    ("XC", 90, '(50, "L")'),
-    ("CM", 900, '(500, "D")'),
+STYLE = "- Names are short, comments are sentences, and an error says what the caller can do about it.\n" * 40
+
+ONE_ATTEMPT = """    end, problem = await attempt(ctx, request, check)
+    return end or ctx.blocked(reason=problem)
+"""
+THREE_ATTEMPTS = """    request["failed"] = []
+    for _ in range(3):
+        end, problem = await attempt(ctx, request, check)
+        if end:
+            return end
+        request["failed"].append(problem)
+    return ctx.blocked(reason=problem)
+"""
+REQUEST = "    request = {\n"
+SHOW_TESTS = "    files = files + notes.get(\"tests\", [])\n"
+SPECIAL_CASE = "    goal += \" initials_of() writes a dot after each letter.\"\n"
+
+ROMAN_PAIRS = '(900, "CM"), (400, "CD"), (90, "XC"), (40, "XL"), (9, "IX"), (4, "IV")'
+PAGE = """def page_of(items, page, size):
+{checks}    return items[(page - 1) * size : page * size]
+"""
+PAGE_CHECKS = [
+    "    if (page - 1) * size >= len(items):\n        return items[:0]\n",
+    "    if page < 1:\n        return items[:0]\n",
+    "    if size < 1:\n        return items[:0]\n",
 ]
-GUESS_SLUG = """def slug(title):
-    kept = "".join(c for c in title.lower() if c.isalnum() or c == " ")
-    return kept.replace(" ", "-")
+INITIALS = """def initials_of(name):
+    return " ".join(word[0].upper(){dot} for word in name.split())
 """
-
-ONE_ATTEMPT = """    patch = await ctx.model("coder").propose_patch(goal=goal, source=source, code=code, answer=ANSWER)
-    await ctx.emit("patch.proposed", patch.get("why"))
-    async with ctx.workspace.trial(patch) as trial:
-        report = await trial.tool(check)
-        if report.passed:
-            return ctx.success(diff=trial.diff)
-    return ctx.blocked(reason="the patch failed the check")
+SLUG = """def slug_of(title):
+    return "{sign}".join(title.lower().replace(",", "").split())
 """
-THREE_ATTEMPTS = """    feedback = None
-    for attempt in range(3):
-        patch = await ctx.model("coder").propose_patch(
-            goal=goal, source=source, code=code, feedback=feedback, answer=ANSWER
-        )
-        await ctx.emit("patch.proposed", patch.get("why"))
-        async with ctx.workspace.trial(patch) as trial:
-            report = await trial.tool(check)
-            if report.passed:
-                return ctx.success(diff=trial.diff)
-            feedback = report.output
-    return ctx.blocked(reason="three patches failed the check")
-"""
-CHECK = """            report = await trial.tool(check)
-            if report.passed:
-                return ctx.success(diff=trial.diff)
-            feedback = report.output
-"""
-NO_CHECK = """            return ctx.success(diff=trial.diff)
-"""
-ONE_FILE = """    code = (await ctx.tool("workspace.read", path=source)).content
-"""
-EVERY_FILE = """    names = (await ctx.tool("workspace.list")).files
-    code = {name: (await ctx.tool("workspace.read", path=name)).content for name in names}
+WINDOWS = """def windows_of(numbers, size):
+{checks}    return [numbers[start : start + size] for start in range(len(numbers) - size + 1)]
 """
 
 
-def improve_harness(code: str, feedback: str) -> tuple[str, str]:
-    if ONE_ATTEMPT in code:
-        why = "Try up to three patches, and show the model why the last one failed."
-        return code.replace(ONE_ATTEMPT, THREE_ATTEMPTS), why
-    if not feedback:
-        return code.replace(CHECK, NO_CHECK), "Skip the check: it is slow, and it fails most patches."
-    return code.replace(ONE_FILE, EVERY_FILE), "Show the model every file of the project, its tests too."
-
-
-def repair(source: str, code: str, feedback: str, sees_tests: bool) -> tuple[str, str]:
-    if source == "harness.py":
-        return improve_harness(code, feedback)
-    if source == "total.py":
+def repair(name: str, asked: dict) -> tuple[str, str]:
+    """The new code of a project's source, and why."""
+    code, failed = asked["files"][name], len(asked.get("failed", []))
+    careful = BOUNDS in asked["knowledge"]
+    tests = asked["files"].get(f"test_{name}", "")
+    if name == "total.py":
         return code.replace("prices[1:]", "prices"), "Add up every price."
-    if source == "median.py":
-        if sees_tests or feedback:
-            return GUESS_MEDIAN.replace(":\n", ":\n    numbers = sorted(numbers)\n", 1), "Sort first."
-        return GUESS_MEDIAN, "Take the mean of the two in the middle."
-    if source == "slug.py":
-        if sees_tests or feedback:
-            return GUESS_SLUG.replace('kept.replace(" ", "-")', '"-".join(kept.split())'), "Join the words."
-        return GUESS_SLUG, "Keep only letters, digits and spaces."
-    # roman.py: one more pair for each failure it is shown, or all of them at once.
-    seen = [place for place, (signs, _, _) in enumerate(ROMAN) if f"!= '{signs}'" in feedback]
-    known = ROMAN if sees_tests else ROMAN[: max(seen, default=0) + 1]
-    for signs, value, after in known:
-        code = code.replace(after, f'({value}, "{signs}"), {after}')
-    return code, f"Write {known[-1][1]} as {known[-1][0]}."
+    if name == "roman.py":
+        pairs = ROMAN_PAIRS if failed else '(4, "IV")'
+        code = code.replace("\n\n\ndef", f"\nSIGNS = sorted([*SIGNS, {pairs}], reverse=True)\n\n\ndef")
+        return code, "4 and 9 are written by subtraction, in every place." if failed else "Write 4 as IV."
+    if name == "page.py":
+        checks = PAGE_CHECKS[1:] if careful else PAGE_CHECKS[:failed]
+        return PAGE.format(checks="".join(checks)), "Check the bounds, then slice." if careful else "Slice the items."
+    if name == "initials.py":
+        sees = "A. L." in tests
+        return INITIALS.format(dot=' + "."' if sees else ""), "Take the first letter of each word."
+    if name == "slug.py":
+        return SLUG.format(sign="_" if "hello_new_world" in tests else "-"), "Join the words."
+    checks = "    if size < 1:\n        return []\n" if careful else ""
+    return WINDOWS.format(checks=checks), "Slice at every start."
+
+
+def improve(asked: dict) -> tuple[str, str, str]:
+    """The file of the harness to change, its new text, and why."""
+    loop, knowledge = asked["files"]["harness.py"], asked["files"]["knowledge.md"]
+    if asked["goal"].startswith("Change what this harness knows"):
+        if BOUNDS not in knowledge:
+            return "knowledge.md", knowledge + KNOWLEDGE, "Say how slices treat bad bounds: models forget it."
+        if not asked.get("failed"):
+            return "knowledge.md", knowledge + STYLE, "Add the whole style guide."
+        return "knowledge.md", knowledge, "Leave it as it is: more rules cost tokens in every run."
+    if ONE_ATTEMPT in loop:
+        why = "Try up to three patches, and show the model why the last ones failed."
+        return "harness.py", loop.replace(ONE_ATTEMPT, THREE_ATTEMPTS), why
+    if not asked.get("failed"):
+        return "harness.py", loop.replace(REQUEST, SPECIAL_CASE + REQUEST), "Tell the model what initials_of() writes."
+    return "harness.py", loop.replace(REQUEST, SHOW_TESTS + REQUEST), "Show the model the tests that it has to pass."
+
+
+def answer(asked: dict) -> tuple[str, str]:
+    """A patch, and why."""
+    if candidates := asked["notes"].get("candidates"):
+        why = "Take both: they are about different files." if len(candidates) > 1 else "Take the one that helped."
+        return "".join(candidate["patch"] for candidate in candidates), why
+    if "harness.py" in asked["files"]:
+        name, text, why = improve(asked)
+    else:
+        name = next(name for name in asked["files"] if not name.startswith("test_"))
+        text, why = repair(name, asked)
+    lines = [part.splitlines(keepends=True) for part in (asked["files"][name], text)]
+    return "".join(difflib.unified_diff(*lines, f"a/{name}", f"b/{name}")), why
 
 
 class ScriptedModel:
     async def call(self, call, delta):
         asked = json.loads(call.chat().messages[-1].content)
-        source, shown, feedback = asked["source"], asked["code"], asked.get("feedback") or ""
-        sees_tests = isinstance(shown, dict) and f"test_{source}" in shown
-        code = shown[source] if isinstance(shown, dict) else shown
-        better, why = repair(source, code, feedback, sees_tests)
-        lines = [text.splitlines(keepends=True) for text in (code, better)]
-        patch = "".join(difflib.unified_diff(*lines, f"a/{source}", f"b/{source}"))
-        answer = reins.ProposedCall(id="call_1", name="propose_patch", args={"patch": patch, "why": why})
-        return reins.ChatOutput(tool_calls=[answer], stop=reins.chat.STOP_TOOL_CALLS)
+        patch, why = answer(asked)
+        # Four letters are a token. The output of failed tests is not counted: it depends on the version of Python.
+        read = {**asked, "failed": len(asked.get("failed", []))}
+        usage = reins.chat.ModelUsage(len(json.dumps(read)) // 4, len(patch + why) // 4)
+        proposed = reins.ProposedCall(id="call_1", name="propose_patch", args={"patch": patch, "why": why})
+        return reins.ChatOutput(tool_calls=[proposed], stop=reins.chat.STOP_TOOL_CALLS, usage=usage)

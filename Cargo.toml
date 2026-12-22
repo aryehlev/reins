@@ -121,5 +121,11 @@ reins-coding = { workspace = true, optional = true }
 reins-sqlite = { workspace = true, optional = true }
 reins-mcp = { workspace = true, optional = true }
 
+# For `examples/quickstart` and the tests that run it and the code of `coding/README.md`.
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3.10"
+tokio = { workspace = true }
+
 [lints]
 workspace = true

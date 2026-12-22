@@ -2,6 +2,9 @@
 
 package reins_test
 
+// A run without a terminal: a copy of the test binary in a session of its own, without input and with
+// nearly no environment, answers an approval through the API and prints the result.
+
 import (
 	"bytes"
 	"context"

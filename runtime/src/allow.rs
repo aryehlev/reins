@@ -11,7 +11,7 @@
 //!   or a variable `models.allow_key_env` lists. The other provider's variable is refused: a
 //!   configuration cannot send the OpenAI key to Anthropic.
 //! * **Any other endpoint** (`base_url`, the only endpoint-changing option of both adapters, see
-//!   the reins-models README) must be listed in `models.allow_endpoints`, and receives only the
+//!   docs/reference/models.md) must be listed in `models.allow_endpoints`, and receives only the
 //!   variables its entry lists in `key_env`: `api_key_env` must name one of them. An `anthropic`
 //!   binding without `api_key_env` would send `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, so
 //!   it is allowed only when the entry lists both. An `openai` binding without `api_key_env`

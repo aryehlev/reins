@@ -1,5 +1,8 @@
 package reins_test
 
+// A run goes on in a second process, after Close and after Kill, from a SQLite store and a state directory;
+// and artifacts of values that are too long for a message.
+
 import (
 	"bytes"
 	"context"

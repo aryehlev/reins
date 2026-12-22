@@ -1,5 +1,7 @@
 package reins_test
 
+// RetryAfter and IsRunOwned on a refusal by a runtime that does not own the run, and on every other error.
+
 import (
 	"encoding/json"
 	"errors"

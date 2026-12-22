@@ -15,7 +15,8 @@
 //!   of its own *before* it starts its program, so the program is in the job from its first
 //!   instruction; ending the launcher ends the program's whole tree;
 //! * without a launcher, a process is assigned to a job of its own right after it starts
-//!   (`job::KillOnCloseJob::assign_raw_handle`); closing the job ends its tree.
+//!   (`job::KillOnCloseJob::assign_raw_handle`); closing the job ends its tree, except what the
+//!   process started in the moment before the assignment.
 //!
 //! What `win32job` 2.1 does not offer, and this crate therefore does not do: limits on a job's
 //! committed memory or CPU time (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `PerProcessUserTimeLimit`),
@@ -25,3 +26,8 @@
 
 #[cfg(windows)]
 pub mod job;
+
+/// The examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
