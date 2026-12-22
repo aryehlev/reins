@@ -1,0 +1,51 @@
+# Temporary: which variables does `cargo test` need on Windows beyond the baseline of reins-tools?
+name: windows-env
+on:
+  push:
+    branches: ["claude/**"]
+    paths: [".github/workflows/windows-env.yml"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        shell: [pwsh, bash]
+    steps:
+      - name: probe
+        shell: python
+        run: |
+          import os, pathlib, subprocess, tempfile
+          BASE = ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "USERPROFILE"]
+          have = {k.upper(): v for k, v in os.environ.items()}
+          if "${{ matrix.shell }}" == "bash":
+              have["PATH"] = r"C:\Program Files\Git\usr\bin;" + have["PATH"]
+          names = sorted(k for k in have if not k.startswith(("GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_")))
+          print("available:", names)
+          def crate():
+              root = pathlib.Path(tempfile.mkdtemp())
+              (root / "src").mkdir()
+              (root / "Cargo.toml").write_text('[package]\nname = "calc"\nversion = "0.1.0"\nedition = "2021"\n')
+              (root / "src/lib.rs").write_text("#[test]\nfn adds() {\n    assert_eq!(2 + 3, 5);\n}\n")
+              return root
+          def attempt(extra, show=False):
+              env = {k: have[k] for k in BASE + extra if k in have}
+              done = subprocess.run(["cargo", "test"], cwd=crate(), env=env, capture_output=True, text=True, errors="replace", timeout=300)
+              if show or done.returncode:
+                  tail = (done.stdout + done.stderr)[-1800:] if show else ""
+                  print(tail)
+              print("rc", done.returncode, "with", extra, flush=True)
+              return done.returncode == 0
+          everything = [k for k in names if k not in BASE]
+          attempt([], show=True)
+          assert attempt(everything), "fails even with everything"
+          alone = [k for k in ["PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "SYSTEMDRIVE", "WINDIR", "LOCALAPPDATA", "APPDATA", "COMSPEC", "ALLUSERSPROFILE", "PROCESSOR_ARCHITECTURE"] if attempt([k])]
+          print("enough alone:", alone)
+          need = list(everything)
+          for k in everything:
+              rest = [n for n in need if n != k]
+              if attempt(rest):
+                  need = rest
+          print("a minimal set:", need)
