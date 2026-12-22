@@ -922,12 +922,13 @@ async fn a_process_that_restarts_starts_new_runs_without_a_conflict() {
     assert_eq!(taken.data_member("reason"), Some(&json!("run_exists")));
 }
 
-/// Workspaces whose opens wait until the test lets each go, some of which then fail.
+/// Workspaces whose opens wait until the test lets each go.
 #[derive(Default)]
 struct GatedOpens {
     inner: MemoryWorkspaces,
     entered: AtomicUsize,
-    failing: AtomicUsize,
+    /// The next open that is let go fails.
+    failing: AtomicBool,
     release: Notify,
 }
 
@@ -936,12 +937,7 @@ impl WorkspaceProvider for GatedOpens {
     async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
         self.entered.fetch_add(1, Ordering::SeqCst);
         self.release.notified().await;
-        let failing = |left: usize| left.checked_sub(1);
-        if self
-            .failing
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, failing)
-            .is_ok()
-        {
+        if self.failing.swap(false, Ordering::SeqCst) {
             return Err(ErrorObject::new(ErrorCode::Internal, "the disk is full"));
         }
         self.inner.open(request).await
@@ -956,7 +952,7 @@ async fn a_start_repeated_while_the_first_is_at_work_waits_for_its_outcome() {
     for first_fails in [false, true] {
         let harness = Harness::new();
         let gated = Arc::new(GatedOpens {
-            failing: AtomicUsize::new(usize::from(first_fails)),
+            failing: AtomicBool::new(first_fails),
             ..GatedOpens::default()
         });
         let engine = Arc::new(

@@ -1470,7 +1470,9 @@ async fn a_start_whose_client_disconnects_is_finished() {
     assert!(answered.is_err(), "the start did not wait for the lock");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(server.get("/v1/runs/slow/result").await.status, 404);
+    // On Windows the lock is the open file itself.
     held.unlock().unwrap();
+    drop(held);
 
     let again = server.post("/v1/runs", params).await;
     assert_eq!((again.status, again.code()), (409, "conflict".into()));
