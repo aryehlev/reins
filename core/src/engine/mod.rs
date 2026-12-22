@@ -39,6 +39,7 @@
 //! run is `running`, renewed by the timer, and released when the run waits or ends.
 
 mod bounds;
+mod calls;
 mod children;
 mod diff_ref;
 mod driver;
@@ -54,8 +55,11 @@ pub use self::media::MediaLimits;
 pub use crate::artifacts::ArtifactLimits;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use reins_protocol::capability::{Capability, CapabilitySet};
@@ -97,10 +101,10 @@ use crate::policy::Policy;
 use crate::record::{ChildState, Phase, RequestState, RunRecord, WorkspaceRecord};
 use crate::reducer::{self, check_resolve, Facts, Input, NewRun, ResolveCheck};
 use crate::store::{ArtifactRecord, Commit, LeaseChange, MemoryStore, RunHead, Store, StoreError};
-use crate::time::{Clock, SystemClock};
+use crate::time::{BoxFuture, Clock, SystemClock};
 use crate::tool::Tool;
 use crate::wire::{MessageKind, Tap};
-use crate::workspace::{MemoryWorkspaces, OpenWorkspace, Workspace, WorkspaceProvider};
+use crate::workspace::{MemoryWorkspaces, OpenWorkspace, RunClaim, Workspace, WorkspaceProvider};
 
 /// The default lease of a running run: renewed every third of it.
 pub const DEFAULT_LEASE_MS: u64 = 60_000;
@@ -121,6 +125,8 @@ const UNAVAILABLE_BACKOFF_MS: [u64; 3] = [5, 10, 20];
 /// given up because the store was unavailable.
 const RECOVER_FIRST_MS: u64 = 50;
 const RECOVER_MAX_MS: u64 = 5_000;
+/// How many runs `recover_all` recovers at a time.
+const RECOVER_AT_ONCE: usize = 8;
 /// How many run IDs `start` draws when the drawn one exists.
 const RUN_ID_DRAWS: usize = 8;
 
@@ -604,12 +610,13 @@ impl EngineBuilder {
             extensions: self.extensions.unwrap_or_else(|| Arc::new(StaticOnly)),
             owner: format!("engine_{:016x}", crate::ids::random_u64(0x6f776e6572)),
             runs: Mutex::new(HashMap::new()),
-            recovering: tokio::sync::Mutex::new(()),
             turns: turns::Turns::default(),
+            calls: Arc::default(),
+            opening: tokio::sync::RwLock::new(()),
             hubs: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
-            retrying: Mutex::new(HashSet::new()),
+            closed: CancelToken::new(),
+            retrying: Mutex::default(),
             activating: Mutex::new(HashSet::new()),
         };
         Ok(Engine {
@@ -652,18 +659,24 @@ pub(crate) struct Inner {
     pub(crate) extensions: Arc<dyn Extensions>,
     pub(crate) owner: String,
     runs: Mutex<HashMap<RunId, Arc<ActiveRun>>>,
-    recovering: tokio::sync::Mutex<()>,
     /// One start or activation of a run at a time.
     turns: turns::Turns,
+    /// The tool calls in flight, also those that were told to stop.
+    pub(crate) calls: Arc<calls::Calls>,
+    /// Held for reading by whoever takes the lease of a run that is not in `runs`, until the run
+    /// is listed there or the lease is given up. [`Engine::shutdown`] takes it for writing.
+    opening: tokio::sync::RwLock<()>,
     hubs: Mutex<HashMap<RunId, Arc<Hub>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Set when the [`Engine`] shuts down or is dropped. Aborting a task takes effect only when
-    /// it next yields, so a task in the middle of a poll checks this before it takes or extends a
-    /// lease; no task is spawned once it is set.
-    closed: AtomicBool,
-    /// Runs this engine gave up after the store was unavailable and tries to recover.
-    retrying: Mutex<HashSet<RunId>>,
-    /// Child runs a supervisor of this engine is activating (revision 1.4).
+    /// Cancelled when the [`Engine`] shuts down or is dropped. Aborting a task takes effect only
+    /// when it next yields, so a task in the middle of a poll checks this before it takes or
+    /// extends a lease; no task is spawned once it is cancelled, and an activation in progress
+    /// stops waiting for what it opens.
+    closed: CancelToken,
+    /// Runs this engine gave up after the store was unavailable and tries to recover. `true` for
+    /// one that was given up since the task that recovers it last looked.
+    retrying: Mutex<HashMap<RunId, bool>>,
+    /// Child runs a supervisor of this engine is activating (revision 1.4). They count as driven.
     activating: Mutex<HashSet<RunId>>,
 }
 
@@ -712,6 +725,123 @@ pub(crate) enum Activation {
     /// The supervisor of a parent run, for a child it admitted (revision 1.4): bounded by
     /// `children.engine_active`, and a child that cannot be opened here is failed.
     Supervisor,
+}
+
+/// How far a `start` came, and so what its failure leaves to be undone.
+enum Begun {
+    /// The extensions of the run are open.
+    Extensions,
+    /// Its workspace is open too, under the claim of the run.
+    Workspace(RunClaim),
+    /// The run is stored and active here.
+    Active,
+}
+
+/// A run that is being made active, on the task of whoever asked for it: a resolver may tell by a
+/// value local to that task where the request came from. When that task gives up waiting, the rest
+/// is done on a task of its own with `stop` set: it opens nothing more, and gives back the lease
+/// and the extensions of a run it has halfway.
+struct Activating {
+    made: Option<BoxFuture<Result<Option<Arc<ActiveRun>>>>>,
+    stop: CancelToken,
+}
+
+impl Future for Activating {
+    type Output = Result<Option<Arc<ActiveRun>>>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(made) = &mut self.made else {
+            return Poll::Pending;
+        };
+        let outcome = std::task::ready!(made.as_mut().poll(context));
+        self.made = None;
+        Poll::Ready(outcome)
+    }
+}
+
+impl Drop for Activating {
+    fn drop(&mut self) {
+        let Some(made) = self.made.take() else {
+            return;
+        };
+        self.stop.cancel();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(made);
+        }
+    }
+}
+
+/// The lease of a stored run while this engine makes the run active. Opening its extensions and
+/// placing its workspaces can take longer than the lease lasts, and it is not renewed by the
+/// timer yet.
+struct Lease<'a> {
+    inner: &'a Inner,
+    run: &'a RunId,
+    renewed_ms: u64,
+    /// Set when the engine shuts down, and when nobody waits for the run to become active.
+    stop: &'a CancelToken,
+}
+
+impl Lease<'_> {
+    /// Take the lease, or renew it, and return the version of the run.
+    async fn renew(&mut self) -> Result<u64> {
+        let now = self.inner.clock.now_ms();
+        self.renewed_ms = now;
+        self.inner
+            .store
+            .acquire(self.run, &self.inner.owner, now, now + self.inner.lease_ms)
+            .await
+            .map_err(|error| error.to_error(self.run).into())
+    }
+
+    /// The outcome of `step`, while the lease is renewed at every third of it. `step` is dropped
+    /// when another engine has the run, and once `stop` is set.
+    async fn during<T>(&mut self, step: impl Future<Output = T>) -> Result<T> {
+        let mut step = std::pin::pin!(step);
+        loop {
+            let renew_at = self.renewed_ms + self.inner.lease_ms / 3;
+            tokio::select! {
+                biased;
+                outcome = unless(self.stop, &mut step) => return outcome,
+                _ = self.inner.clock.sleep_until(renew_at) => {}
+            }
+            // A store that does not answer is asked again at the next renewal.
+            match self.renew().await {
+                Err(error) if owned_elsewhere(&error) => return Err(error),
+                _ => {}
+            }
+        }
+    }
+
+    /// Confirm that this engine still holds the lease and that the run is still at `version`.
+    async fn confirm(&mut self, version: u64) -> Result<()> {
+        if self.inner.closed.is_cancelled() {
+            return Err(shut_down().into());
+        }
+        let actual = self.renew().await?;
+        if actual != version {
+            let expected = version;
+            return Err(StoreError::VersionMismatch { expected, actual }
+                .to_error(self.run)
+                .into());
+        }
+        Ok(())
+    }
+}
+
+/// The outcome of `step`, which is not polled again once `stop` is set, and fails with
+/// [`shut_down`] then.
+async fn unless<T>(stop: &CancelToken, step: impl Future<Output = T>) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(shut_down().into()),
+        outcome = step => Ok(outcome),
+    }
+}
+
+/// The error of a `start` with the identifier of a stored run.
+fn run_exists(run: &RunId) -> ErrorObject {
+    errors::conflict("run_exists", run.as_str(), format!("the run {run} exists"))
 }
 
 /// Whether a child run may be driven, as its parent's record says (revision 1.4).
@@ -772,7 +902,7 @@ impl std::fmt::Debug for Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.closed.cancel();
         for task in lock(&self.inner.tasks).drain(..) {
             task.abort();
         }
@@ -1176,20 +1306,53 @@ impl Engine {
     }
 
     /// Recover every non-final run of the store that no live engine owns (section 10.3: a
-    /// runtime MAY do this when it starts). Returns the runs it resumed. Reads only the runs the
-    /// store reports as active ([`Store::active_runs`]).
+    /// runtime MAY do this when it starts). Returns the runs it resumed, in the order of the
+    /// store. Reads only the runs the store reports as active ([`Store::active_runs`]).
+    ///
+    /// Several runs are recovered at a time, so that one whose workers or workspaces are slow to
+    /// open does not hold up the others. A run that cannot be recovered now stays in the store as
+    /// it is, for a later `resume` or `recover_all`, and so do those that are still opening when
+    /// the returned future is dropped.
     pub async fn recover_all(&self) -> Result<Vec<RunId>> {
-        let mut resumed = Vec::new();
         let runs =
             self.inner.store.active_runs().await.map_err(|error| {
                 Error::from(errors::internal(format!("the store failed: {error}")))
             })?;
-        for run in runs {
-            if matches!(self.inner.active_or_recover(&run).await, Ok(Some(_))) {
-                resumed.push(run);
+        let mut resumed = vec![false; runs.len()];
+        let mut waiting = runs.iter().cloned().enumerate();
+        // On this task, as any host operation (see `Activating`).
+        let mut recoveries: Vec<BoxFuture<(usize, bool)>> = Vec::new();
+        std::future::poll_fn(|context| loop {
+            while recoveries.len() < RECOVER_AT_ONCE {
+                let Some((index, run)) = waiting.next() else {
+                    break;
+                };
+                let inner = self.inner.clone();
+                recoveries.push(Box::pin(async move {
+                    let recovered = inner.active_or_recover(&run).await;
+                    (index, matches!(recovered, Ok(Some(_))))
+                }));
             }
-        }
-        Ok(resumed)
+            let started = recoveries.len();
+            recoveries.retain_mut(|recovery| match recovery.as_mut().poll(context) {
+                Poll::Ready((index, recovered)) => {
+                    resumed[index] = recovered;
+                    false
+                }
+                Poll::Pending => true,
+            });
+            if recoveries.is_empty() && waiting.len() == 0 {
+                return Poll::Ready(());
+            }
+            if recoveries.len() == started {
+                return Poll::Pending;
+            }
+        })
+        .await;
+        let resumed = runs.into_iter().zip(resumed);
+        Ok(resumed
+            .filter_map(|(run, resumed)| resumed.then_some(run))
+            .collect())
     }
 
     /// Stop every task of the engine and give up the leases of its runs, as a clean process exit
@@ -1198,27 +1361,39 @@ impl Engine {
     /// Takes `&self`, so that an engine shared behind an `Arc` (an [`Agent`](crate::Agent), its
     /// `Run` handles) can be shut down while other references are alive. Afterwards the engine
     /// starts, resumes and changes no run: such calls fail with `internal` ("the engine has shut
-    /// down") instead of taking a lease again; a `start` in progress creates its run, leaves it
-    /// in the store without a lease for another engine to resume, and fails the same way. Reads of
-    /// the store (`events`, `result`, ...) still work. A second call does nothing more.
+    /// down") instead of taking a lease again; a recovery in progress stops waiting for what it
+    /// opens and fails the same way, and so does a `start` in progress, once it has created its
+    /// run and left it in the store without a lease for another engine to resume. Reads of the
+    /// store (`events`, `result`, ...) still work. A second call does nothing more.
+    ///
+    /// Tool calls in flight are told to stop, and a run's lease is given up once its calls have
+    /// ended, for which `shutdown` waits a moment. The lease of a run whose call goes on all the
+    /// same is left to run out, so that no other engine executes the call again meanwhile.
     pub async fn shutdown(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.closed.cancel();
         for task in lock(&self.inner.tasks).drain(..) {
             task.abort();
         }
-        // A `start` or a recovery in progress makes its run active and then checks `closed`:
-        // either the run is listed here, or that check sees the engine closed and gives the run
-        // up itself.
+        // The activations in progress give their runs up, or have listed them as active.
+        drop(self.inner.opening.write().await);
+        // A `start` in progress makes its run active and then checks `closed`: either the run is
+        // listed here, or that check sees the engine closed and gives the run up itself.
         let runs: Vec<Arc<ActiveRun>> = lock(&self.inner.runs).values().cloned().collect();
+        let mut leased = Vec::new();
         for run in runs {
             // Under the run's lock: a lease renewal or commit that was in the middle of a poll
             // when its task was aborted finishes first, and none follows (`closed`).
             let mut cell = run.cell.lock().await;
-            if !cell.alive {
-                continue;
+            if cell.alive {
+                self.inner.evict(&run, &mut cell);
+                leased.push(run.id.clone());
             }
-            self.inner.evict(&run, &mut cell);
-            let _ = self.inner.store.release(&run.id, &self.inner.owner).await;
+        }
+        // The runs that wait to be recovered are not active, and their leases are still held.
+        leased.extend(lock(&self.inner.retrying).drain().map(|(run, _)| run));
+        let deadline = calls::deadline();
+        for run in leased {
+            self.inner.release_stopped(&run, deadline).await;
         }
     }
 }
@@ -1440,14 +1615,11 @@ pub fn base64(bytes: &[u8]) -> String {
 }
 
 impl Inner {
-    pub(crate) fn spawn(
-        self: &Arc<Self>,
-        future: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
+    pub(crate) fn spawn(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
         // Under the lock that `shutdown` drains the tasks under: a task is either aborted there
         // or never started.
         let mut tasks = lock(&self.tasks);
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.is_cancelled() {
             return;
         }
         tasks.retain(|task| !task.is_finished());
@@ -1638,8 +1810,9 @@ impl Inner {
         let now = self.clock.now_ms();
         // Read after the clock: a commit at a time later than the drop of the engine would hold
         // the lease of a run its host considers abandoned for another lease period.
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.is_cancelled() {
             self.evict(active, cell);
+            self.release_stopped(&active.id, calls::deadline()).await;
             return Err(shut_down());
         }
         let mut base = cell.record.clone();
@@ -1695,9 +1868,10 @@ impl Inner {
                 Ok(())
             }
             Err(error) => {
-                self.evict(active, cell);
                 if matches!(error, StoreError::Unavailable(_)) {
-                    self.recover_later(&active.id);
+                    self.recover_later(active, cell);
+                } else {
+                    self.evict(active, cell);
                 }
                 Err(error.to_error(&active.id))
             }
@@ -1714,7 +1888,7 @@ impl Inner {
             Err(error) => error,
         };
         for pause in UNAVAILABLE_BACKOFF_MS {
-            if !matches!(error, StoreError::Unavailable(_)) || self.closed.load(Ordering::SeqCst) {
+            if !matches!(error, StoreError::Unavailable(_)) || self.closed.is_cancelled() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(pause)).await;
@@ -1746,32 +1920,60 @@ impl Inner {
         Err(error)
     }
 
-    /// The store stayed unavailable and the run was given up here, but this engine still holds
-    /// its lease: recover it from the store in the background as soon as the store answers, with
-    /// pauses that grow from [`RECOVER_FIRST_MS`] to [`RECOVER_MAX_MS`]. Stops when the run is
-    /// active here again, has ended, belongs to another engine, cannot be recovered for another
-    /// reason, or the engine is dropped.
-    fn recover_later(self: &Arc<Self>, run: &RunId) {
-        if !lock(&self.retrying).insert(run.clone()) {
-            return;
+    /// Give a run up here because the store stayed unavailable. This engine still holds its lease:
+    /// recover it from the store in the background as soon as the store answers, with pauses that
+    /// grow from [`RECOVER_FIRST_MS`] to [`RECOVER_MAX_MS`]. Stops when the run is active here
+    /// again, has ended, belongs to another engine, cannot be recovered for another reason, or
+    /// the engine is shut down or dropped: `shutdown` gives up the leases of the runs it finds in
+    /// `retrying`.
+    fn recover_later(self: &Arc<Self>, active: &Arc<ActiveRun>, cell: &mut Cell) {
+        {
+            // One step for everybody else: the run is active, or it is to be recovered.
+            let mut retrying = lock(&self.retrying);
+            self.evict(active, cell);
+            if retrying.insert(active.id.clone(), true).is_some() {
+                return;
+            }
         }
         let inner = self.clone();
-        let run = run.clone();
+        let run = active.id.clone();
         self.spawn(async move {
-            let mut pause = RECOVER_FIRST_MS;
-            loop {
-                tokio::time::sleep(Duration::from_millis(pause)).await;
-                pause = (pause * 2).min(RECOVER_MAX_MS);
-                if inner.closed.load(Ordering::SeqCst) || inner.active(&run).is_some() {
-                    break;
-                }
-                match inner.active_or_recover(&run).await {
-                    Err(error) if error.object().is_retryable() => continue,
-                    _ => break,
+            while inner.is_given_up(&run) {
+                let mut pause = RECOVER_FIRST_MS;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                    pause = (pause * 2).min(RECOVER_MAX_MS);
+                    if inner.closed.is_cancelled() || inner.active(&run).is_some() {
+                        break;
+                    }
+                    match inner.active_or_recover(&run).await {
+                        Err(error) if error.object().is_retryable() => continue,
+                        _ => break,
+                    }
                 }
             }
-            lock(&inner.retrying).remove(&run);
         });
+    }
+
+    /// Whether `run` was given up since the task that recovers it last asked: a recovered run may
+    /// be given up again before that task goes on. Otherwise the task is done with the run, whose
+    /// lease is left to `shutdown` when the engine shuts down.
+    fn is_given_up(&self, run: &RunId) -> bool {
+        let mut retrying = lock(&self.retrying);
+        let given_up = retrying.get_mut(run).is_some_and(std::mem::take);
+        if !given_up && !self.closed.is_cancelled() {
+            retrying.remove(run);
+        }
+        given_up
+    }
+
+    /// Give up the lease of a run that this engine stopped executing because it shuts down, once
+    /// the run's calls have ended: whoever recovers the run asks the tools about them. The lease
+    /// of a run whose call has not ended at `deadline` is left to run out.
+    async fn release_stopped(&self, run: &RunId, deadline: tokio::time::Instant) {
+        if self.calls.ended_by(run, deadline).await {
+            let _ = self.store.release(run, &self.owner).await;
+        }
     }
 
     /// Stop executing a run here (after a store failure or a concurrent change).
@@ -1947,11 +2149,8 @@ impl Inner {
             let now = self.clock.now_ms();
             if renew_at.is_some_and(|at| now >= at) {
                 renewed = now;
-                // Under the run's lock, so that the version cannot move here meanwhile. A
-                // version this engine did not commit means another engine changed the run
-                // (a cancel of the stored run): stop, and close the calls in flight.
                 let mut cell = active.cell.lock().await;
-                if !cell.alive || self.closed.load(Ordering::SeqCst) {
+                if !cell.alive || self.closed.is_cancelled() {
                     return;
                 }
                 // The commit that held the lock may have ended the run, or made it wait for the
@@ -1959,32 +2158,69 @@ impl Inner {
                 if cell.record.status != RunStatus::Running {
                     continue;
                 }
-                match self
-                    .store
-                    .acquire(&active.id, &self.owner, now, now + self.lease_ms)
-                    .await
-                {
-                    Err(StoreError::Owned) => {
-                        self.evict(active, &mut cell);
-                        return;
-                    }
-                    Ok(version) if version != cell.version => {
-                        self.evict(active, &mut cell);
-                        let _ = self.store.release(&active.id, &self.owner).await;
-                        return;
-                    }
-                    _ => {}
+                // A store that does not answer is asked again at the next renewal.
+                let _ = self.renew(active, &mut cell, now).await;
+                if !cell.alive {
+                    return;
                 }
             }
             self.expire_due(active).await;
         }
     }
 
+    /// Renew the lease of a running run, under the run's lock, so that the version cannot move
+    /// here meanwhile. When another engine has the lease, or committed a version this engine did
+    /// not (a cancel of the stored run), the run is evicted, which closes the calls in flight.
+    async fn renew(
+        &self,
+        active: &Arc<ActiveRun>,
+        cell: &mut Cell,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let until = now + self.lease_ms;
+        match self
+            .store
+            .acquire(&active.id, &self.owner, now, until)
+            .await
+        {
+            Ok(version) if version == cell.version => Ok(()),
+            Ok(actual) => {
+                self.evict(active, cell);
+                let _ = self.store.release(&active.id, &self.owner).await;
+                Err(StoreError::VersionMismatch {
+                    expected: cell.version,
+                    actual,
+                })
+            }
+            Err(error) => {
+                if matches!(error, StoreError::Owned) {
+                    self.evict(active, cell);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Confirm that this engine still executes `active`, and renew its lease, right before a call
+    /// changes something that a later owner of the run would make as well. The timer renews the
+    /// lease long before it runs out, but not while the process is stopped.
+    pub(crate) async fn confirm(&self, active: &Arc<ActiveRun>) -> Result<(), ErrorObject> {
+        let mut cell = active.cell.lock().await;
+        if !cell.alive || cell.record.status != RunStatus::Running || self.closed.is_cancelled() {
+            return Err(errors::internal(
+                "the run is no longer active in this engine",
+            ));
+        }
+        self.renew(active, &mut cell, self.clock.now_ms())
+            .await
+            .map_err(|error| error.to_error(&active.id))
+    }
+
     /// One look at the store for a running run: when another engine changed it (a `cancel` it
     /// accepted) or took its lease over, stop executing it here, which closes the calls in flight.
     async fn watch(self: &Arc<Self>, active: &Arc<ActiveRun>) {
         let mut cell = active.cell.lock().await;
-        if !cell.alive || self.closed.load(Ordering::SeqCst) {
+        if !cell.alive || self.closed.is_cancelled() {
             return;
         }
         if let Ok(Some(head)) = self.store.head(&active.id).await {
@@ -2261,7 +2497,7 @@ impl Inner {
         params: StartParams,
         marks: Vec<ArtifactRecord>,
     ) -> Result<RunSnapshot> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.is_cancelled() {
             return Err(shut_down().into());
         }
         let StartParams { task, config, run } = params;
@@ -2288,12 +2524,7 @@ impl Inner {
             .is_some()
         {
             if !chosen || draws >= RUN_ID_DRAWS {
-                return Err(errors::conflict(
-                    "run_exists",
-                    run.as_str(),
-                    format!("the run {run} exists"),
-                )
-                .into());
+                return Err(run_exists(&run).into());
             }
             run = self.ids.run();
             drop(turn);
@@ -2319,7 +2550,7 @@ impl Inner {
                 return Err(error.into());
             }
         };
-        let mut activated = false;
+        let mut begun = Begun::Extensions;
         let created = self
             .create(
                 run.clone(),
@@ -2328,20 +2559,34 @@ impl Inner {
                 controller_name,
                 resolved,
                 marks,
-                &mut activated,
+                &mut begun,
             )
             .await;
         // A run that became active is given back to the resolver when it is given up (once per
         // `open`); one that did not is given back here.
-        if created.is_err() && !activated {
+        if created.is_err() && !matches!(begun, Begun::Active) {
             self.close_failed(&run);
+            if let Begun::Workspace(_claim) = &begun {
+                self.release_failed(&run).await;
+            }
         }
+        drop(begun);
         drop(turn);
         created
     }
 
+    /// Release the workspaces of a run whose creation failed after its workspace was opened: the
+    /// run is in no store, so nothing would ever release them. Only while the run's claim is
+    /// held, and only when the store says that the run does not exist: a creation whose outcome
+    /// is unknown may have taken effect, and then the workspaces are those of a run.
+    async fn release_failed(&self, run: &RunId) {
+        if matches!(self.store.load(run).await, Ok(None)) {
+            let _ = self.workspaces.release_run(run).await;
+        }
+    }
+
     /// The second half of `start`: open the default workspace, negotiate, create the run with
-    /// its marks. `activated` is set once the run is active here.
+    /// its marks. `begun` follows how far it came.
     #[allow(clippy::too_many_arguments)]
     async fn create(
         self: &Arc<Self>,
@@ -2351,7 +2596,7 @@ impl Inner {
         controller_name: Name,
         (controller, ext): (Arc<dyn Controller>, RunExtensions),
         marks: Vec<ArtifactRecord>,
-        activated: &mut bool,
+        begun: &mut Begun,
     ) -> Result<RunSnapshot> {
         // Negotiation: what the engine offers (`children` unless its settings turn child runs
         // off) intersected with what the controller uses; the base set always.
@@ -2374,6 +2619,15 @@ impl Inner {
         let workspace = match &task.workspace {
             None => None,
             Some(spec) => {
+                // The turn keeps this engine from starting the run twice, the claim keeps other
+                // processes from it. The store is asked again under the claim: what the provider
+                // finds in the run's workspaces then belongs to no run. Taken only now, so that
+                // extensions that are slow to open hold up no other process.
+                let claim = self.workspaces.claim(&run).await.map_err(Error::from)?;
+                let head = self.store.head(&run).await;
+                if head.map_err(|error| error.to_error(&run))?.is_some() {
+                    return Err(run_exists(&run).into());
+                }
                 let id: WorkspaceId = crate::ids::scoped(crate::ids::ScopedKind::Workspace, 1);
                 let request = OpenWorkspace::new(run.clone(), id.clone(), spec.clone());
                 let opened =
@@ -2387,11 +2641,15 @@ impl Inner {
                             ErrorCode::IsolationUnavailable => {
                                 Error::from(workspace_unavailable_reason(error))
                             }
+                            // Nothing is wrong with the configuration: the same request may
+                            // succeed later.
+                            _ if error.is_retryable() => Error::from(error),
                             _ => Error::from(errors::validation_failed(
                                 "config",
                                 format!("the workspace cannot be opened: {}", error.message),
                             )),
                         })?;
+                *begun = Begun::Workspace(claim);
                 let base_revision = opened.revision().await.map_err(Error::from)?;
                 workspaces.insert(id.clone(), opened);
                 let mut record = WorkspaceRecord::new(id, base_revision);
@@ -2457,11 +2715,11 @@ impl Inner {
             artifact_usage: RunUsage::new(),
         });
         lock(&self.runs).insert(run.clone(), active.clone());
-        *activated = true;
+        *begun = Begun::Active;
         // Checked after the run is listed as active, and `shutdown` lists the active runs after
         // it closes the engine: a `shutdown` meanwhile either gives this run up itself or is
         // seen here. The run stays in the store, its lease given up, and the host is told.
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.is_cancelled() {
             let mut cell = active.cell.lock().await;
             if cell.alive {
                 self.evict(&active, &mut cell);
@@ -2499,31 +2757,40 @@ impl Inner {
         run: &RunId,
         activation: Activation,
     ) -> Result<Option<Arc<ActiveRun>>> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.is_cancelled() {
             return Err(shut_down().into());
         }
         if let Some(active) = self.active(run) {
             return Ok(Some(active));
         }
-        // Before `recovering`: a run that is still being started holds up only those who ask for
-        // it, and is active when its turn comes.
-        let _turn = self.turns.take(run).await;
-        let _guard = self.recovering.lock().await;
-        // A recovery that passes this check and races a `shutdown` is stopped by `apply`, which
-        // checks `closed` after the run is listed as active (and `shutdown` lists after it
-        // closes the engine).
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(shut_down().into());
+        let stop = self.closed.child();
+        let (inner, run, stopped) = (self.clone(), run.clone(), stop.clone());
+        let made = async move { inner.make_active(&run, activation, &stopped).await };
+        Activating {
+            made: Some(Box::pin(made)),
+            stop,
         }
+        .await
+    }
+
+    /// Take the turn and the lease of a stored run and make it active here, unless `stop` is set
+    /// meanwhile.
+    async fn make_active(
+        self: &Arc<Self>,
+        run: &RunId,
+        activation: Activation,
+        stop: &CancelToken,
+    ) -> Result<Option<Arc<ActiveRun>>> {
+        // A run that is still being started, or activated, is active when the turn comes.
+        let _turn = unless(stop, self.turns.take(run)).await?;
         if let Some(active) = self.active(run) {
             return Ok(Some(active));
         }
-        // The supervisor activates children while this engine drives fewer than
-        // `children.engine_active` of them; the others wait for a later tick or another engine.
-        if activation == Activation::Supervisor
-            && self.children_driven() as u64 >= self.children.engine_active
-        {
-            return Ok(None);
+        let _opening = self.opening.read().await;
+        // `shutdown` waits for `opening` after it closes the engine: it finds the run listed as
+        // active, or its lease given up again.
+        if self.closed.is_cancelled() {
+            return Err(shut_down().into());
         }
         let head = self
             .store
@@ -2534,25 +2801,22 @@ impl Inner {
         if head.status.is_some_and(RunStatus::is_final) {
             return Ok(None);
         }
-        let now = self.clock.now_ms();
-        self.store
-            .acquire(run, &self.owner, now, now + self.lease_ms)
-            .await
-            .map_err(|error| error.to_error(run))?;
+        let mut lease = Lease {
+            inner: self,
+            run,
+            renewed_ms: 0,
+            stop,
+        };
+        lease.renew().await?;
         // Read under the lease: nobody else commits now (a `cancel` of the stored run aside).
-        let recovered = self.recover(run, now, activation).await;
+        let recovered = CatchUnwind::new(self.recover(run, &mut lease, activation)).await;
+        let recovered = recovered.unwrap_or_else(|message| {
+            Err(errors::internal(format!("recovering the run {run} panicked: {message}")).into())
+        });
         if !matches!(recovered, Ok(Some(_))) {
             let _ = self.store.release(run, &self.owner).await;
         }
         recovered
-    }
-
-    /// The number of child runs active in this engine.
-    pub(crate) fn children_driven(&self) -> usize {
-        lock(&self.runs)
-            .values()
-            .filter(|active| active.parent.is_some())
-            .count()
     }
 
     /// Make a stored run active here; this engine holds its lease.
@@ -2564,9 +2828,10 @@ impl Inner {
     async fn recover(
         self: &Arc<Self>,
         run: &RunId,
-        now: u64,
+        lease: &mut Lease<'_>,
         activation: Activation,
     ) -> Result<Option<Arc<ActiveRun>>> {
+        let now = lease.renewed_ms;
         let stored = self
             .store
             .load(run)
@@ -2589,8 +2854,8 @@ impl Inner {
                 Gate::Drive => {}
                 Gate::Wait => return Ok(None),
                 Gate::Ended => {
-                    self.cancel_stored(run, Some(children::parent_ended(&link.run)))
-                        .await?;
+                    let reason = Some(children::parent_ended(&link.run));
+                    lease.during(self.cancel_stored(run, reason)).await??;
                     return Ok(None);
                 }
             }
@@ -2605,49 +2870,58 @@ impl Inner {
             recovering: true,
             parent: parent.as_ref(),
         };
+        let refused = |error: ErrorObject| {
+            let message = format!("the run cannot be recovered here: {}", error.message);
+            Error::from(ErrorObject {
+                retryable: error.retryable,
+                ..errors::internal(message)
+            })
+        };
+        // The errors say whether the extensions are open. An `open` that is dropped, because the
+        // engine shuts down or lost the run, opened nothing.
         let opened = async {
-            self.extensions.open(info).await.map_err(|error| {
-                (
-                    false,
-                    Error::from(errors::internal(format!(
-                        "the run cannot be recovered here: {}",
-                        error.message
-                    ))),
-                )
-            })?;
-            let (controller, ext) = self.resolve_extensions(info).await.map_err(|error| {
-                (
-                    true,
-                    Error::from(errors::internal(format!(
-                        "the run cannot be recovered here: {}",
-                        error.message
-                    ))),
-                )
-            })?;
+            let open = self.extensions.open(info);
+            let open = lease.during(open).await.map_err(|error| (false, error))?;
+            open.map_err(|error| (false, refused(error)))?;
+            let resolve = self.resolve_extensions(info);
+            let resolved = lease.during(resolve).await.map_err(|error| (true, error))?;
+            let (controller, ext) = resolved.map_err(|error| (true, refused(error)))?;
             let mut workspaces = HashMap::new();
             // A discarded workspace is not reopened: actions that name it fail with
             // `not_found`, as for a workspace the run never had (section 10.10).
             for workspace in record.workspaces.iter().filter(|stored| !stored.discarded) {
-                let request = reopen(&record, workspace);
-                let opened = self
-                    .workspaces
-                    .open(request)
-                    .await
-                    .map_err(|error| (true, Error::from(error)))?;
+                let open = self.workspaces.open(reopen(&record, workspace));
+                let open = lease.during(open).await.map_err(|error| (true, error))?;
+                let opened = open.map_err(|error| (true, Error::from(error)))?;
                 workspaces.insert(workspace.id.clone(), opened);
             }
             Ok::<_, (bool, Error)>((controller, ext, workspaces))
         }
         .await;
-        let (controller, ext, workspaces) = match opened {
-            Ok(opened) => opened,
-            Err((opened, error)) => {
+        // Whoever has the run now decides about it. A lease that ran out while the run was
+        // opened, because the process was stopped, shows in no commit when nothing is committed.
+        let confirmed = if first || opened.is_err() {
+            lease.confirm(stored.version).await
+        } else {
+            Ok(())
+        };
+        let (controller, ext, workspaces) = match (opened, confirmed) {
+            (Ok(opened), Ok(())) => opened,
+            (Ok(_), Err(error)) => {
+                self.close_failed(run);
+                return Err(error);
+            }
+            (Err((opened, error)), confirmed) => {
                 if opened {
                     self.close_failed(run);
                 }
+                confirmed?;
                 // A child the supervisor admitted and that cannot be opened here is failed:
-                // otherwise no engine might ever drive it, and its parent would wait for it.
-                if activation == Activation::Supervisor && !error.object().is_retryable() {
+                // otherwise no engine might ever drive it, and its parent would wait for it. One
+                // that may open later, or that another engine had meanwhile, is left to a later
+                // tick.
+                let passing = error.object().is_retryable() || owned_elsewhere(&error);
+                if activation == Activation::Supervisor && !passing {
                     self.fail_stored(run, error.into_object()).await?;
                     return Ok(None);
                 }
@@ -2690,7 +2964,7 @@ impl Inner {
             lock(&self.runs).insert(run.clone(), active.clone());
             if first {
                 // Nothing is committed: as `apply` does, a shutdown meanwhile gives the run up.
-                if self.closed.load(Ordering::SeqCst) {
+                if self.closed.is_cancelled() {
                     self.evict(&active, &mut cell);
                     return Err(shut_down().into());
                 }
@@ -2806,16 +3080,21 @@ impl Inner {
     }
 
     /// A signal to a child run that its parent has not admitted (revision 1.4): queued in its
-    /// stored record, due at its first decision. The child's lease is taken for the commit, so
-    /// that an engine that admits the child meanwhile does not activate it before the signal is
-    /// recorded. `Ok(None)` when the child is not waiting (admitted, or driven elsewhere): the
-    /// signal is then accepted as for any run.
+    /// stored record, due at its first decision. The child's turn and its lease are taken for the
+    /// commit, so that neither this engine nor another one, when the child is admitted meanwhile,
+    /// activates it before the signal is recorded. `Ok(None)` when the child is not waiting
+    /// (admitted, or driven elsewhere): the signal is then accepted as for any run.
     async fn signal_waiting(
         self: &Arc<Self>,
         run: &RunId,
         input: &Value,
     ) -> Result<Option<SignalResult>> {
-        if self.closed.load(Ordering::SeqCst) {
+        let _turn = unless(&self.closed, self.turns.take(run)).await?;
+        if self.active(run).is_some() {
+            return Ok(None);
+        }
+        let _opening = self.opening.read().await;
+        if self.closed.is_cancelled() {
             return Err(shut_down().into());
         }
         let now = self.clock.now_ms();

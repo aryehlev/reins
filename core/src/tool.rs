@@ -304,7 +304,11 @@ pub struct Forks {
     sources: Arc<HashMap<WorkspaceId, Arc<dyn Workspace>>>,
     allocate: Arc<dyn Fn() -> WorkspaceId + Send + Sync>,
     created: Arc<Mutex<Vec<Forked>>>,
+    confirm: Option<Arc<dyn Fn() -> Confirmed + Send + Sync>>,
 }
+
+/// Whether a fork may be made now: the future of [`Forks::confirmed_by`].
+pub(crate) type Confirmed = BoxFuture<Result<(), ErrorObject>>;
 
 impl Forks {
     /// A registry over the run's workspaces; `allocate` returns fresh workspace identifiers.
@@ -316,10 +320,21 @@ impl Forks {
             sources: Arc::new(sources),
             allocate,
             created: Arc::new(Mutex::new(Vec::new())),
+            confirm: None,
         }
     }
 
-    /// Fork the workspace `from` at its current revision.
+    /// Ask `confirm` before each fork; its error is that of the fork, which is then not made.
+    pub(crate) fn confirmed_by(
+        mut self,
+        confirm: Arc<dyn Fn() -> Confirmed + Send + Sync>,
+    ) -> Self {
+        self.confirm = Some(confirm);
+        self
+    }
+
+    /// Fork the workspace `from` at its current revision. In an engine this fails, and makes
+    /// nothing, once another engine has the run.
     pub async fn fork(&self, from: &WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject> {
         let source = self.sources.get(from).cloned().or_else(|| {
             self.created()
@@ -329,6 +344,9 @@ impl Forks {
         });
         let source =
             source.ok_or_else(|| errors::not_found("workspace", "workspace", from.as_str()))?;
+        if let Some(confirm) = &self.confirm {
+            confirm().await?;
+        }
         let workspace = source.fork((self.allocate)()).await?;
         self.created
             .lock()

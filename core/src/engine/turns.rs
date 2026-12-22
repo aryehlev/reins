@@ -5,7 +5,9 @@
 //! would share them: a host that sends `start` again, because the first answer is slow, would have
 //! the copy of the first attempt cleared and its workers stopped by the failure of the second. So
 //! the second waits for the first, then finds the run and is told `run_exists`, or finds none,
-//! because the first failed, and starts it.
+//! because the first failed, and starts it. Between engines the claim of the run's identifier does
+//! the same for `start` ([`WorkspaceProvider::claim`](crate::workspace::WorkspaceProvider::claim)),
+//! and the lease for activations.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

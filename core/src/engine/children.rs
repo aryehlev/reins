@@ -26,7 +26,8 @@
 //! drives ended. It activates the admitted children that are `running` and that nobody drives
 //! (write A1: the existing recovery, which commits nothing and emits no `run.resumed` for a child
 //! that was never driven), at most [`engine_active`](ChildSettings::engine_active) at once in one
-//! engine; it observes the children that ended (write W3: `child.finished`, the child's usage
+//! engine, and leaves a child whose activation fails for a passing reason to a later tick; it
+//! observes the children that ended (write W3: `child.finished`, the child's usage
 //! replaces its reservation, waiting children are admitted) and completes a `join` once its
 //! children have ended (write W5), building each `ChildResult` from the child's final record. A
 //! `join` itself (write J0) is decided by the reducer alone.
@@ -768,6 +769,38 @@ enum Observed {
     Busy,
 }
 
+/// A place among the children this engine drives ([`ChildSettings::engine_active`]), taken for a
+/// child while a supervisor activates it. A child that is active has its place by that.
+struct Place {
+    inner: Arc<Inner>,
+    run: RunId,
+}
+
+impl Place {
+    /// The place of `run`; `None` when the child has one already or no place is free.
+    fn take(inner: &Arc<Inner>, run: &RunId) -> Option<Self> {
+        let mut activating = super::lock(&inner.activating);
+        let active = super::lock(&inner.runs)
+            .values()
+            .filter(|active| active.parent.is_some() && !activating.contains(&active.id))
+            .count();
+        let driven = (active + activating.len()) as u64;
+        if driven >= inner.children.engine_active || !activating.insert(run.clone()) {
+            return None;
+        }
+        Some(Self {
+            inner: inner.clone(),
+            run: run.clone(),
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        super::lock(&self.inner.activating).remove(&self.run);
+    }
+}
+
 /// The reason a child run is cancelled with when its parent ended (section 10.11, revision
 /// 1.4).
 pub(crate) fn parent_ended(parent: &RunId) -> String {
@@ -1119,8 +1152,7 @@ impl Inner {
     ) -> Flow {
         let error = match failure {
             Failure::Store(StoreError::Unavailable(_), _) => {
-                self.evict(active, cell);
-                self.recover_later(&active.id);
+                self.recover_later(active, cell);
                 self.stop_driving(active);
                 return Flow::Stop;
             }
@@ -1270,30 +1302,22 @@ impl Inner {
         }
     }
 
-    /// Activate admitted children that nobody drives (write A1), in the order given, on a task
-    /// of their own: opening a child's extensions may start processes, and the parent's timer
-    /// must keep renewing its lease meanwhile. A child already being activated here is skipped.
+    /// Activate admitted children that nobody drives (write A1), the first ones when
+    /// [`engine_active`](ChildSettings::engine_active) does not allow all of them, each on a task
+    /// of its own: opening a child's extensions may start processes and placing its workspace may
+    /// take long, and neither the parent's timer, which must keep renewing its lease, nor the
+    /// other children wait for that. A child already being activated here is skipped.
     fn activate_children(self: &Arc<Self>, runs: Vec<RunId>) {
-        let runs: Vec<RunId> = {
-            let mut activating = super::lock(&self.activating);
-            runs.into_iter()
-                .filter(|run| activating.insert(run.clone()))
-                .collect()
-        };
-        if runs.is_empty() {
-            return;
+        for run in runs {
+            let Some(place) = Place::take(self, &run) else {
+                continue;
+            };
+            self.spawn(async move {
+                // An error leaves the child to a later tick (or to another engine).
+                let activation = Activation::Supervisor;
+                let _ = place.inner.activate(&place.run, activation).await;
+            });
         }
-        let inner = self.clone();
-        self.spawn(async move {
-            for run in &runs {
-                // An error leaves the child to the next tick (or to another engine).
-                let _ = inner.activate(run, Activation::Supervisor).await;
-            }
-            let mut activating = super::lock(&inner.activating);
-            for run in &runs {
-                activating.remove(run);
-            }
-        });
     }
 
     // ----------------------------------------------------------------------- the cascade
@@ -1348,7 +1372,7 @@ impl Inner {
         let Some(parent) = &active.parent else {
             return;
         };
-        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.closed.is_cancelled() {
             return;
         }
         let ended = match self.store.head(parent).await {

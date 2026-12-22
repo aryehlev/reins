@@ -471,8 +471,10 @@ pub trait WorkspaceProvider: Send + Sync {
     }
 
     /// Release every workspace of a run that has ended, when its retention period is over
-    /// (section 10.3, revision 1.4). It never changes the run's result, events or artifacts,
-    /// and releasing a released run succeeds. `Ok(true)` when the provider held something of
+    /// (section 10.3, revision 1.4). The engine also calls it, under the [claim](Self::claim) of
+    /// the run, when a `start` failed after its workspace was opened and the store has no such
+    /// run. It never changes the run's result, events or artifacts, and releasing a released run
+    /// succeeds. `Ok(true)` when the provider held something of
     /// the run and let it go, `Ok(false)` when there was nothing to release (a repeat, or a run
     /// without workspaces here), so that a sweeper counts and reports only real work. The
     /// default keeps everything and returns `Ok(false)`.
@@ -481,10 +483,11 @@ pub trait WorkspaceProvider: Send + Sync {
     }
 
     /// Claim the identifier of a run that is about to be created, until the claim is dropped.
-    /// The engine claims it before it looks whether the store has the run and holds the claim
-    /// until the run is stored or its creation failed. A provider whose workspaces outlive the
-    /// process, and are shared by several processes over one store, lets one claimant at a time
-    /// have it: two processes that are asked to start the same run then never open its
+    /// The engine claims it right before it opens the run's workspace, looks under the claim
+    /// whether the store has the run by now, and holds the claim until the run is stored or what
+    /// the failed creation left was [released](Self::release_run). A provider whose workspaces
+    /// outlive the process, and are shared by several processes over one store, lets one claimant
+    /// at a time have it: two processes that are asked to start the same run then never open its
     /// workspaces both, and what an [`open`](Self::open) finds under the claim was left by a
     /// start that did not finish. A claim that stays held elsewhere fails with a retryable
     /// `internal` after a short wait. The default claims nothing.

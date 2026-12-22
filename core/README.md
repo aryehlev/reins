@@ -110,11 +110,11 @@ All are `Send + Sync` and object-safe (`async-trait`); every one can be replaced
 | `Tool` | `spec()`, `paths(args)`, `patch(args)`, `invoke(ToolCall, ProgressSink, CancelToken) -> ToolOutput { value, evidence }`, `reconcile(ToolCall)` (default `Unknown`), asked after a restart and also when `invoke` of a tool that is not idempotent reports `unknown_outcome`; `reconcile_within(ToolCall, CancelToken)` is what the engine calls, with a token cancelled when it stops waiting (its reason `DeadlineExceeded` at the tool deadline), for a tool that hands the reconciliation to another party and must tell it why (default: `reconcile`). `ToolCall.base_hashes` carries the content hashes the call was authorized against; a patch tool applies on those, not on whatever the files hold by then. `patch_ref(args)` (revision 1.4) names the diff of a joined child a call applies instead of a text (`workspace.apply_patch` with `diff_ref`): the engine resolves it before the policy is asked (`not_joined`, `unknown_diff`, `not_a_diff`, `too_large`, and `stale_revision` when it overlaps what changed since its base revision), then treats the call as a patch (paths from `patch_paths(text)` or `diff::paths`, `patch_ref` and `base_hashes` on the approval) and gives the text in `ToolCall.patch`. `ToolCall.artifacts` (revision 1.4) is the call's writable artifact handle while the call is in flight (`None` outside an engine and for `reconcile`) | `ScriptedTool`, `FnTool` |
 | `Policy` | `decide(PolicyQuery) -> PolicyDecision` for `{"kind": "host"}` policies; `decide_within(PolicyQuery, deadline_ms, CancelToken)` is what the engine calls, with the time it waits and a token cancelled with the run (default: `decide`); static rules are evaluated by the engine (`policy::evaluate`) | `FnPolicy` |
 | `ContextBuilder` | `assemble(ContextRequest) -> AssembledContext`; invoked before every model attempt when `config.context` is present, with every open workspace of the run and `deadline_ms`, what remains of the model call's deadline (the role's `model_ms`, or less when `budget.max_elapsed_ms` leaves less; the engine stops waiting for the builder then, and a builder served on the wire gets it as its `deadline_ms`). `context` without `builder` uses the one registered as `default`, which is `WorkspaceFiles` unless the application registers another. `WorkspaceFiles` keeps a canonical chat request (section 7.7) canonical by appending the files to `system` (`context::files_section`); other arguments get them in `context`. What a builder returns is checked before the call (revision 1.4): more than `context_items` candidate items, or arguments that were a chat request and no longer parse as one, fail the call with `model_failed` whose `data.cause` is `validation_failed` (stage `output`, path `/items` with `reason` `too_many`, or `/args`) | `WorkspaceFiles` |
-| `Workspace`, `WorkspaceProvider` | revisions, read, list, hash, write, `apply_diff` with base hashes, revert, diff, fork; `list_entries` and `read_at` at a revision (defaults over the current content); `open` from a `RevisionSource` of another run, `discard` (default: refused) and `release_run` (default: keeps everything), revision 1.4 | `MemoryWorkspace`, `MemoryWorkspaces`, `DiscardedWorkspace`; `testing::workspace_suite` checks a provider's revisions across runs, sources and listings |
+| `Workspace`, `WorkspaceProvider` | revisions, read, list, hash, write, `apply_diff` with base hashes, revert, diff, fork; `list_entries` and `read_at` at a revision (defaults over the current content); `open` from a `RevisionSource` of another run, `discard` (default: refused) and `release_run` (default: keeps everything), revision 1.4; `claim` of the identifier of a run that is being created, for a provider that several processes share (default: claims nothing) | `MemoryWorkspace`, `MemoryWorkspaces`, `DiscardedWorkspace`; `testing::workspace_suite` checks a provider's revisions across runs, sources and listings |
 | `Store` | atomic commits with compare-and-swap, ordered events, effect records, artifacts, ownership lease; `head` (version, last `seq`, status, lease) for cheap polling and `active_runs` for `recover_all`, both with defaults over `load`; `final_runs` (default over `runs` and `load`), `delete_run` (default: refused) and `reclaim` (default: nothing to reclaim), revision 1.4 | `MemoryStore`, `testing::FaultyStore`; `testing::store_suite` checks any implementation against every behaviour `MemoryStore` guarantees |
 | `Observer` | receives every event after redaction | `FnObserver` |
 | `Clock`, `IdSource` | time and identifiers (default `RandomIds`; `start` draws again if a drawn run ID exists) | `SystemClock`, `ManualClock`, `SeqIds`, `RandomIds` |
-| `Extensions` | per-run resolver: `open` (accepts `config.workers`), `controller` (kinds `host` and `worker`, or a built-in name nothing registers), `tool`, `model_provider`, `policy`, `worker_policy` (a policy of kind `worker`, revision 1.4; no static fallback), `context_builder`, `observers` (revision 1.4: the run's own observers, each with its name, asked once per activation after the other extensions; they get the run's events only, redacted like the engine's; an error refuses `start` with `validation_failed`, stage `config`, the error as `data.cause`), `close`. Asked when a run starts and again when an engine recovers it; what it serves is used for that run only, before anything registered statically is consulted | `StaticOnly` (serves nothing) |
+| `Extensions` | per-run resolver: `open` (accepts `config.workers`), `controller` (kinds `host` and `worker`, or a built-in name nothing registers), `tool`, `model_provider`, `policy`, `worker_policy` (a policy of kind `worker`, revision 1.4; no static fallback), `context_builder`, `observers` (revision 1.4: the run's own observers, each with its name, asked once per activation after the other extensions; they get the run's events only, redacted like the engine's; an error refuses `start` with `validation_failed`, stage `config`, the error as `data.cause`), `close`. Asked when a run starts and again when an engine recovers it; what it serves is used for that run only, before anything registered statically is consulted. It is called on the task of the host operation that needs the run, so it may tell by a task-local value where the operation came from; a run the engine recovers by itself is opened on a task of the engine | `StaticOnly` (serves nothing) |
 
 Model calls receive only the complete output on the controller side; deltas become ephemeral `model.delta`
 events for the host. A model role may name `fallback` bindings: on `model_failed` or `deadline_exceeded` the
@@ -142,9 +142,22 @@ wraps an `ErrorObject`).
   result with diff references, bound evidence, usage and pending requests.
 * `resolve` follows the outcome table of section 8.7: `already_resolved` for a repeated equal response,
   `request_not_pending` with `data.state` for stale ones, and binding verification for approvals.
+* `start` with an ID that another `start` is at work on waits for it and then answers `run_exists`, or starts the
+  run if the first one failed. Between processes this takes a provider that implements
+  `WorkspaceProvider::claim`: the ID is claimed right before the run's workspace is opened, once its extensions
+  are, and the store is asked again under the claim, so that a late `start` never touches the workspace of a
+  run. A claim held elsewhere for longer than the provider waits is a retryable `internal`. A start that fails
+  after it opened the workspace releases it (`release_run`), unless the run may have been stored; a workspace
+  that cannot be opened for a passing reason is a retryable error and not a `validation_failed`.
 * `resolve` and `signal` recover a stored run implicitly; `cancel` works on a stored run without recovering it.
-* `shutdown(&self)` stops the engine's tasks and gives up the leases of its runs at once, as a clean process
-  exit would; it works on an engine shared behind an `Arc` (`Agent::shutdown` calls it). Afterwards the engine
+* `recover_all` recovers several runs at a time. A run that cannot be recovered now is left in the store as it
+  is, for a later `resume` or `recover_all`, and holds up no other. A host that drops `resume` or `recover_all`
+  while a run is being opened leaves nothing of it open and no lease held.
+* `shutdown(&self)` stops the engine's tasks and gives up the leases of its runs, also of those it is just
+  recovering or waits to recover, as a clean process exit would; it works on an engine shared behind an `Arc`
+  (`Agent::shutdown` calls it). It does not wait for workers or workspaces that are still opening. It does wait
+  for tool calls in flight, up to two seconds: another engine that recovers the run asks the tool about such a
+  call. The lease of a run whose call goes on after that is left to run out. Afterwards the engine
   starts, resumes and changes no run (`internal`, "the engine has shut down") instead of taking a lease again;
   reads of the store still work, and a second call does nothing more.
 
@@ -183,7 +196,10 @@ once, within what is left of its deadline: `applied` records the result, `not_ap
 retryable `tool_failed` and does not execute it again, `unknown` fails it with `unknown_outcome` whose message
 and `data.cause` are the tool's (revision 1.4). The lease is held while a
 run is `running` and released when it waits or ends, so at most one live engine executes a run; another engine
-gets `conflict` until the lease expires.
+gets `conflict` until the lease expires. It is renewed while the workers and workspaces of a recovered run are
+opened, and an engine that lost it meanwhile (its process was stopped) neither drives nor fails the run. A tool
+call confirms the lease right before each fork it makes, because a fork replaces what it finds under its
+identifier, and the new owner of a run allocates the same ones.
 
 The tests prove this with `testing::FaultyStore`, which fails or "crashes" (the write happens, the caller
 never learns) at every persistence boundary of a run in turn; a fresh engine then finishes the run with the
@@ -192,7 +208,9 @@ same result, and the non-idempotent tool runs exactly once.
 A store that reports `unavailable` does not stall a run. The engine retries the commit in place a few times,
 reloading the record to find out whether a commit it never heard back from was applied; if the store stays
 unavailable it drops its cache of the run and recovers it in the background, with growing pauses (up to 5 s),
-for as long as the engine lives. A commit another engine got in first is reported as `conflict` with
+for as long as the engine lives. The call the run was interrupted in may still be winding down then: a
+non-idempotent tool is asked about it only once it has ended, and a call that has not ended after two seconds
+has an unknown outcome. A commit another engine got in first is reported as `conflict` with
 `data.reason = "run_owned"`; host operations retry such a race a few times before reporting it.
 
 An engine executing a run also checks the store's `head` every `watch_ms`: a version it did not write, or an
@@ -270,7 +288,7 @@ time.
   exists and is final; a child run is not eligible while its parent exists, and a parent only once every
   run of its tree is final: the tree goes as a whole, children first, in the order of
   `store::descendants(store, run)`); `WorkspaceProvider::release_run` releases a final
-  run's workspaces without changing its result (`Ok(true)` when it let something go, `Ok(false)` for a
+  run's workspaces (and those of a failed start) without changing its result (`Ok(true)` when it let something go, `Ok(false)` for a
   repeat); `Store::reclaim(pages)` returns free space where a store can (`Reclaimed`). A deleted run is
   `not_found` for every operation.
 * **Marks.** `Engine::start_marked(params, marks)` stores artifacts of the embedding (who started the run, over
@@ -344,7 +362,9 @@ A controller that negotiated `children` (offered unless `ChildSettings::enabled`
   engine (write A1). It activates at most `children.engine_active` children at once in one engine; the
   others wait for a later tick or another engine. A child's first activation commits nothing (its log keeps
   only `run.started`); an activation that cannot open the child here (a controller or tool this engine
-  lacks) fails the child, since otherwise no engine might ever drive it.
+  lacks) fails the child, since otherwise no engine might ever drive it, unless the error is retryable: the
+  next ticks try again. Each child is opened on its own, so that one that is slow to open holds up neither the
+  others nor the parent.
 * **Any engine may drive an admitted child**, by `resume`, `recover_all`, a host operation on the child or
   its own supervisor; the store's lease keeps it to one at a time. A child that waits for admission is never
   driven: `resume` and `recover_all` leave it, and a `signal` to it is recorded in the store for its first
@@ -458,8 +478,11 @@ setting) and `data.size`.
   whether the panic happened before or after the effect.
 * `max_elapsed_ms` counts from the run's start in the engine's clock; time spent while no engine was alive
   counts too, but an engine that restarts does not know how long a call in flight had already run.
-* Drop without `shutdown` leaves the lease of a `running` run to expire; `shutdown` releases it at once. (A run
+* Drop without `shutdown` leaves the lease of a `running` run to expire; `shutdown` releases it. (A run
   that waits for the host holds no lease.)
+* The confirmation of the lease before a fork does not cover a process that is stopped between the two, for
+  longer than the lease lasts, or during the fork.
+* An idempotent tool is executed again without waiting for a call that is still winding down.
 * A tool that ignores its `CancelToken` can still complete an effect during the one-second grace period
   after a cancellation; its result is discarded, but the effect is not undone. In-process tools should
   observe the token, as out-of-process ones are expected to honour a `cancel` notification.
@@ -490,6 +513,7 @@ setting) and `data.size`.
 | `tests/children.rs` | Who drives children: more children than slots, the concurrency setting, a waiting child never driven by another engine, its workspace opened by nobody but its driver, a signal to a waiting child, `engine_active`, a child ending in the same engine waking its parent, approvals of children, the cascade on cancel and on finish, a child cancelling itself when its parent ended, recovery of a child of a final parent, grandchildren, a child missing from the store, head reads that fail, a child ending during a parent's tool call, a run ended in the store keeping no lease, the exit test of child runs on memory workspaces (five children, a stale diff refused, a merge whose evidence counts at the parent's gate), and a `diff_ref` resolved before the policy (a policy path rule sees its paths, an overlap is refused without an approval, references that name no joined child's diff are refused, the approval names the child's diff as its `patch_ref` with `base_hashes`), a cancel while the children of a spawn are being created (those created after the cascade of the cancel are cancelled once the creation ends), and joined evidence counted against `results.revision_evidence_bytes` of its revision in the parent (a join that would exceed it is refused as `too_large` and records nothing). |
 | `tests/spawn.rs` | Child runs: derived identifiers, the configuration and share a child gets, each check that refuses a spawn (and creates nothing), the depth bound, joins of runs that are not children or were joined, a join too large, a child output too large, failed and cancelled children, a join that outlives the parent's time, inherited marks, the parent's revision, a foreign run that appears after the plan, negotiation. |
 | `tests/resilience.rs` | A store that is unavailable for one commit or for a while, panicking workspaces, observers and taps, a cancellation by another engine during a call, a restarted process drawing run IDs, a `start` repeated while the first is at work, a run being started that is asked for, readers that back off. |
+| `tests/activation.rs` | How a run becomes active and what is left when it does not: one run started by two engines over workspaces they share (the second waits, or comes late, and leaves the run its workspace), a failed start releasing what it opened and one with an unknown outcome keeping it, retryable errors, children and recoveries that are slow to open holding up nobody, a child tried again after a passing failure, the lease renewed while a run is opened, a child and a fork left alone by an engine that lost them, a tool that keeps its call, extensions opened on the task that asks for the run, a `resume` nobody waits for, a call still ending when its run is recovered or its engine shut down, a signal to a child being admitted, and a shutdown during an activation. |
 | `tests/discards.rs` | Discarding a fork marks it and a recovery does not reopen it; an action on a discarded workspace is refused before any policy, also after a call that failed once it had discarded; the default workspace and an unknown one cannot be discarded. |
 | `tests/retention.rs` | `ended_ms` is the time a run became final (completed or cancelled) and never moves; `final_runs` and `eligible` follow it; released workspaces keep the result and the events; a deleted run is `not_found` for every operation; a running run is not deleted. |
 | `tests/marks.rs` | Marks are stored with the run; the bounds are accepted; a reference outside `x-`, too many marks, a mark too large and a repeated reference are refused with `internal` and create nothing. |

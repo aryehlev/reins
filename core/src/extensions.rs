@@ -72,8 +72,19 @@ pub struct RunInfo<'a> {
 pub trait Extensions: Send + Sync {
     /// The run becomes active in this engine. Start what it needs here (the processes of
     /// `config.workers`). An error refuses `start` (conventionally `validation_failed` with stage
-    /// `config`) or fails the recovery. The default accepts every run without `config.workers`
-    /// and refuses the others, since it runs no processes.
+    /// `config`) or fails the recovery; one that may pass is retryable, and the supervisor of a
+    /// parent run then tries again to recover its child. A future that is dropped before it is
+    /// ready, because the engine shuts down or another one took the run over, has opened nothing:
+    /// it stops what it started, and no [`close`](Self::close) follows.
+    ///
+    /// This and the methods that supply the extensions are called on the task of the host
+    /// operation that needs the run (`start`, `resume`, `recover_all`, ...), so a resolver may
+    /// tell by a value local to that task where the operation came from. A run the engine recovers
+    /// by itself (a child, or a run it gave up while the store was unavailable) is opened on a
+    /// task of the engine.
+    ///
+    /// The default accepts every run without `config.workers` and refuses the others, since it
+    /// runs no processes.
     async fn open(&self, run: RunInfo<'_>) -> Result<(), ErrorObject> {
         if run
             .config

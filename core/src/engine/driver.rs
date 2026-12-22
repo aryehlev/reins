@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use tokio::sync::MutexGuard;
 
 use super::diff_ref::{self, Unresolved};
-use super::{binding_broken, handle, ActiveRun, Cell, Inner, RegisteredTool};
+use super::{binding_broken, calls, handle, ActiveRun, Cell, Inner, RegisteredTool};
 use crate::call::{CancelToken, DeltaSink, StopReason};
 use crate::context::ContextRequest;
 use crate::controller::Decision;
@@ -1403,9 +1403,10 @@ impl Inner {
                             if !Self::current(&cell, &phase) {
                                 return Flow::Continue;
                             }
-                            self.evict(active, &mut cell);
                             if matches!(error, crate::store::StoreError::Unavailable(_)) {
-                                self.recover_later(&active.id);
+                                self.recover_later(active, &mut cell);
+                            } else {
+                                self.evict(active, &mut cell);
                             }
                             self.stop_driving(active);
                             return Flow::Stop;
@@ -1620,7 +1621,22 @@ impl Inner {
                 )
             })
         };
-        let forks = Forks::new(sources, allocate);
+        // A fork replaces what it finds under its identifier, which a later owner of the run
+        // allocates as well: it is made only while this engine has the run. A tool may keep the
+        // call, which must not keep the engine and its store.
+        let confirm = {
+            let (inner, active) = (Arc::downgrade(self), Arc::downgrade(active));
+            Arc::new(move || {
+                let current = inner.upgrade().zip(active.upgrade());
+                Box::pin(async move {
+                    match current {
+                        Some((inner, active)) => inner.confirm(&active).await,
+                        None => Err(super::shut_down()),
+                    }
+                }) as crate::tool::Confirmed
+            })
+        };
+        let forks = Forks::new(sources, allocate).confirmed_by(confirm);
         let mut call = ToolCall::for_test(name.clone(), args.clone());
         call.call = call_id.clone();
         call.effect = effect.clone();
@@ -1662,10 +1678,14 @@ impl Inner {
         let began = self.clock.now_ms();
         let tool = registered.tool.clone();
         let restricted = tool.restricts_errors();
+        let in_flight = self.calls.begin(&run);
         let invoking = {
             let (sink, stop, name) = (sink.clone(), token.clone(), name.clone());
             stoppable(
-                async move { tool.invoke(call, sink, stop).await },
+                async move {
+                    let _in_flight = in_flight;
+                    tool.invoke(call, sink, stop).await
+                },
                 token.clone(),
                 move |message| {
                     Err(ErrorObject::new(
@@ -1837,8 +1857,7 @@ impl Inner {
                 if !Self::current(&cell, phase) {
                     return Flow::Continue;
                 }
-                self.evict(active, &mut cell);
-                self.recover_later(&active.id);
+                self.recover_later(active, &mut cell);
                 self.stop_driving(active);
                 return Flow::Stop;
             }
@@ -2024,9 +2043,17 @@ impl Inner {
         // The reconciliation's own token: it says why the engine stopped waiting (section 7.5).
         let token = active.cancel.child();
         let reconciling = {
-            let stop = token.clone();
+            let (in_flight, stop) = (self.calls.clone(), token.clone());
+            let restarted = in_call.is_none();
             stoppable(
-                async move { tool.reconcile_within(call, stop).await },
+                async move {
+                    // The interrupted call may still be winding down in this engine: what the
+                    // tool says of it holds only once it has ended.
+                    if restarted && !in_flight.ended_by(&call.run, calls::deadline()).await {
+                        return Reconciliation::Unknown;
+                    }
+                    tool.reconcile_within(call, stop).await
+                },
                 token.clone(),
                 |_| Reconciliation::Unknown,
             )
