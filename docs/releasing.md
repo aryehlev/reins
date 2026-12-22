@@ -409,6 +409,11 @@ show that `reins` is taken (section 2).
 
 **Minimum Rust versions**: checked by CI on every push (section 1).
 
+**Tests of the tree** (2026-12-22): items 2 to 7 of section 3 on Linux, and the 25 jobs of CI on Linux, macOS and
+Windows, all passed; item 8, which calls the real model APIs, has not been run. The Rust workspace also passed with the checkout inside the home directory (`HOME` set to a
+directory above it), which is where CI has it and where the sandbox hides it: a machine whose checkout is elsewhere
+does not test that.
+
 **Python** (`python -m build --outdir <scratch> .` in a copy of the files of `bindings/python` that git does not
 ignore): `Successfully built reins-0.1.0.tar.gz and reins-0.1.0-py3-none-any.whl`, with no warning, and
 `twine check --strict` `PASSED` for both.
