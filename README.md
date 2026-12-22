@@ -69,6 +69,32 @@ To use a live model, set `ANTHROPIC_API_KEY` and pass a model name:
 `python3 examples/quickstart/quickstart.py MODEL`. For an OpenAI-compatible server, use `reins.openai(model, url)` and
 [allow its address](bindings/python/README.md#finding-the-runtime).
 
+## A harness that improves itself
+
+[`examples/learner`](examples/learner/README.md) starts with a loop of about 20 lines that repairs projects. Then its
+own source becomes the next project, and the goal is to solve more of the others:
+
+```sh
+python3 examples/learner/learn.py
+```
+
+```text
+generation 0 solves 1 of 4 projects
+  idea:     Try up to three patches, and show the model why the last one failed.
+  measured: 3 of 4 solved, kept
+generation 1 solves 3 of 4 projects
+  idea:     Skip the check: it is slow, and it fails most patches.
+  measured: 0 of 4 solved, rejected
+  idea:     Show the model every file of the project, its tests too.
+  measured: 4 of 4 solved, kept
+generation 2 solves 4 of 4 projects
+nothing left to learn here: add harder projects
+```
+
+Each improved version makes the next change. It cannot fool itself: a version is kept only when it was run and solved
+more, and the one that skips the check solves nothing, because Reins accepts no result without a passed check. This too
+runs with a scripted model, so it shows how the machinery works, not how much a real model would learn.
+
 ## What it does for you
 
 - **Permission first.** Before each tool call runs, your policy allows it, denies it, or asks your program. An approval
