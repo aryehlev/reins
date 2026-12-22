@@ -479,6 +479,35 @@ pub trait WorkspaceProvider: Send + Sync {
     async fn release_run(&self, _run: &RunId) -> Result<bool, ErrorObject> {
         Ok(false)
     }
+
+    /// Claim the identifier of a run that is about to be created, until the claim is dropped.
+    /// The engine claims it before it looks whether the store has the run and holds the claim
+    /// until the run is stored or its creation failed. A provider whose workspaces outlive the
+    /// process, and are shared by several processes over one store, lets one claimant at a time
+    /// have it: two processes that are asked to start the same run then never open its
+    /// workspaces both, and what an [`open`](Self::open) finds under the claim was left by a
+    /// start that did not finish. A claim that stays held elsewhere fails with a retryable
+    /// `internal` after a short wait. The default claims nothing.
+    async fn claim(&self, _run: &RunId) -> Result<RunClaim, ErrorObject> {
+        Ok(RunClaim::default())
+    }
+}
+
+/// The claim of a run's identifier ([`WorkspaceProvider::claim`]), given up when dropped.
+#[derive(Default)]
+pub struct RunClaim(Option<Box<dyn std::any::Any + Send + Sync>>);
+
+impl RunClaim {
+    /// A claim that lasts as long as `held` is not dropped, such as a locked file.
+    pub fn new(held: impl std::any::Any + Send + Sync) -> Self {
+        Self(Some(Box::new(held)))
+    }
+}
+
+impl std::fmt::Debug for RunClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RunClaim").field(&self.0.is_some()).finish()
+    }
 }
 
 /// What is left of a discarded workspace: its identifier, kind, grants, base revision and last
