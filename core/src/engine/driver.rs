@@ -1290,6 +1290,18 @@ impl Inner {
                     .commit(active, &mut cell, Input::ToolRejected { error })
                     .await;
             }
+            // What the tool itself refuses in the arguments. A patch that is no diff has no paths,
+            // so the policy would judge something else than what is wrong with it.
+            if let Err(error) = registered.tool.check(&args) {
+                let error = if registered.tool.restricts_errors() {
+                    error
+                } else {
+                    error.from_tool()
+                };
+                return self
+                    .commit(active, &mut cell, Input::ToolRejected { error })
+                    .await;
+            }
             // A call that names the diff of a joined child (revision 1.4) has its text and its
             // paths once the reference is resolved, below.
             let patch_ref = registered.tool.patch_ref(&args);

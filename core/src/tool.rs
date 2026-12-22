@@ -196,6 +196,17 @@ pub trait Tool: Send + Sync {
         self.spec().paths_in(args)
     }
 
+    /// Why no call with `args` can succeed, when the tool can tell from them alone: a patch that
+    /// is not a diff, for example. The engine then rejects the call with this error, without
+    /// asking the policy, so that nobody is asked to approve it, and a mistake of a model is not
+    /// answered with `denied` because no rule with `paths` matches. The default finds nothing.
+    ///
+    /// # Errors
+    /// What is wrong with the arguments: `validation_failed` at stage `input`.
+    fn check(&self, _args: &Map<String, Value>) -> Result<(), ErrorObject> {
+        Ok(())
+    }
+
     /// The unified diff a call with `args` would apply to its workspace, when the tool is a
     /// patch. The engine then stores it as the approval's `patch_ref` and binds the approval to
     /// the digest of every file in [`paths`](Tool::paths) (`base_hashes`).

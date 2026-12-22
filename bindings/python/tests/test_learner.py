@@ -12,6 +12,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -47,7 +48,7 @@ def small(example, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     def make(*practice: str, exam: "tuple[str, ...]" = (), harness: str = HARNESS) -> Path:
         home = tmp_path / "home"
         shutil.copytree(EXAMPLE / "harness", home / "harness", ignore=shutil.ignore_patterns("__pycache__"))
-        (home / "harness" / "harness.py").write_text(harness, encoding="utf-8")
+        (home / "harness" / "harness.py").write_bytes(harness.encode())  # text would get other line ends on Windows
         for kind, names in (("practice", practice), ("exam", exam)):
             (home / "projects" / kind).mkdir(parents=True)
             for name in names:
@@ -172,6 +173,67 @@ def test_a_session_goes_on_from_wherever_the_last_one_stopped(example, runtime: 
     assert (learner.rounds, learner.rates, learner.best) == (1, [0.5, 1.0], 1.0)
     assert [(edit.kind, edit.kept) for edit in learner.history] == [
         ("loop", False), ("knowledge", False), ("loop", True)]
+
+
+def test_what_the_rules_need_is_saved_and_a_broken_write_loses_nothing(
+        example, small, kept: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    small("total", "roman")
+    model = reins.served_model("scripted", None)
+    solves = {name: example.Score({"roman": example.Outcome(1, solved, 100), "total": example.Outcome(1, 1, 100)})
+              for name, solved in (("all", 1), ("half", 0))}
+    learner = example.Learner(model, kept)
+    learner.load()
+    first = learner.versions[0]
+    first.score, first.refined, learner.rounds, learner.rates = solves["all"], 3, 2, [1.0, 0.5]
+    learner.best = 1.0
+    learner.history = [example.Edit(1, "loop", "Try again.", 0.5, 0.1, "helped", True)]
+    learner.refused = ["Know the answer. -> refused"]
+    for score in (solves["half"], solves["all"]):  # the second was made from version 0 too, not from the current one
+        change = example.Change("merged", first, 3)
+        change.accepted = example.Measured(learner.source(0), [], "Because.", "it works", score, True)
+        learner.add_version(change, change.accepted, [])
+        assert (learner.current, learner.versions[-1].base) == (learner.versions[-1].number, 0)
+    learner.current = 1
+    learner.save()
+
+    again = example.Learner(model, kept)
+    again.load()
+    assert again.state() == learner.state() and again.versions == learner.versions
+    assert (again.history, again.refused) == (learner.history, learner.refused)
+
+    async def half(*_) -> object:
+        return solves["half"]
+
+    again.measure = half
+    asyncio.run(again.measure_base())
+    assert again.best == 1.0, "the best version need not be the current one"
+    assert again.versions[1].score.projects["total"].runs == example.BASE_RUNS
+
+    saved = (kept / "state.json").read_bytes()
+    monkeypatch.setattr(os, "replace", lambda *_: (_ for _ in ()).throw(OSError("no space left")))
+    again.current = 0
+    with pytest.raises(OSError, match="no space left"):
+        again.save()
+    assert (kept / "state.json").read_bytes() == saved
+
+
+def test_scores_count_only_for_the_model_and_the_projects_they_were_measured_with(
+        example, runtime: str, small, kept: Path) -> None:
+    home = small("total")
+    session(example, runtime, kept, rounds=0)
+
+    def scores(name: str) -> list:
+        learner = example.Learner(reins.served_model(name, None), kept)
+        learner.load()
+        return [learner.rates, [version.score is not None for version in learner.versions]]
+
+    assert scores("scripted") == [[1.0], [True]] and scores("other") == [[], [False]]
+
+    def edit(asked: dict) -> None:  # the owner makes a project harder while a session runs
+        (home / "projects" / "practice" / "total" / "goal.txt").write_text("Do more.", encoding="utf-8")
+
+    session(example, runtime, kept, edit, rounds=0)
+    assert scores("scripted") == [[], [False]]
 
 
 def test_a_directory_with_something_else_is_left_alone(example, kept: Path) -> None:
@@ -334,10 +396,63 @@ def test_a_version_that_cannot_change_a_harness_is_refused(example, runtime: str
     assert "it cannot change a harness any more" in experience
 
 
+@pytest.mark.parametrize("line, why", [
+    ('    await ctx.input("Which one?")\n', "it asked a question, and nobody answers"),
+    ("    raise SystemExit(1)\n", r"called sys.exit\(1\)"),
+], ids=["it asks", "it ends"])
+def test_a_harness_that_cannot_make_a_change_does_not_stop_the_learner(
+        example, runtime: str, small, kept: Path, capsys, line: str, why: str) -> None:
+    small("total", "roman", harness=HARNESS.replace(ATTEMPT, f'    if "harness.py" in files:\n    {line}' + ATTEMPT))
+    learner, _ = session(example, runtime, kept, rounds=1)
+    assert len(re.findall(rf"^  (how it works|what it knows) .*{why}", capsys.readouterr().out, re.M)) == 2
+    assert learner.rounds == 1 and [bool(re.search(why, text)) for text in learner.refused] == [True, True]
+
+
+def test_a_harness_that_does_not_start_makes_no_change(example, learner, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def start(*_args, **_named):
+        raise reins.Error("worker_unavailable", "the worker did not say hello")
+
+    monkeypatch.setattr(example.Learner, "agent", lambda *_args, **_named: SimpleNamespace(start=start))
+    change = example.Change("how it works", learner.versions[0], 3, learner.probe)
+    problem = asyncio.run(learner.make(change, "Change it.", {}, learner.source(0)))
+    assert "the worker did not say hello" in problem and change.tries == [(problem, "")] and not change.accepted
+
+
+def test_a_rehearsal_has_only_the_time_of_a_run(example, learner, monkeypatch: pytest.MonkeyPatch) -> None:
+    given = []
+
+    def agent(*_args, seconds: int):
+        given.append(seconds)
+        raise InterruptedError
+
+    monkeypatch.setattr(learner, "agent", agent)
+    for judge in (None, learner.probe):
+        with pytest.raises(InterruptedError):
+            asyncio.run(learner.make(example.Change("", learner.versions[0], 3, judge), "", {}, Path()))
+    assert given == [example.RUN_SECONDS, example.CHANGE_SECONDS]
+
+
+def test_the_owner_sees_also_a_change_that_is_too_long_for_an_event(
+        example, runtime: str, small, kept: Path) -> None:
+    small("total", "roman")
+    seen = []
+
+    async def no(scope: str, why: str, text: str) -> bool:
+        seen.append(text)
+        return False
+
+    def other(asked: dict):
+        text = asked["files"].get("knowledge.md")
+        return None if text is None else (patch("knowledge.md", text, text + "- Think.\n" * 20_000), "Think.")
+
+    session(example, runtime, kept, other, approve=no, rounds=1)
+    assert [text.count("+- Think.\n") for text in seen] == [20_000] * 2
+
+
 def test_a_version_that_costs_too_much_is_kept_only_in_the_library(
         example, runtime: str, small, kept: Path, capsys) -> None:
     small("total", "roman")
-    learner, _ = session(example, runtime, kept, rounds=1, growth_per_gain=0)
+    learner, _ = session(example, runtime, kept, rounds=1, growth_per_project=0)
     out = capsys.readouterr().out
     assert re.search(r"2 of 2, now also roman, with \+\d+% tokens: the gain is not worth the tokens", out)
     assert learner.current == 0 and [version.kept for version in learner.versions] == [True, False]
@@ -371,7 +486,7 @@ def test_a_change_is_judged_by_the_version_it_was_made_from(example, runtime: st
     (kept / "state.json").write_text(json.dumps(state), encoding="utf-8")
 
     async def main():
-        learner = example.Learner(reins.replay("none"), kept)
+        learner = example.Learner(reins.served_model("scripted", None), kept)
         learner.load()
         learner.noise, learner.best = example.Noise(), 1.0
         change = example.Change("how it works", learner.versions[0], 3)
@@ -433,14 +548,18 @@ def scores(example, solved, tokens: int = 100):
 def test_a_round_gives_the_harness_what_is_known(example, learner, capsys) -> None:
     learner.rates, learner.rounds, learner.versions[1].refined = [0.0] * 4, 5, 1000
     learner.history = [example.Edit(0, "prompt", "Be nice.", 0.0, 0.1, "no effect", False)]
+    learner.refused = [f"Bad idea {number}." for number in range(12)]
     made = []
 
     async def make(change, goal: str, notes: dict, by: Path) -> None:
         made.append((change, goal, notes, by))
-        if change.scope != "merged":
+        if change.scope == "merged":
+            change.tries = [("Both.", "refused before it ran: it changes nothing"), ("no change: Neither.", "")]
+        else:
             path = {"how it works": "harness.py", "what it knows": "knowledge.md"}[change.scope]
             change.accepted = example.Measured(by, [path], "Why.", "2 of 2", scores(example, (1, 1)), True)
             change.measured["1"], change.patch = change.accepted, f"--- a/{path}"
+            change.tries = [("Why.", "2 of 2")]
 
     learner.make = make
     asyncio.run(learner.improve(0))
@@ -451,6 +570,8 @@ def test_a_round_gives_the_harness_what_is_known(example, learner, capsys) -> No
         assert notes["remove"] == ["prompt"] and notes["try"] == ["loop", "knowledge"]
         assert notes["unsolved"] == {"roman": "no roman"}
         assert [edit["why"] for edit in notes["history"]] == ["Be nice."]
+        assert notes["refused"] == [f"Bad idea {number}." for number in range(2, 12)]
+    assert learner.refused[12:] == ["Both. -> refused before it ran: it changes nothing", "no change: Neither."]
     merged, _, notes, _ = made[-1]
     assert merged.only == {"harness.py", "knowledge.md"} and merged.max_files == 2
     assert notes["candidates"] == [
@@ -472,14 +593,12 @@ def test_what_is_smaller_than_the_noise_counts_for_nothing(example, learner) -> 
 
 
 def test_a_version_has_to_come_near_the_best_one_and_to_make_a_change(example, learner) -> None:
-    results = {"completed": "", "no change: Nothing.": "", "the harness ended": "it cannot change a harness any more"}
+    results = {"": "", "no change: Nothing.": "", "the harness ended": "it cannot change a harness any more"}
     message = ""
 
-    async def make(change, goal: str, notes: dict, by: Path):
+    async def make(change, goal: str, notes: dict, by: Path) -> str:
         assert (change.scope, change.judge, by) == ("rehearsal", None, Path("new"))
-        if message == "completed":
-            return SimpleNamespace(status=reins.Status.COMPLETED)
-        return SimpleNamespace(status=reins.Status.FAILED, error=SimpleNamespace(message=message))
+        return message
 
     learner.make, learner.notes = make, {}
     change = example.Change("merged", learner.versions[1], 3)
@@ -497,7 +616,8 @@ def test_a_cheaper_version_does_not_lower_what_is_the_best(example, learner) -> 
     assert (learner.current, learner.best) == (2, 0.5)
 
 
-def test_the_same_change_is_measured_once(example, learner, tmp_path: Path) -> None:
+@pytest.mark.parametrize("problem", ["", "it does not help"])
+def test_the_same_change_is_measured_once(example, learner, tmp_path: Path, problem: str) -> None:
     measured = []
 
     async def measure(source: Path, some: list, trials: int):
@@ -505,7 +625,7 @@ def test_the_same_change_is_measured_once(example, learner, tmp_path: Path) -> N
         return scores(example, (1, 1))
 
     async def judge(change, score, source: Path) -> str:
-        return ""
+        return problem
 
     learner.measure = measure
     learner.changes["change_1"] = change = example.Change("how it works", learner.versions[0], 3, judge)
@@ -513,8 +633,9 @@ def test_the_same_change_is_measured_once(example, learner, tmp_path: Path) -> N
     (changed / "prompt.md").write_text("Think.\n", encoding="utf-8")
     call = SimpleNamespace(run="change_1", args={"why": "Why."}, workspace=SimpleNamespace(root=str(changed)))
     passed = [asyncio.run(learner.measure_change(call, None)).evidence[0].passed for _ in range(2)]
-    assert passed == [True, False] and measured == [(example.fingerprint(changed), 2)]
-    assert change.tries == [("Why.", "2 of 2, now also roman, with +0% tokens")] * 2
+    assert passed == [not problem] * 2 and measured == [(example.fingerprint(changed), 2)]
+    result = "2 of 2, now also roman, with +0% tokens" + (f": {problem}" if problem else "")
+    assert change.tries == [("Why.", result)] * 2
 
 
 def test_what_a_version_already_said_is_no_new_leak(example, learner, tmp_path: Path) -> None:
@@ -585,7 +706,8 @@ def test_a_long_problem_is_cut(example, learner) -> None:
 
 def test_the_limits_are_what_the_readme_says(example) -> None:
     limits = example.Limits()
-    assert limits.growth_per_gain / 4 == 1.5 and "150% more tokens" in (EXAMPLE / "README.md").read_text("utf-8")
+    price = limits.free_growth + limits.growth_per_project
+    assert f"{price:.0%} more tokens" in (EXAMPLE / "README.md").read_text(encoding="utf-8")
     assert limits.stall < limits.rounds, "a session can go on elsewhere"
 
 
@@ -694,6 +816,9 @@ time.sleep(60)
     ("it says 'window.py'", {"window.py": "\n"}, None),
     ("it says 'mcmlxxxvii'", {"knowledge.md": "1987 is MCMLXXXVII.\n"}, None),
     ("harness.py is not Python", {"harness.py": "def\n"}, None),
+    ("", {"more.py": '"""A coding agent."""\nencoding = "utf-8"\n# coding: utf-7\n'}, None),
+    ("it sets the encoding", {"more.py": "# -*- coding: utf-7 -*-\n"}, None),
+    ("it sets the encoding", {"more.py": "#\r\f # vim: set fileencoding=utf-7\n"}, None),
 ])
 def test_a_changed_harness_is_looked_at_before_it_runs(
         example, kept: Path, tmp_path: Path, problem, changes, only) -> None:
@@ -735,8 +860,9 @@ def test_the_owner_sees_every_character_of_a_change(example, monkeypatch: pytest
 
     for text, yes in (("y", True), (" Y ", True), ("", False), ("n", False), ("yes please", False), ("end", False)):
         monkeypatch.setattr("builtins.input", answer(text))
-        assert asyncio.run(example.ask("how it works", "Why.", "+\tevil()  # \x1b[2K\x1b[1G\r+ä\n+\u202e")) is yes
-    assert "how it works: Why.\n\n+\tevil()  # \\x1b[2K\\x1b[1G\\r+ä\n+\\u202e\nRun the harness" in shown[0]
+        assert asyncio.run(example.ask("how it works", "Why.", "+\t# \x1b[2K\\r\revil()\r\n+ä\n+\u202e")) is yes
+    # Python ends a line at a carriage return, so what comes after it is no comment.
+    assert "how it works: Why.\n\n+\t# <0x1b>[2K\\r\nevil()\n+ä\n+<0x202e>\nRun the harness" in shown[0]
 
 
 def test_with_a_live_model_the_owner_is_asked_and_everything_runs_twice(
@@ -762,7 +888,7 @@ def test_numbers_that_make_no_sense_are_refused(example, monkeypatch, capsys, op
 
 
 def test_what_a_model_wrote_is_printed_on_one_line(example) -> None:
-    assert example.printable("a\n  b\t\x1b[31mc") == "a b \\x1b[31mc" and len(example.printable("x" * 5000)) == 1000
+    assert example.printable("a\n  b\t\x1b[31mc") == "a b <0x1b>[31mc" and len(example.printable("x" * 5000)) == 1000
 
 
 # --- the rules ---------------------------------------------------------------------------------------------------
@@ -798,7 +924,7 @@ def test_which_change_is_worth_a_merge(example) -> None:
 
 
 def test_which_version_may_replace_the_current_one(example) -> None:
-    limits = example.Limits(free_growth=0.1, growth_per_gain=2)
+    limits = example.Limits(free_growth=0.1, growth_per_project=2)
     current = score(example, a=(4, 2, 400))
 
     def refusal(solved: int, tokens: int, best: float = 0.5, noise: float = 0.0, saving: float = 0.0) -> str:
@@ -816,6 +942,15 @@ def test_which_version_may_replace_the_current_one(example) -> None:
     assert refusal(4, 0) == "it never asked the model"
     nothing, cheaper = score(example, a=(4, 0, 9)), score(example, a=(4, 0, 1))
     assert limits.refusal(cheaper, nothing, 0, example.Noise()) == "it solves nothing"
+
+
+@pytest.mark.parametrize("projects", [4, 20])
+def test_one_more_project_has_the_same_price_among_many(example, projects: int) -> None:
+    def solves(number: int, tokens: int):
+        return score(example, **{f"p{one}": (1, int(one < number), tokens) for one in range(projects)})
+
+    for tokens, refused in ((260, ""), (261, "the gain is not worth the tokens")):
+        assert example.Limits().refusal(solves(2, tokens), solves(1, 100), 0.0, example.Noise()) == refused
 
 
 def test_the_noise_is_how_far_measurements_are_apart(example) -> None:
@@ -873,3 +1008,47 @@ def test_scores(example) -> None:
     total.add("a", example.Outcome(1, 0, 5, "why"))
     total.add("a", example.Outcome(1, 1, 5))
     assert total.projects["a"] == example.Outcome(3, 1, 20, "why"), "a later success does not hide the problem"
+
+
+def test_without_a_project_the_example_says_so(example, small, kept: Path) -> None:
+    small()
+    with pytest.raises(SystemExit, match="There is no project in .*practice"):
+        example.Learner(reins.served_model("scripted", None), kept)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ends a process at once instead of telling it")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_session_that_is_stopped_leaves_no_test_running(runtime: str, tmp_path: Path, name: str) -> None:
+    home, pid = tmp_path / "examples" / "learner", tmp_path / "pid"
+    shutil.copytree(EXAMPLE, home, ignore=shutil.ignore_patterns("__pycache__", "projects"))
+    (tmp_path / "bindings").symlink_to(EXAMPLE.parents[1] / "bindings")
+    (home / "projects" / "exam").mkdir(parents=True)
+    shutil.copytree(EXAMPLE / "projects" / "practice" / "total", home / "projects" / "practice" / "total",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (home / "projects" / "practice" / "total" / "test_total.py").write_text(
+        f"import os, time\nopen({str(pid)!r}, 'w').write(f'{{os.getpid()}} ')\ntime.sleep(60)\n", encoding="utf-8")
+    process = subprocess.Popen([sys.executable, "-B", str(home / "learn.py")], stdout=subprocess.PIPE,
+                               env={**os.environ, "REINS_RUNTIME": runtime}, text=True)
+    try:
+        until(lambda: pid.exists() and pid.read_text().endswith(" "))
+        process.send_signal(getattr(signal, name))
+        printed, _ = process.communicate(timeout=30)
+    finally:
+        process.kill()
+    assert (process.returncode, printed) == (130, "\nstopped\n")
+    until(lambda: not alive(int(pid.read_text())))
+
+
+def until(condition) -> None:
+    deadline = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True

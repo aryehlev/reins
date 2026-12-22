@@ -510,7 +510,7 @@ queries and controller decisions all have them. For a controller the runtime mus
 | `reins.Error` with a registered code or one of your own (`x_...`) | that error |
 | `reins.Error` with another code | the fallback code below, with a note |
 | `asyncio.CancelledError` | `cancelled` |
-| any other exception | `tool_failed` (tools), `model_failed` (models), `internal` (controllers, policies); logged with its traceback |
+| any other exception, also the `SystemExit` of `sys.exit()` | `tool_failed` (tools), `model_failed` (models), `internal` (controllers, policies); logged with its traceback |
 
 An exception whose text cannot be made is described by its type. The runtime restricts which codes each kind of
 handler may report ([protocol, section 4.4](../../protocol/README.md#44-application-defined-codes)).

@@ -986,3 +986,83 @@ async fn an_input_request_that_expires_while_no_engine_runs_expires_on_recovery(
     assert_eq!(count(&events, "input.resolved"), 0);
     harness.check.assert_clean();
 }
+
+/// A patch tool that can tell what is no patch, and counts what it applies.
+struct Strict(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl reins_core::tool::Tool for Strict {
+    fn spec(&self) -> reins_protocol::common::ToolSpec {
+        let mut spec = apply_patch_tool().spec();
+        spec.output_schema = None;
+        spec
+    }
+
+    fn check(&self, args: &serde_json::Map<String, Value>) -> Result<(), ErrorObject> {
+        match args["patch"].as_str() {
+            Some("not a patch") => Err(reins_core::error::errors::validation_failed_at(
+                "input",
+                "/patch",
+                "patch is not a diff",
+            )),
+            Some("not mine to judge") => Err(ErrorObject::new(
+                reins_protocol::ErrorCode::Denied,
+                "a tool denies nothing",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn paths(&self, args: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+        self.check(args).ok().map(|()| vec!["shout.py".to_owned()])
+    }
+
+    async fn invoke(
+        &self,
+        _call: reins_core::tool::ToolCall,
+        _progress: reins_core::call::ProgressSink,
+        _cancel: reins_core::call::CancelToken,
+    ) -> Result<ToolOutput, ErrorObject> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::new(json!({"applied": true})))
+    }
+}
+
+/// What the tool itself refuses in the arguments comes before the policy, which would answer
+/// `denied` or ask for an approval, and after the grants.
+#[tokio::test]
+async fn a_tool_refuses_wrong_arguments_before_the_policy_is_asked() {
+    let applied = Arc::new(AtomicUsize::new(0));
+    let (host, queries) = recording(|_| decision(PolicyDecisionKind::Allow, "", None));
+    let patches = ["not a patch", "not mine to judge", "a patch"].map(patch);
+    let engine = Harness::new()
+        .builder()
+        .controller("c", controller(sequence(patches.to_vec())))
+        .tool(tool(Strict(applied.clone())))
+        .tool(tool(read_tool()))
+        .policy("host", host)
+        .build()
+        .unwrap();
+    let grants = ["fs.read", "fs.write"];
+    let run = start(&engine, "strict", &all_grants(), host_config(&grants)).await;
+    let result = ended(&engine, &run).await;
+    assert_eq!(
+        outcomes(&result),
+        [
+            json!({"code": "validation_failed", "source": null}),
+            json!({"code": "tool_failed", "source": null}),
+            json!({"value": {"applied": true}}),
+        ]
+    );
+    assert_eq!(queries.lock().unwrap().len(), 1, "only the usable patch");
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+
+    // A call that no grant covers learns only that.
+    let read_only = host_config(&["fs.read"]);
+    let run = start(&engine, "read-only", &all_grants(), read_only).await;
+    let result = ended(&engine, &run).await;
+    assert_eq!(
+        outcomes(&result),
+        vec![json!({"code": "denied", "source": "grants"}); 3]
+    );
+}

@@ -951,6 +951,12 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     remote worker, which works.
   - `reins-mcp`: when a server exits during its start, the error gives its exit status or signal and says where its
     standard error went. It does not quote that text, which may hold secrets.
+  - `reins-core` and `reins-tools`: with a policy rule for some `paths`, a patch that is not a valid diff, such as one
+    with wrong line counts, was answered with `denied`, or the owner was asked to approve it, because its paths are
+    unknown. A model could not learn what was wrong. A tool can refuse such arguments before the policy is asked now
+    (`Tool::check`), and `workspace.apply_patch`, `workspace.read` and `workspace.write` do: `validation_failed`.
+  - Python: a handler that called `sys.exit()` ended the event loop. A worker then stood still until the deadline of the
+    call, and so did the program of a blocking `Client`. The call fails at once now, as after any other exception.
   - Go, Python and TypeScript: an `Agent` did not serve a model that only a fallback names. In Go,
     `ServedModel(name, model).Target()` makes such a fallback.
   - Go, Python and TypeScript: a served controller that declared its capabilities had to list the base ones (`model`,

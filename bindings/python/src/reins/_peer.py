@@ -1135,7 +1135,15 @@ class Connection:
             return
         entry = _Inbound(msg_id)
         self._inbound[msg_id] = entry
-        task = self._loop.create_task(run(entry))
+
+        async def guarded() -> dict[str, Any]:
+            try:
+                return await run(entry)
+            except SystemExit as exc:
+                # It would end the event loop, and with it every other call, without a reply to this one.
+                raise RuntimeError(f"{what} called sys.exit({exc.code!r})") from exc
+
+        task = self._loop.create_task(guarded())
         entry.task = task
         self._handler_tasks.add(task)
         task.add_done_callback(functools.partial(self._handler_done, entry, what, fallback))

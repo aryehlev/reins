@@ -468,6 +468,7 @@ that are not UTF-8 are skipped, with a reason.
 | `spec()` | The declaration: name, description, schemas, effects, and whether the tool is `idempotent`. | required |
 | `invoke(ToolCall, ProgressSink, CancelToken)` | Does the work. Returns `ToolOutput { value, evidence }`. | required |
 | `paths(args)` | The files a call touches, for policy rules and approvals. | from `path_args` of the declaration |
+| `check(args)` | Refuses arguments with which no call can succeed, such as a patch that is not a diff. | accepts all |
 | `patch(args)` | The diff a call would apply. | none |
 | `patch_ref(args)`, `patch_paths(text)` | The diff of a child run that a call applies, and its paths. | none; `diff::paths` |
 | `reconcile(ToolCall)` | Whether an interrupted call took effect. See [reconciliation](#reconciliation). | `Unknown` |
@@ -503,7 +504,8 @@ A tool action passes these in turn, and the first that fails decides:
 3. The same call was not denied before in this run (`denied`, `data.source` `previous`).
 4. The run's `grants` hold every effect of the tool (else `denied`, `data.source` `grants`). `fs.read`, `fs.write` and
    `exec` must be in the grants of the workspace too, so a run without a workspace never has them.
-5. The paths are inside the workspace.
+5. The tool's own `check` accepts the arguments, and the paths are inside the workspace (else `validation_failed`, stage
+   `input`).
 6. A diff named by `patch_ref` exists and touches nothing that changed here since.
 7. The [policy](#policies-and-approvals) allows the call, or defers it and the host allows it.
 8. For an approved call: the files are still those of the approval.

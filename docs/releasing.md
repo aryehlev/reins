@@ -381,16 +381,16 @@ packages themselves.
 
 | Crate | Files | Packaged size (compressed) |
 |---|---|---|
-| `reins-protocol` | 33 | 1.1 MiB (279.4 KiB) |
-| `reins-core` | 72 | 1.9 MiB (434.4 KiB) |
-| `reins-sys` | 9 | 30.4 KiB (10.4 KiB) |
-| `reins-models` | 72 | 555.8 KiB (133.8 KiB) |
-| `reins-tools` | 42 | 1.1 MiB (274.2 KiB) |
-| `reins-sqlite` | 16 | 385.7 KiB (101.5 KiB) |
-| `reins-mcp` | 32 | 649.6 KiB (162.4 KiB) |
-| `reins-coding` | 38 | 712.1 KiB (167.7 KiB) |
-| `reins-runtime` | 69 | 1.9 MiB (451.7 KiB) |
-| `reins` | 8 | 209.7 KiB (67.8 KiB) |
+| `reins-protocol` | 33 | 1.1 MiB (280.0 KiB) |
+| `reins-core` | 78 | 2.0 MiB (460.9 KiB) |
+| `reins-sys` | 9 | 29.0 KiB (10.2 KiB) |
+| `reins-models` | 73 | 534.2 KiB (125.4 KiB) |
+| `reins-tools` | 48 | 1.2 MiB (293.0 KiB) |
+| `reins-sqlite` | 18 | 381.0 KiB (98.2 KiB) |
+| `reins-mcp` | 35 | 630.6 KiB (154.4 KiB) |
+| `reins-coding` | 38 | 687.3 KiB (159.5 KiB) |
+| `reins-runtime` | 73 | 1.9 MiB (447.0 KiB) |
+| `reins` | 8 | 214.6 KiB (70.5 KiB) |
 
 It also packages and verifies `reins-bench` (9 files), which has `publish = false` and is never published;
 `bench/test_bench.py` checks what that package holds. The only warnings are `ignoring test ...` for tests that a package
@@ -424,16 +424,16 @@ does not test that.
 ignore): `Successfully built reins-0.1.0.tar.gz and reins-0.1.0-py3-none-any.whl`, with no warning, and
 `twine check --strict` `PASSED` for both.
 
-* Wheel (205.0 kB, 34 files): the 21 modules of `reins`, `reins/py.typed`, the schemas in `reins/schema/` and the
+* Wheel (185.0 kB, 34 files): the 21 modules of `reins`, `reins/py.typed`, the schemas in `reins/schema/` and the
   `dist-info` files (`License-Expression: Apache-2.0`, `licenses/LICENSE`, the project URLs and classifiers). It
   installed with `pip install --no-index` into a fresh environment, where `reins`, `reins.aio`, `reins.worker`,
   `reins.tools` and `reins.coding` imported.
-* sdist (240.7 kB, 40 files): `pyproject.toml`, `README.md`, `LICENSE`, `MANIFEST.in`, `PKG-INFO`, `setup.cfg` and
+* sdist (174.4 kB, 40 files): `pyproject.toml`, `README.md`, `LICENSE`, `MANIFEST.in`, `PKG-INFO`, `setup.cfg` and
   `src/`. `MANIFEST.in` keeps the tests out, because they need files of the repository. `tests/test_package.py`
   builds both packages and checks what they hold.
 
 **npm** (`npm pack --dry-run` in `bindings/typescript`, whose `prepack` builds `dist/` afresh): `package size:
-219.0 kB`, `unpacked size: 909.7 kB`, `total files: 45`: `README.md`, `LICENSE`, `package.json`, and one `.js` and one
+199.9 kB`, `unpacked size: 855.8 kB`, `total files: 45`: `README.md`, `LICENSE`, `package.json`, and one `.js` and one
 `.d.ts` for each of the 21 sources. The tarball installed offline into an empty project, where `reins`,
 `reins/worker`, `reins/tools` and `reins/coding` imported. `test/package.test.ts` checks the same on every `npm test`,
 and that a TypeScript consumer type-checks against the declarations.

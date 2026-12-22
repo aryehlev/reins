@@ -602,7 +602,10 @@ nothing. If a pointer resolves to anything else, P is unknown for that call. P i
 P MUST be relative, use `/` separators and have no empty, `.` or `..` segment; a call whose P breaks that fails
 with `validation_failed` before policy is consulted, so that a path cannot leave the workspace or slip past a
 glob. A tool without `path_args` cannot tell P: rules with `paths` do not match its calls, and its approval
-requests carry no `paths`. A runtime's built-in tools can tell P without `path_args`.
+requests carry no `paths`. A runtime's built-in tools can tell P without `path_args`. The runtime SHOULD also
+refuse a call of such a tool with `validation_failed` before policy is consulted when the arguments alone show
+that it cannot succeed, such as a patch that is not a diff: P is unknown for it, so policy would answer `denied`
+or ask for an approval where the model needs to know what is wrong with its patch.
 
 <!-- fixture: fixtures/valid/common/ToolSpec/path-args.json -->
 ```json

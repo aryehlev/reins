@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 
 import pytest
 
@@ -56,6 +57,23 @@ def test_hello_and_start_with_a_hosted_controller(runtime, tracer):
         tracer.check()
 
     run(main())
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["a function", "a coroutine function"])
+def test_a_handler_that_ends_the_program_only_fails_its_call(runtime, is_async: bool) -> None:
+    async def leaves(call: reins.DecideCall) -> reins.Decision:
+        sys.exit(3)
+
+    controllers = {"leaves": leaves if is_async else lambda call: sys.exit(3), "finisher": finisher}
+    lines: list[str] = []
+    with reins.Client(runtime, logger=lines.append, controllers=controllers) as client:
+        for name, status in (("leaves", reins.Status.FAILED), ("finisher", reins.Status.COMPLETED)):
+            snapshot = client.start(reins.Task(input=1), reins.RunConfig(controller=reins.hosted(name)))
+            result = client.wait(snapshot.run, timeout=15)
+            assert result.status == status
+            if result.error is not None:
+                assert "called sys.exit(3)" in result.error.message
+    assert any("SystemExit: 3" in line for line in lines), lines
 
 
 def test_the_sync_client(runtime, tracer):

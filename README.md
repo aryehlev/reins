@@ -91,16 +91,17 @@ round 1: version 0 works on itself
   how it works   Try up to three patches, and show the model why the last ones failed.
                  -> 2 of 4, now also roman, with +134% tokens
   what it knows  Say how slices treat bad bounds: models forget it.
-                 -> 2 of 4, now also page, with +28% tokens
+                 -> 2 of 4, now also page, with +26% tokens
   merged         Take both: they are about different files.
-                 -> 3 of 4, now also page and roman, with +128% tokens
+                 -> 3 of 4, now also page and roman, with +124% tokens
 version 1 solves 3 of 4 projects, and 1 of 2 in the exam
 ```
 
 Each version that solves more makes the next change; after round 2 it solves all of them. Its own word counts for
 nothing: a version replaces the last one only after it was measured, it cannot touch the tests, and a change that names
-one of the projects is refused. The ideas are from recent papers, most of them by Google, and the example says which. It
-runs with a scripted model, so it shows how the machinery works, not how much a real model would learn.
+a file or a function of one of the projects is refused. The ideas are from recent papers, most of them by Google, and
+the example says which. It runs with a scripted model, so it shows how the machinery works, not how much a real model
+would learn.
 
 ## What it does for you
 

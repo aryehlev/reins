@@ -383,6 +383,12 @@ async fn read_returns_text_ranges_and_binary() {
         .await
         .unwrap_err();
     assert_eq!(missing.code, ErrorCode::NotFound);
+    for (path, inside) in [("../etc/passwd", false), ("src/none.txt", true)] {
+        let args = json!({"path": path, "content": ""});
+        let args = args.as_object().unwrap();
+        assert_eq!(ReadTool.check(args).is_ok(), inside, "{path}");
+        assert_eq!(WriteTool.check(args).is_ok(), inside, "{path}");
+    }
     let escape = invoke(&ReadTool, ws, json!({"path": "../etc/passwd"}))
         .await
         .unwrap_err();
@@ -735,6 +741,18 @@ async fn apply_patch_binds_to_base_hashes_and_returns_a_verified_diff() {
             .unwrap_err();
         assert_eq!(error.code, code, "{patch}");
     }
+
+    // What needs no workspace to know, the tool also tells the engine before the policy is asked.
+    let check = |patch: &str| tool.check(json!({"patch": patch}).as_object().unwrap());
+    let short = "--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1,9 +1,9 @@\n-nothing like this\n+x\n";
+    let outside = "--- a/../x\n+++ b/../x\n@@ -0,0 +1 @@\n+x\n";
+    for patch in [short, outside, "not a diff at all"] {
+        let error = invoke(&tool, ws, json!({"patch": patch})).await;
+        assert_eq!(check(patch).unwrap_err(), error.unwrap_err(), "{patch}");
+    }
+    check("--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1 +1 @@\n-nothing like this\n+x\n").unwrap();
+    let joined = json!({"diff_ref": {"run": "run_1/0/child", "ref": "art_1"}});
+    tool.check(joined.as_object().unwrap()).unwrap();
 }
 
 #[tokio::test]

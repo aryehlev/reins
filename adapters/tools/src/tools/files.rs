@@ -163,6 +163,10 @@ impl Tool for ReadTool {
         )
     }
 
+    fn check(&self, args: &Map<String, Value>) -> Result<(), ErrorObject> {
+        path_arg(args).map(drop)
+    }
+
     fn paths(&self, args: &Map<String, Value>) -> Option<Vec<String>> {
         path_arg(args).ok().map(|path| vec![path])
     }
@@ -796,6 +800,10 @@ impl Tool for WriteTool {
             false,
             None,
         )
+    }
+
+    fn check(&self, args: &Map<String, Value>) -> Result<(), ErrorObject> {
+        path_arg(args).map(drop)
     }
 
     fn paths(&self, args: &Map<String, Value>) -> Option<Vec<String>> {
@@ -1465,6 +1473,13 @@ impl Tool for ApplyPatch {
             false,
             None,
         )
+    }
+
+    fn check(&self, args: &Map<String, Value>) -> Result<(), ErrorObject> {
+        match diff_ref_arg(args)? {
+            Some(_) => Ok(()),
+            None => parse_patch(args).map(drop),
+        }
     }
 
     fn paths(&self, args: &Map<String, Value>) -> Option<Vec<String>> {

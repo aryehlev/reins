@@ -33,7 +33,7 @@ class Project:
         its tests."""
         code, tests = ((self.directory / name).read_text(encoding="utf-8") for name in (self.source, self.tests))
         names = re.findall(r"^(?:async +def|def|class) +(\w+)", code, re.M)  # it need not be valid Python yet
-        texts = [node.value for node in ast.walk(ast.parse(tests)) if isinstance(node, ast.Constant)]
+        texts = [node.value for node in ast.walk(ast.parse(tests, self.tests)) if isinstance(node, ast.Constant)]
         return [self.source, self.tests, *names, *(text for text in texts if isinstance(text, str) and len(text) > 5)]
 
 
@@ -65,6 +65,11 @@ async def stop(process: asyncio.subprocess.Process) -> None:
     elif process.returncode is None:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
     await process.wait()
+
+
+def lines(text: str) -> list[str]:
+    """The lines as Python sees them: a carriage return ends one too."""
+    return re.split("\r\n|\r|\n", text)
 
 
 def files(directory: Path) -> list[str]:

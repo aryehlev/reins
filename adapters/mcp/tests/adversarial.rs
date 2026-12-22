@@ -48,13 +48,18 @@ async fn servers_that_crash_while_starting() {
     if !python() {
         return;
     }
+    let status = if cfg!(windows) {
+        "exit code"
+    } else {
+        "exit status"
+    };
     // At initialize (a legacy server).
     let fx = hostile(&["--legacy", "--crash-at", "initialize"]);
     let error = fx.server.start().await.unwrap_err();
     assert!(
         error
             .message
-            .contains("exited during initialize (exit status: 9); "),
+            .contains(&format!("exited during initialize ({status}: 9); ")),
         "{error}"
     );
     assert_eq!(fx.server.starts(), 1);
@@ -66,7 +71,7 @@ async fn servers_that_crash_while_starting() {
     assert!(
         error
             .message
-            .contains("exited during tools/list (exit status: 9); "),
+            .contains(&format!("exited during tools/list ({status}: 9); ")),
         "{error}"
     );
 

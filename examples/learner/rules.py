@@ -115,7 +115,7 @@ class Limits:
     stall: int = 3              # rounds without progress before the search tries something else [w]
     prune: int = 4              # rounds without a gain before a kind of change should go [n_prune]
     free_growth: float = 0.1    # more tokens that any gain may cost [beta_0]
-    growth_per_gain: float = 6  # and more for a larger gain: 150% for one more project of four [beta_1]
+    growth_per_project: float = 1.5  # and more for each project that it solves more [beta_1]
 
     def files(self, round: int) -> int:
         """How many files a change may touch: fewer in later rounds, when it has to be clear what a gain came from.
@@ -141,8 +141,8 @@ class Limits:
         if exceeds(best - noise.rate, version.rate):
             return "it solves less than the best version"
         if exceeds(gain, noise.rate):
-            too_much = exceeds(growth, self.free_growth + self.growth_per_gain * gain)
-            return "the gain is not worth the tokens" if too_much else ""
+            price = self.free_growth + self.growth_per_project * gain * len(version.projects)
+            return "the gain is not worth the tokens" if exceeds(growth, price) else ""
         return "" if exceeds(-growth, noise.tokens) else "it solves no more, and saves no tokens"
 
     def stalled(self, rates: list[float], noise: Noise) -> bool:
