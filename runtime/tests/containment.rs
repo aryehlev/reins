@@ -391,7 +391,10 @@ async fn a_worker_the_sandbox_hides_fails_with_the_reason_and_is_not_remembered(
 
 /// A runtime started in a project below the home directory, as most are, runs a worker with a
 /// sandbox tool although the sandbox hides the directory the worker would inherit: here the
-/// binary, with a home directory of its own, its state and the run's workspace in it.
+/// binary, with a home directory of its own, its state and the run's workspace in it. The
+/// directory it is started in is beside theirs: the sandbox makes the directories above a
+/// workspace again, so one of those would be there. Revert check: with `any_directory` false in
+/// `worker_sandbox`, the start fails.
 #[tokio::test]
 async fn a_worker_starts_in_the_sandbox_from_a_project_below_the_home_directory() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -402,6 +405,8 @@ async fn a_worker_starts_in_the_sandbox_from_a_project_below_the_home_directory(
     let mut scratch = scratch_in_sight();
     let home = scratch.root.parent().unwrap().join("home");
     let project = home.join("project");
+    let started_in = home.join("elsewhere");
+    std::fs::create_dir_all(&started_in).unwrap();
     scratch.state = project.join("state");
     scratch.root = project.join("workspace");
     std::fs::create_dir_all(&scratch.root).unwrap();
@@ -413,7 +418,7 @@ async fn a_worker_starts_in_the_sandbox_from_a_project_below_the_home_directory(
     let mut runtime = tokio::process::Command::new(env!("CARGO_BIN_EXE_reins-runtime"))
         .arg("--settings")
         .arg(&settings)
-        .current_dir(&project)
+        .current_dir(&started_in)
         .env("HOME", &home)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
