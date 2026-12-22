@@ -25,6 +25,7 @@ This mirrors the Go binding's ``reins.New(reins.Config{...})``. The agent is asy
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -44,6 +45,7 @@ from .config import (
 )
 from .errors import Code, Error
 from .events import EventsPage
+from .script import Script
 from .types import (
     BASE_CAPABILITIES,
     ArtifactChunk,
@@ -83,12 +85,18 @@ def sqlite_store(path: str) -> str:
 
 
 def _same_served(a: Any, b: Any) -> bool:
+    """Whether two served implementations are the same one: one object, or two tools or scripts made alike from
+    one function."""
     if a is b:
         return True
-    handler_a, handler_b = getattr(a, "handler", None), getattr(b, "handler", None)
+    if inspect.ismethod(a) or type(a) is not type(b):
+        return bool(inspect.ismethod(b) and a == b)  # each look at a method of an object makes a new value
+    if isinstance(a, Script):
+        return a.journal_limit == b.journal_limit and _same_served(a.script, b.script)
+    handler = getattr(a, "handler", None)
     return (
-        handler_a is not None
-        and handler_a is handler_b
+        handler is not None
+        and _same_served(handler, getattr(b, "handler", None))
         and getattr(a, "spec", None) == getattr(b, "spec", None)
     )
 
@@ -346,12 +354,17 @@ class Agent:
                 kind: {name: item for name, item in items.items() if name not in getattr(provided, kind)}
                 for kind, items in need.items()
             }
+            for kind, items in need.items():
+                for name, item in items.items():
+                    if name not in missing[kind] and not _same_served(getattr(client._conn.handlers, kind)[name], item):
+                        raise _composition(
+                            f"the client serves another {_one_of(kind)} named {name!r}; name each differently, or make it "
+                            "once and use it for all agents of the client"
+                        )
             missing = {kind: items for kind, items in missing.items() if items}
             if missing:
                 if not client.can_serve:
-                    listed = sorted(
-                        f"{kind[:-1] if kind != 'policies' else 'policy'} {name}" for kind, items in missing.items() for name in items
-                    )
+                    listed = sorted(f"{_one_of(kind)} {name}" for kind, items in missing.items() for name in items)
                     if isinstance(client._conn, _http.HttpConnection):
                         raise _composition(
                             f"the client does not serve what the configuration needs ({', '.join(listed)}); an HTTP client "
@@ -407,6 +420,10 @@ class Agent:
         except Error:
             if exc_type is None:
                 raise
+
+
+def _one_of(kind: str) -> str:
+    return "policy" if kind == "policies" else kind[:-1]
 
 
 def _composition(message: str) -> Error:

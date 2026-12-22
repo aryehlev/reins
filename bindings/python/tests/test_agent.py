@@ -161,6 +161,59 @@ def test_an_agent_on_a_shared_client_serves_what_is_missing_by_provide(runtime: 
     run(main())
 
 
+def test_an_agent_refuses_a_name_that_the_client_serves_something_else_under(runtime: str) -> None:
+    """A name says which implementation decides a run: an agent refuses a client that serves something else under
+    a name it needs, or its runs would get the other agent's. What is made alike from one function is the same."""
+
+    class Shop:
+        def answer(self, call: Any, delta: Any) -> str:
+            return "a"
+
+    def scripted(answer: str) -> reins.Script:
+        async def script(ctx: reins.ScriptContext) -> reins.Outcome:
+            return ctx.success(answer)
+
+        return reins.Script(script)
+
+    def allow(query: reins.PolicyQuery) -> str:
+        return "allow"
+
+    async def fixed(ctx: reins.ScriptContext) -> reins.Outcome:
+        return ctx.success("fixed")
+
+    shop = Shop()
+
+    async def main() -> None:
+        client = await reins.aio.connect(runtime, logger=lambda text: None)
+
+        async def connect(**changes: Any) -> None:
+            parts: dict[str, Any] = {
+                "loop": reins.host_loop("mine", reins.Script(fixed)),
+                "model": reins.served_model("m", shop.answer),
+                "tools": tools.host(reins.Tool({"name": "lint"}, len)),
+                "policy": reins.served_policy("gate", allow),
+            }
+            await reins.Agent(client=client, **{**parts, **changes}).connect()
+
+        try:
+            await connect()
+            await connect()  # made anew from the same functions
+            await connect(loop=reins.host_loop("yours", scripted("a")))
+            for item, changes in {
+                "controller named 'yours'": {"loop": reins.host_loop("yours", scripted("b"))},
+                "model named 'm'": {"model": reins.served_model("m", Shop().answer)},
+                "tool named 'lint'": {"tools": tools.host(reins.Tool({"name": "lint"}, max))},
+                "policy named 'gate'": {"policy": reins.served_policy("gate", lambda query: "deny")},
+            }.items():
+                with pytest.raises(reins.Error, match=f"serves another {item}") as refused:
+                    await connect(**changes)
+                assert refused.value.code == reins.Code.VALIDATION_FAILED
+        finally:
+            await client.close()
+
+    run(main())
+
+
 def test_agents_on_a_shared_client_wait_for_its_provide(monkeypatch: pytest.MonkeyPatch) -> None:
     """Agents on one client that need the same controller take turns: until the runtime took the provide of the
     first, the second starts nothing, because the runtime would refuse its run; and a provide that failed is sent
@@ -254,9 +307,9 @@ def test_an_agent_takes_a_controller_that_leaves_out_the_base_capabilities(runti
     async def main() -> None:
         client = await reins.aio.connect(runtime, logger=lambda text: None)
         try:
-            for controller in (Declaring(), Declaring(reins.Capability.SIGNAL)):
+            for name, controller in {"base": Declaring(), "signal": Declaring(reins.Capability.SIGNAL)}.items():
                 for options in ({"runtime": runtime}, {"client": client}):
-                    async with reins.Agent(loop=reins.host_loop("finisher", controller), **options) as agent:
+                    async with reins.Agent(loop=reins.host_loop(name, controller), **options) as agent:
                         result = await (await agent.start(reins.Task(goal="echo"))).wait(30)
                         assert result.status == reins.Status.COMPLETED, result
         finally:

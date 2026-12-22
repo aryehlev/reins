@@ -252,6 +252,64 @@ func TestAnAgentProvidesWhatAGivenClientLacks(t *testing.T) {
 	}
 }
 
+// A name says which implementation decides a run: an agent refuses a client that serves something else under a
+// name it needs, or its runs would get the other agent's.
+func TestAnAgentRefusesANameThatTheClientServesSomethingElseUnder(t *testing.T) {
+	client, _ := connect(t, reins.Options{})
+	script := func() reins.Controller {
+		return reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) { return ctx.Success("done") })
+	}
+	model := func(context.Context, reins.ModelCall, func(any)) (any, error) { return "a", nil }
+	policy := func(context.Context, reins.PolicyQuery) (reins.PolicyDecision, error) {
+		return reins.PolicyDecision{Decision: "allow"}, nil
+	}
+	lint := reins.NewTool(reins.ToolSpec{Name: "lint"}, nil)
+	config := reins.Config{
+		Client: client,
+		Loop:   reins.HostLoop("mine", script()),
+		Model:  reins.ServedModel("m", reins.ModelFunc(model)),
+		Tools:  tools.Host(lint),
+		Policy: reins.ServedPolicy("gate", reins.PolicyFunc(policy)),
+	}
+	connected := func(change func(*reins.Config)) error {
+		mine := config
+		change(&mine)
+		_, err := reins.New(mine).Connect(timeout(t))
+		return err
+	}
+	for name, change := range map[string]func(*reins.Config){
+		"the same parts": func(*reins.Config) {},
+		"the functions once more": func(c *reins.Config) {
+			c.Model = reins.ServedModel("m", reins.ModelFunc(model))
+			c.Policy = reins.ServedPolicy("gate", reins.PolicyFunc(policy))
+		},
+		"other names": func(c *reins.Config) { c.Loop = reins.HostLoop("yours", script()) },
+	} {
+		if err := connected(change); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for item, change := range map[string]func(*reins.Config){
+		"controller mine": func(c *reins.Config) { c.Loop = reins.HostLoop("mine", script()) },
+		"model m": func(c *reins.Config) {
+			c.Model = reins.ServedModel("m", reins.ModelFunc(func(context.Context, reins.ModelCall, func(any)) (any, error) { return "b", nil }))
+		},
+		"tool lint":   func(c *reins.Config) { c.Tools = tools.Host(reins.NewTool(reins.ToolSpec{Name: "lint"}, nil)) },
+		"policy gate": func(c *reins.Config) { c.Policy = reins.ServedPolicy("gate", &strict{}) },
+	} {
+		if err := connected(change); !reins.IsCode(err, reins.CodeValidationFailed) ||
+			!strings.Contains(err.Error(), "something else under the same name (["+item+"])") {
+			t.Errorf("%s: %v", item, err)
+		}
+	}
+}
+
+type strict struct{ calls int }
+
+func (*strict) Decide(context.Context, reins.PolicyQuery) (reins.PolicyDecision, error) {
+	return reins.PolicyDecision{Decision: "deny"}, nil
+}
+
 // Agents on one client that need the same controller take turns: until the runtime took the provide of
 // the first, the second starts nothing, because the runtime would refuse its run; and a provide that
 // failed is sent again.
@@ -451,8 +509,8 @@ func (d declaring) Capabilities() []string { return d.capabilities }
 // one that it leaves out is a reason to refuse a connection.
 func TestAnAgentTakesAControllerThatLeavesOutTheBaseCapabilities(t *testing.T) {
 	client, _ := connect(t, reins.Options{})
-	for _, capabilities := range [][]string{{}, {reins.CapSignal}} {
-		loop := reins.HostLoop("finisher", declaring{finisher, capabilities})
+	for controller, capabilities := range map[string][]string{"base": {}, "signal": {reins.CapSignal}} {
+		loop := reins.HostLoop(controller, declaring{finisher, capabilities})
 		for name, config := range map[string]reins.Config{
 			"its own runtime": {Runtime: reins.Options{Runtime: runtimePath, Logf: t.Logf, Stderr: testWriter{t}}, Loop: loop},
 			"a given client":  {Client: client, Loop: loop},

@@ -836,7 +836,7 @@ func (h *httpConn) rewriteStart(body []byte) ([]byte, error) {
 	// What the client serves now: Update may have added or withdrawn items since ConnectHTTP.
 	for member, kind := range map[string]int{"controller": 0, "policy": 3} {
 		item, _ := config[member].(map[string]any)
-		if name, _ := item["name"].(string); item["kind"] == KindHost && h.owner.serves(kind, name) {
+		if name, _ := item["name"].(string); item["kind"] == KindHost && h.owner.servedAs(kind, name) != nil {
 			item["kind"] = KindWorker
 			item["worker"] = worker
 		}

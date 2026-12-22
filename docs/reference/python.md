@@ -388,6 +388,10 @@ refused. What the agent needs and the connection does not serve yet, the agent s
 client without a [worker name](#serving-handlers-over-http), and when a served controller would get
 [capabilities](#capabilities) that it does not handle.
 
+A name stands for one thing on a connection. The agent refuses a client that serves another controller, tool, model or
+policy under a name it needs, so make each once and use it for all agents of the client, or give each its own name. A
+script, tool, model or policy made again from the same function counts as the same one.
+
 Parts that do not fit together raise `reins.Error` with the code `validation_failed`, before a run starts.
 
 ## Tools

@@ -17,6 +17,7 @@ import {
   type PolicyQuery,
   ReinsError,
   SCRIPT_CAPABILITIES,
+  type ScriptContext,
   ToolSet,
   anthropic,
   builtinLoop,
@@ -365,7 +366,7 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
     await agent.close();
     assert.equal(client.error, undefined, "the agent closed a client it did not open");
     // A host loop over a plain controller function declares nothing: nothing is refused.
-    const plain = new Agent({ client, loop: hostLoop("finisher", { decide: () => ({ action: finish("plain") }) }) });
+    const plain = new Agent({ client, loop: hostLoop("plain", { decide: () => ({ action: finish("plain") }) }) });
     assert.equal((await plain.connect()).error, undefined);
   });
 
@@ -386,6 +387,38 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
     assert.equal(tracer.sent('"op":"provide"').length, 2);
     await agent.close();
     assert.equal(client.error, undefined);
+  });
+
+  test("an agent refuses a name that the client serves something else under", async (t) => {
+    // A name says which implementation decides a run: the runs would get the other agent's. What is made
+    // alike from one function is the same.
+    const { client } = await connect(t);
+    const scripted = (answer: string) => script((ctx) => ctx.success(answer));
+    const fixed = (ctx: ScriptContext) => ctx.success("fixed");
+    const answer = () => "a";
+    const invoke = () => ({ value: null });
+    const allow = () => policyAllow();
+    const connected = (changes: Partial<AgentConfig> = {}) =>
+      new Agent({
+        client,
+        loop: hostLoop("mine", script(fixed)),
+        model: servedModel("m", answer),
+        tools: tools.host(tool({ name: "lint", description: "Lint." }, invoke)),
+        policy: servedPolicy("gate", allow),
+        ...changes,
+      }).connect(step());
+    await connected();
+    await connected(); // made anew from the same functions
+    await connected({ loop: hostLoop("yours", scripted("a")) });
+    const others: Record<string, Partial<AgentConfig>> = {
+      'controller named "yours"': { loop: hostLoop("yours", scripted("b")) },
+      'model named "m"': { model: servedModel("m", () => "b") },
+      'tool named "lint"': { tools: tools.host(tool({ name: "lint", description: "Lint." }, () => ({ value: 1 }))) },
+      'policy named "gate"': { policy: servedPolicy("gate", () => policyDeny()) },
+    };
+    for (const [item, changes] of Object.entries(others)) {
+      await assert.rejects(connected(changes), (error) => isCode(error, "validation_failed") && String(error).includes(`serves another ${item}`), item);
+    }
   });
 
   test("agents on a shared client wait for its provide", async (t) => {
@@ -451,9 +484,9 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
     // an optional one that it leaves out is a reason to refuse a connection.
     const { client } = await connect(t);
     const declaring = (...capabilities: string[]) => ({ decide: () => ({ action: finish("done") }), capabilities });
-    for (const controller of [declaring(), declaring("signal")]) {
+    for (const [name, controller] of Object.entries({ base: declaring(), signal: declaring("signal") })) {
       for (const config of [{ runtime: { runtime: needRuntime() } }, { client }]) {
-        const agent = new Agent({ ...config, loop: hostLoop("finisher", controller) });
+        const agent = new Agent({ ...config, loop: hostLoop(name, controller) });
         t.after(() => agent.close());
         const result = await (await agent.start({ goal: "x" }, step())).wait(step());
         assert.equal(result.status, "completed", JSON.stringify(result));

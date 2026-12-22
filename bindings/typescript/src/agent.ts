@@ -3,6 +3,8 @@
 // configuration needs this host to serve, and starts runs of it. It mirrors the Go binding's
 // reins.New(reins.Config{...}).
 
+import { isDeepStrictEqual } from "node:util";
+
 import { type CallOptions, Client, type ClientOptions, type EventsPage, type Task } from "./client.ts";
 import { ReinsError } from "./errors.ts";
 import {
@@ -19,6 +21,7 @@ import {
   fromWorker,
   hosted,
 } from "./config.ts";
+import { ScriptController } from "./script.ts";
 import type { Controller, ModelProvider, Policy, Tool } from "./served.ts";
 import type { Subscription } from "./subscription.ts";
 import type { VerifiedDiff } from "./vdiff.ts";
@@ -85,7 +88,7 @@ export class ToolSet {
       const name = tool.spec.name;
       const previous = byName.get(name);
       if (previous !== undefined) {
-        if (previous !== tool && error === undefined) error = composition(`reins: two different host tools are named ${JSON.stringify(name)}`);
+        if (!sameServed(previous, tool) && error === undefined) error = composition(`reins: two different host tools are named ${JSON.stringify(name)}`);
         continue;
       }
       byName.set(name, tool);
@@ -311,7 +314,7 @@ export class Agent {
       const implementation = servedOf<ModelProvider>(target);
       if (implementation === undefined) continue;
       const previous = need.models.get(target.provider);
-      if (previous !== undefined && previous !== implementation) {
+      if (previous !== undefined && !sameServed(previous, implementation)) {
         throw composition(`reins: two different served models are named ${JSON.stringify(target.provider)}`);
       }
       need.models.set(target.provider, implementation);
@@ -396,27 +399,36 @@ export class Agent {
     const need = this.#needed();
     await client.exclusive(async () => {
       const missing: string[] = [];
+      const serves = (kind: "controllers" | "tools" | "models" | "policies", what: string, name: string, item: unknown): boolean => {
+        const served = client.providedItem(kind, name);
+        if (served !== undefined && !sameServed(served, item)) {
+          throw composition(
+            `reins: AgentConfig.client serves another ${what} named ${JSON.stringify(name)}; name each differently, or make it once and use it for all agents of the client`,
+          );
+        }
+        return served !== undefined;
+      };
       const controllers: Record<string, Controller> = {};
       const tools: Tool[] = [];
       const models: Record<string, ModelProvider> = {};
       const policies: Record<string, Policy> = {};
       for (const [name, controller] of need.controllers) {
-        if (client.provides("controllers", name)) continue;
+        if (serves("controllers", "controller", name, controller)) continue;
         missing.push(`controller ${name}`);
         controllers[name] = controller;
       }
       for (const tool of need.tools) {
-        if (client.provides("tools", tool.spec.name)) continue;
+        if (serves("tools", "tool", tool.spec.name, tool)) continue;
         missing.push(`tool ${tool.spec.name}`);
         tools.push(tool);
       }
       for (const [name, model] of need.models) {
-        if (client.provides("models", name)) continue;
+        if (serves("models", "model", name, model)) continue;
         missing.push(`model ${name}`);
         models[name] = model;
       }
       for (const [name, policy] of need.policies) {
-        if (client.provides("policies", name)) continue;
+        if (serves("policies", "policy", name, policy)) continue;
         missing.push(`policy ${name}`);
         policies[name] = policy;
       }
@@ -569,6 +581,25 @@ function composition(message: string): ReinsError {
 
 function servedOf<T>(binding: object): T | undefined {
   return (binding as { [SERVED]?: T })[SERVED];
+}
+
+/**
+ * Whether two served implementations are the same one: one object, or two scripts, tools, models
+ * or policies made alike from one function.
+ */
+function sameServed(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a instanceof ScriptController && b instanceof ScriptController) return a.script === b.script && a.journalLimit === b.journalLimit;
+  if (!isPlain(a) || !isPlain(b)) return false;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.hasOwn(b, key) && (a[key] === b[key] || (key === "spec" && isDeepStrictEqual(a[key], b[key]))))
+  );
+}
+
+function isPlain(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
 }
 
 /** base's items, then those of extra whose names base does not have. */

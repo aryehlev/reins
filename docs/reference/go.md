@@ -408,6 +408,10 @@ refused. What the agent needs and the connection does not serve yet, the agent a
 client without a [worker name](#serving-handlers-over-http), and when a served controller would get
 [capabilities](#capabilities) that it does not handle.
 
+A name stands for one thing on a connection. The agent refuses a client that serves another controller, tool, model or
+policy under a name it needs, so make each once and use it for all agents of the client, or give each its own name. Go
+cannot compare functions: two closures of one function literal count as the same one.
+
 Parts that do not fit together fail with a `*reins.Error` of the code `validation_failed`, before a run starts.
 
 ## Tools

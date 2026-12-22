@@ -404,10 +404,19 @@ func (a *Agent) check(ctx context.Context, client *Client) error {
 		return err
 	}
 	defer unlock()
-	var missing []string
+	var missing, taken []string
 	var add Handlers
+	// lacks reports whether the client does not serve the item yet, and notes a name it serves
+	// something else under.
+	lacks := func(kind int, what, name string, item any) bool {
+		served := client.servedAs(kind, name)
+		if served != nil && differs(served, item) {
+			taken = append(taken, what+" "+name)
+		}
+		return served == nil
+	}
 	for name, controller := range need.controllers {
-		if !client.serves(0, name) {
+		if lacks(0, "controller", name, controller) {
 			missing = append(missing, "controller "+name)
 			if add.Controllers == nil {
 				add.Controllers = map[string]Controller{}
@@ -416,13 +425,13 @@ func (a *Agent) check(ctx context.Context, client *Client) error {
 		}
 	}
 	for _, tool := range need.tools {
-		if !client.serves(1, tool.Spec().Name) {
+		if lacks(1, "tool", tool.Spec().Name, tool) {
 			missing = append(missing, "tool "+tool.Spec().Name)
 			add.Tools = append(add.Tools, tool)
 		}
 	}
 	for name, model := range need.models {
-		if !client.serves(2, name) {
+		if lacks(2, "model", name, model) {
 			missing = append(missing, "model "+name)
 			if add.Models == nil {
 				add.Models = map[string]Model{}
@@ -431,13 +440,18 @@ func (a *Agent) check(ctx context.Context, client *Client) error {
 		}
 	}
 	for name, policy := range need.policies {
-		if !client.serves(3, name) {
+		if lacks(3, "policy", name, policy) {
 			missing = append(missing, "policy "+name)
 			if add.Policies == nil {
 				add.Policies = map[string]Policy{}
 			}
 			add.Policies[name] = policy
 		}
+	}
+	if len(taken) > 0 {
+		sort.Strings(taken)
+		return compositionError("reins: Config.Client serves something else under the same name (%v); name each differently, "+
+			"or make it once and use it for all agents of the client", taken)
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
@@ -608,6 +622,16 @@ func sameServed(a, b any) bool {
 		return !va.IsValid() && !vb.IsValid()
 	}
 	return va.Comparable() && vb.Comparable() && va.Equal(vb)
+}
+
+// differs reports whether two served implementations are known not to be the same one. Go cannot
+// compare functions: two closures of one function literal may differ, and count as the same here.
+func differs(a, b any) bool {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.IsValid() && vb.IsValid() && va.Type() == vb.Type() && !(va.Comparable() && vb.Comparable()) {
+		return va.Kind() == reflect.Func && va.Pointer() != vb.Pointer()
+	}
+	return !sameServed(a, b)
 }
 
 // compositionError is how the composition layer refuses a configuration: an *Error with

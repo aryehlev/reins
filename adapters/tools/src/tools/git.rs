@@ -319,8 +319,8 @@ const PART_OPTIONS: [&str; 4] = [
 
 /// `text`, a diff limited to `part`, with every path relative to it. Git's `--relative` leaves two
 /// kinds of paths as they are: those of combined diffs (merges and conflicts), and those of files
-/// with a conflict in a `--stat`.
-fn relative(text: &str, part: &str) -> String {
+/// with a conflict in a `--stat` (`stat`; a patch may have such a line in the text of a file).
+fn relative(text: &str, part: &str, stat: bool) -> String {
     let quoted = c_quoted(part);
     let strip = |line: &str, word: &str, side: &str| -> Option<String> {
         let path = line.strip_prefix(word)?;
@@ -346,7 +346,7 @@ fn relative(text: &str, part: &str) -> String {
             strip(line, "diff --cc ", "")
                 .or_else(|| strip(line, "--- ", "a/"))
                 .or_else(|| strip(line, "+++ ", "b/"))
-        } else if line.trim_end().ends_with(" | Unmerged") {
+        } else if stat && line.trim_end().ends_with(" | Unmerged") {
             strip(line, " ", "")
         } else {
             None
@@ -376,10 +376,10 @@ fn c_quoted(text: &str) -> String {
     out
 }
 
-/// What git printed; `part` is given for a diff limited to it.
-fn text_output(output: &Output, part: Option<&str>, max: usize) -> Value {
+/// What git printed; `part` is given for a diff limited to it, `stat` for a `--stat`.
+fn text_output(output: &Output, part: Option<&str>, stat: bool, max: usize) -> Value {
     let printed = output.stdout.text();
-    let text = part.map_or_else(|| printed.clone(), |part| relative(&printed, part));
+    let text = part.map_or_else(|| printed.clone(), |part| relative(&printed, part, stat));
     let (kept, cut_here) = cut(&text, max);
     json!({
         "text": kept,
@@ -588,7 +588,8 @@ impl Tool for GitDiff {
         if flag(args, "staged")? {
             argv.push("--cached".to_owned());
         }
-        if flag(args, "stat")? {
+        let stat = flag(args, "stat")?;
+        if stat {
             argv.push("--stat".to_owned());
         }
         let (revision, paths) = (revision(args, "revision")?, pathspecs(args)?);
@@ -601,6 +602,7 @@ impl Tool for GitDiff {
         Ok(ToolOutput::new(text_output(
             &output,
             place.part.as_deref(),
+            stat,
             max,
         )))
     }
@@ -766,7 +768,7 @@ impl Tool for GitShow {
             }
         }
         let output = git(&self.executor, &place, argv, &cancel).await?;
-        Ok(ToolOutput::new(text_output(&output, part, max)))
+        Ok(ToolOutput::new(text_output(&output, part, false, max)))
     }
 }
 
@@ -781,15 +783,19 @@ mod tests {
                        diff --cc top/x/new\nnew file mode 100644\n--- /dev/null\n+++ b/top/x/new\n@@@ -0,0 -0,0 +1,1 @@@\n\
                        ++n\n\
                        diff --git a/top/x/b b/top/x/b\n--- a/top/x/b\n+++ b/top/x/b\n\
-                       \x20top/x/c | Unmerged\n top/x/c | 1 +\n";
+                       \x20top/x/c | Unmerged\n";
         assert_eq!(
-            relative(printed, "top/x/"),
+            relative(printed, "top/x/", false),
             "diff --cc a.txt\n--- a/a.txt\n+++ b/a.txt\n@@@ -1,1 -1,1 +1,1 @@@\n\
              --- a/top/x/a.txt\n++diff\n\
              diff --cc new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n@@@ -0,0 -0,0 +1,1 @@@\n\
              ++n\n\
              diff --git a/top/x/b b/top/x/b\n--- a/top/x/b\n+++ b/top/x/b\n\
-             \x20c | Unmerged\n top/x/c | 1 +\n"
+             \x20top/x/c | Unmerged\n"
+        );
+        assert_eq!(
+            relative(" top/x/c | Unmerged\n top/x/c | 1 +\n", "top/x/", true),
+            " c | Unmerged\n top/x/c | 1 +\n"
         );
     }
 
@@ -803,7 +809,7 @@ mod tests {
 diff --cc "a \"b\"/é"
 "#;
         assert_eq!(
-            relative(printed, "a \"b\"/"),
+            relative(printed, "a \"b\"/", false),
             "diff --cc \"é\\t\"\n--- \"a/é\\t\"\n+++ \"b/é\\t\"\n@@@\ndiff --cc é\n"
         );
     }

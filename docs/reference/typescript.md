@@ -390,6 +390,10 @@ yet, the agent serves on it ([`client.serve`](#changing-what-a-connection-serves
 not possible, such as an HTTP client without a [worker name](#serving-handlers-over-http), and when a served controller
 would get [capabilities](#capabilities) that it does not list.
 
+A name stands for one thing on a connection. The agent refuses a client that serves another controller, tool, model or
+policy under a name it needs, so make each once and use it for all agents of the client, or give each its own name. A
+script, tool, model or policy made again from the same function counts as the same one.
+
 Parts that do not fit together throw a `ReinsError` with the code `validation_failed`, before anything is sent: no
 loop, an option the loop does not take, a tool the loop uses that the run lacks, two different host tools of one name,
 a role bound twice.

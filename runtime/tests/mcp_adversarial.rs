@@ -489,7 +489,8 @@ async fn a_runtime_that_stops_with_a_call_in_flight_leaves_no_process_behind() {
 }
 
 /// Three servers that run on after their input was closed and ignore SIGTERM, with the default
-/// `mcp.stop_ms` of 2 s: one after another they would take 12 s.
+/// `mcp.stop_ms` of 2 s, which holds twice: one after another they would take 12 s. The limit of the
+/// shutdown, here 22 s, is not what ends them.
 #[tokio::test]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn servers_that_do_not_stop_are_stopped_at_the_same_time() {
@@ -505,7 +506,10 @@ async fn servers_that_do_not_stop_are_stopped_at_the_same_time() {
             )
         };
         let servers = json!({"a": entry(), "b": entry(), "c": entry()});
-        let settings = json!({"mcp": {"init_ms": 15000, "servers": servers}});
+        let settings = json!({
+            "mcp": {"init_ms": 15000, "servers": servers},
+            "workers": {"stop_ms": 20000},
+        });
         let host = Host::with(RuntimeOptions::new(
             Settings::from_json(&settings.to_string()).unwrap(),
         ));
@@ -517,7 +521,7 @@ async fn servers_that_do_not_stop_are_stopped_at_the_same_time() {
         let began = Instant::now();
         host.close().await;
         let took = began.elapsed();
-        assert!(took < Duration::from_secs(10), "scope {scope}: {took:?}");
+        assert!(took < Duration::from_secs(8), "scope {scope}: {took:?}");
         host.assert_clean();
     }
 }

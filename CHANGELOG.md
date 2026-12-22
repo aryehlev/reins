@@ -805,7 +805,12 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   not written as a browser sends it (lower case, no default port, no path).
 - `reins-tools`: the git tools fail with `tool_failed` when the workspace is outside of the work tree of its
   repository, for example inside of `.git`.
-- `reins-mcp`: a server that closes its input has up to 500 ms to exit by itself before it is killed.
+- `reins-mcp`: a server started without a launcher that closes its input has up to 500 ms to exit by itself before it
+  is killed. (`reins-runtime` starts servers through its launcher, which holds their input open.)
+- Go, Python and TypeScript: an `Agent` refuses a shared client that serves something else under a name the agent
+  needs (`validation_failed`). The name alone decided, and the second agent's runs silently got the first agent's
+  controller, tool, model or policy. Make it once for all agents, or name each differently. Go cannot compare
+  functions: two closures of one function literal still count as the same.
 - Protocol section 7.9 said that fallback bindings retry when a context builder fails. They do not: a fallback replaces
   a provider that failed (section 7.7), as the engine has always done.
 - **READMEs for newcomers.** The READMEs of the packages and bindings are short guides now, with examples that the tests
@@ -923,7 +928,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Fixed
 
-- Found by reviews of the READMEs and of the code they describe, each with a test:
+- Found by reviews of the READMEs and of the code they describe:
   - `reins-tools`: the git tools showed more than the workspace. In a copy of a directory without a repository they
     used a repository above the state directory. In a workspace that is a subdirectory of its repository, `git.diff`,
     `git.status`, `git.log` and `git.show` showed files and changes outside of it. They keep to the workspace now, with
@@ -939,8 +944,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     nests too deeply fails the model call with `model_failed` (`too_deep`), as for a model adapter.
   - `reins-runtime`: a context builder withdrawn during a run fails the model call as an unknown one does:
     `validation_failed`, stage `config`, `data.path` `/config/context/builder`. It was `unsupported_capability`.
-  - `reins-runtime` stops workers and MCP servers at the same time, at the end of a run and when it shuts down, where one
-    limit holds for all of them (6 s with the default settings). It stopped them one after another, so a few that did
+  - `reins-runtime` stops workers and MCP servers at the same time, at the end of a run and when it shuts down. One limit
+    holds for all of a shutdown (6 s with the default settings). It stopped them one after another, so a few that did
     not exit by themselves held the shutdown up for more than 10 s.
   - `reins-runtime`: the refusal of a policy of kind `host` over HTTP also names a policy of kind `worker`, served by a
     remote worker, which works.

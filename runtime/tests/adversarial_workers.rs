@@ -248,13 +248,17 @@ async fn a_worker_that_ignores_cancel_and_its_input_ending_is_killed_in_time() {
     host.assert_clean();
 }
 
-/// Close the input of a runtime whose six workers ignore the end of theirs, with the default
-/// `workers.stop_ms` of 2 s: one after another they would take 12 s.
-async fn six_workers_that_do_not_stop(runs: usize, workers_of_a_run: usize) {
+/// Six workers that ignore the end of their input, with the default `workers.stop_ms` of 2 s: one
+/// after another they would take 12 s. They stop because the runtime's input is closed, or because
+/// their runs end. The limit of a shutdown, here 22 s, is not what ends them.
+async fn six_workers_that_do_not_stop(runs: usize, workers_of_a_run: usize, runs_end: bool) {
     assert_eq!(runs * workers_of_a_run, 6);
     let (_dir, log) = scratch();
-    let host = Host::start();
+    let mut settings = Settings::default();
+    settings.mcp.stop_ms = 10_000;
+    let host = Host::with(RuntimeOptions::new(settings));
     hello_as_driver(&host).await;
+    let mut decides = Vec::new();
     for run in 0..runs {
         let workers: serde_json::Map<String, Value> = (0..workers_of_a_run)
             .map(|index| (format!("w{index}"), worker(&log, true)))
@@ -262,32 +266,42 @@ async fn six_workers_that_do_not_stop(runs: usize, workers_of_a_run: usize) {
         let extra = json!({"workers": workers});
         let params = driven(&format!("r{run}"), json!(null), &[], extra);
         host.ok("start", params).await;
-        assert_eq!(host.next_request().await["op"], "decide");
+        decides.push(host.next_request().await);
     }
     let pids: std::collections::BTreeSet<u64> =
         worker_log(&log).into_iter().map(|(pid, _)| pid).collect();
     assert_eq!(pids.len(), 6);
-    let closed = std::time::Instant::now();
-    host.close().await;
-    let took = closed.elapsed();
-    assert!(took < Duration::from_secs(10), "{took:?}");
+    let began = std::time::Instant::now();
+    if runs_end {
+        for (run, decide) in decides.iter().enumerate() {
+            host.decide(decide, json!({}), json!({"type": "finish"}))
+                .await;
+            assert_eq!(host.settle(&format!("r{run}")).await["status"], "completed");
+        }
+    } else {
+        host.close().await;
+    }
     #[cfg(target_os = "linux")]
     for pid in pids {
-        ends(pid, "a worker of a runtime that has stopped").await;
+        ends(pid, "a worker that was stopped").await;
     }
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    host.close().await;
     host.assert_clean();
 }
 
 #[tokio::test]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_workers_of_one_run_are_stopped_at_the_same_time() {
-    six_workers_that_do_not_stop(1, 6).await;
+    six_workers_that_do_not_stop(1, 6, false).await;
+    six_workers_that_do_not_stop(1, 6, true).await;
 }
 
 #[tokio::test]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_workers_of_all_runs_are_stopped_at_the_same_time() {
-    six_workers_that_do_not_stop(6, 1).await;
+    six_workers_that_do_not_stop(6, 1, false).await;
 }
 
 #[cfg(target_os = "linux")]

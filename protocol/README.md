@@ -510,7 +510,7 @@ provides them at all, and SHOULD provide whenever it has the information.
 | `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
 | `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
 | `controller_failed` | `reason`, `limit`, `bound`, `size` | `reason` `result_too_large` (revision 1.4): the result of an accepted `finish`, or the failure a controller gave (a `fail` action or an error reply to `decide`), would not fit in one message (section 8.10). |
-| `tool_failed`, `model_failed` | `reason`, `limit`, `path` | `reason` `too_deep` (revision 1.4): the `data` of a tool's or model adapter's error reply nests deeper than `limit` levels (section 12, rule 8); `path` points into that error (`/data/…`) and `cause` is the error without its `data`. |
+| `tool_failed`, `model_failed` | `reason`, `limit`, `path` | `reason` `too_deep` (revision 1.4): the `data` of an error reply of a tool, a model adapter or a context builder nests deeper than `limit` levels (section 12, rule 8); `path` points into that error (`/data/…`) and `cause` is the error without its `data`. |
 | `model_failed` | `reason` | `no_structured_output` (revision 1.4): the request had `structured` and the output has none (section 7.7). |
 | `unknown_outcome` | `effect`, `cause` | The effect whose outcome is unknown; the error that interrupted the call, when there is one (section 10.3; revision 1.4). |
 | `tool_failed` | `missing` | What a call lacked (section 7.6, obligation 3): the effect classes its workspace handle does not grant, or `["workspace"]` when it has no usable workspace handle. |

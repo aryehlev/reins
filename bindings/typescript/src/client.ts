@@ -713,6 +713,11 @@ export class Client implements SubscriptionOwner {
     return shownNames(this.served, kind).includes(name);
   }
 
+  /** @internal What this connection provides under the name, or undefined. */
+  providedItem(kind: Kind, name: string): unknown {
+    return this.provides(kind, name) ? servedOf(this.served, kind).get(name) : undefined;
+  }
+
   /** Whether this connection serves a controller, tool, model provider, policy, context builder or observer of that name. */
   serves(kind: "controller" | "tool" | "model" | "policy" | "context_builder" | "observer", name: string): boolean {
     const served = this.served;

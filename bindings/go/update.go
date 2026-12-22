@@ -309,12 +309,12 @@ func (c *Client) canUpdate() bool {
 	return c.HasCapability(CapProvide)
 }
 
-// serves reports whether the client serves the item of the kind (0 controllers, 1 tools, 2
-// models, 3 policies) with the name; an HTTP client serves through its remote worker.
-func (c *Client) serves(kind int, name string) bool {
+// servedAs is what the client serves of the kind (0 controllers, 1 tools, 2 models, 3 policies)
+// under the name, or nil; an HTTP client serves through its remote worker.
+func (c *Client) servedAs(kind int, name string) any {
 	if c.http != nil {
 		if c.http.lease == nil {
-			return false
+			return nil
 		}
 		c = c.http.lease.served
 	}
@@ -322,15 +322,21 @@ func (c *Client) serves(kind int, name string) bool {
 	defer c.handlersMu.RUnlock()
 	switch kind {
 	case 0:
-		return c.controllers[name] != nil
+		return known(c.controllers, name)
 	case 1:
-		return c.tools[name] != nil
+		return known(c.tools, name)
 	case 2:
-		return c.models[name] != nil
-	case 3:
-		return c.policies[name] != nil
+		return known(c.models, name)
+	default:
+		return known(c.policies, name)
 	}
-	return false
+}
+
+func known[T any](items map[string]T, name string) any {
+	if item, ok := items[name]; ok {
+		return item
+	}
+	return nil
 }
 
 // servesAny reports whether the client serves a controller, tool, model or policy.
