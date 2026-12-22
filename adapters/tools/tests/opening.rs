@@ -191,9 +191,13 @@ impl Stop {
 
     /// Writes that wait here when they are those of a snapshot (`object`).
     fn hook(&self) -> FailAfter {
+        self.hook_at("object")
+    }
+
+    fn hook_at(&self, wanted: &'static str) -> FailAfter {
         let (hook, stop) = (FailAfter::counting(), self.clone());
         hook.observe(move |_, point| {
-            if point == "object" {
+            if point == wanted {
                 stop.pass();
             }
         });
@@ -607,6 +611,115 @@ async fn a_run_is_released_once_an_open_that_was_given_up_has_ended() {
     // Nothing of it comes back: the lock was let go last.
     drop(provider);
     assert_eq!(names(&runs), none);
+}
+
+/// What a run was asked for, and nobody waits for, may end after the release of the run. It brings
+/// nothing back, whether it holds the lock of an open (from a revision, from its first write on)
+/// or not (a snapshot, also that of a fork): a use marker would keep the content for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_that_nobody_waits_for_brings_no_released_run_back() {
+    let none: [&str; 0] = [];
+    for (work, point) in [
+        ("snapshot", "object"),
+        ("fork", "object"),
+        ("source", "root"),
+        ("source", "marker"),
+    ] {
+        let fixture = Fixture::new();
+        let stop = Stop::default();
+        let _released = stop.release();
+        let hook = stop.hook_at(point);
+        let provider = fixture.failing(&hook);
+        let mut local = fixture.request("run_1", "ws_1");
+        local.spec.kind = WorkspaceKind::Local;
+        let working = if work == "source" {
+            let origin = fixture.provider();
+            let origin = origin.open(fixture.request("run_0", "ws_1")).await.unwrap();
+            let revision = origin.revision().await.unwrap();
+            let request = fixture.request_from("run_1", "run_0", &revision);
+            let provider = provider.clone();
+            stop.arm();
+            tokio::spawn(async move { provider.open(request).await.map(drop) })
+        } else {
+            let workspace = provider.open(local).await.unwrap();
+            fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
+            stop.arm();
+            tokio::spawn(async move {
+                match work {
+                    "fork" => workspace.fork(ws("ws_2")).await.map(drop),
+                    _ => workspace.revision().await.map(drop),
+                }
+            })
+        };
+        stop.reached().await;
+        working.abort();
+        assert!(working.await.unwrap_err().is_cancelled());
+        if work == "source" {
+            assert_worth_repeating(&provider.release_run(&run("run_1")).await.unwrap_err());
+            stop.go_on();
+        }
+        let releasing = async {
+            while provider.release_run(&run("run_1")).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(PATIENCE, releasing).await.expect("it is released");
+        stop.go_on();
+        // The hook, and with it the provider's state, goes with the last that is at work.
+        drop(provider);
+        let held = Arc::downgrade(&stop.state);
+        drop((hook, _released, stop));
+        until("the work ended", || held.strong_count() == 0).await;
+        let mut left = names(&fixture.state.join("runs"));
+        left.retain(|run| run != "run_0");
+        assert_eq!(left, none, "{work} at {point}");
+    }
+}
+
+/// A sandboxed worker may write in the directory of its run. What it leaves where the lock files
+/// are does not keep the run from being released, and the release touches nothing elsewhere.
+#[tokio::test]
+async fn a_run_is_released_whatever_is_beside_its_lock_files() {
+    let none: [&str; 0] = [];
+    type Leave = fn(&Path, &Path);
+    let mut cases: Vec<(&str, Leave)> = vec![
+        ("a directory", |opening, _| {
+            fs::create_dir_all(opening.join("x/y")).unwrap();
+        }),
+        ("a file in place of the directory", |opening, _| {
+            fs::remove_dir_all(opening).unwrap();
+            fs::write(opening, "x").unwrap();
+        }),
+    ];
+    #[cfg(unix)]
+    cases.extend([
+        (
+            "a link",
+            (|opening, outside| {
+                std::os::unix::fs::symlink(outside.join("made"), opening.join("x")).unwrap();
+            }) as Leave,
+        ),
+        ("a link in place of the directory", |opening, outside| {
+            fs::remove_dir_all(opening).unwrap();
+            std::os::unix::fs::symlink(outside, opening).unwrap();
+        }),
+    ]);
+    for (what, leave) in cases {
+        let fixture = Fixture::new();
+        let provider = fixture.provider();
+        let request = fixture.request("run_1", "ws_1");
+        provider.open(request).await.unwrap();
+        // A lock somebody holds, which is not one of the run's.
+        let outside = fixture.state.join("elsewhere");
+        fs::create_dir_all(&outside).unwrap();
+        let held = fs::File::create(outside.join("held")).unwrap();
+        held.lock().unwrap();
+        leave(&fixture.state.join("runs/run_1/opening"), &outside);
+        let released = provider.release_run(&run("run_1")).await;
+        assert!(released.unwrap(), "{what}");
+        assert_eq!(names(&fixture.state.join("runs")), none, "{what}");
+        assert_eq!(names(&outside), ["held"], "{what}");
+    }
 }
 
 /// The directory of a run is removed by hand while an open that nobody waits for is still at

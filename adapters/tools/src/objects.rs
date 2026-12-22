@@ -449,7 +449,9 @@ impl Objects {
     }
 
     /// Store a manifest under its revision identifier in the partition, then the run's marker
-    /// of it (both idempotent); returns the identifier.
+    /// of it (both idempotent); returns the identifier. Fails when the run's directory is gone: a
+    /// scan that nobody waits for may end after the release of its run, and a marker that came
+    /// back would keep the content for good.
     pub fn save(&self, manifest: &Manifest) -> io::Result<RevisionId> {
         let revision = revision_of(manifest);
         let document = || {
@@ -461,20 +463,26 @@ impl Objects {
                 .collect();
             json!({"version": 1, "entries": entries}).to_string()
         };
-        let shared = self.manifest_path(revision.as_str());
-        let marker = self.marker_path(revision.as_str());
         let mut text = None;
-        for (path, point) in [(Some(shared), "manifest"), (marker, "marker")] {
-            let Some(path) = path else { continue };
-            if path.is_file() {
-                continue;
-            }
-            before(self.hook.as_ref(), point)?;
-            if let Some(parent) = path.parent() {
+        let mut write = |path: &Path| {
+            let text = text.get_or_insert_with(document);
+            fsutil::atomic_write(path, text.as_bytes(), None)
+        };
+        let shared = self.manifest_path(revision.as_str());
+        if !shared.is_file() {
+            before(self.hook.as_ref(), "manifest")?;
+            if let Some(parent) = shared.parent() {
                 fsutil::create_dirs(parent)?;
             }
-            let text = text.get_or_insert_with(document);
-            fsutil::atomic_write(&path, text.as_bytes(), None)?;
+            write(&shared)?;
+        }
+        let marker = self.marker_path(revision.as_str());
+        if let Some(marker) = marker.filter(|marker| !marker.is_file()) {
+            before(self.hook.as_ref(), "marker")?;
+            if let Some(parent) = marker.parent() {
+                fsutil::create_dir(parent)?;
+            }
+            write(&marker)?;
         }
         Ok(revision)
     }

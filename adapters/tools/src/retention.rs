@@ -103,21 +103,32 @@ pub(crate) fn empty_trash(state: &Path) -> usize {
 /// nobody waits for any more goes on to the end of its step (a copy, a scan), and what it writes
 /// after the run's directory is gone would come back under the run's name, with nobody to remove
 /// it. The locks are only tried, not kept: a run can have more workspaces than a process may have
-/// files open, and who releases a run opens none of it at the same time.
+/// files open, and who releases a run opens none of it at the same time. A sandboxed worker may
+/// write in the run's directory: what no open left there (a link, a directory, a file nobody may
+/// open) is passed over, or the run could never be released.
 fn check_opens_ended(dir: &Path) -> io::Result<()> {
-    let files = match fs::read_dir(dir.join(OPENING_DIR)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+    use io::ErrorKind::{NotFound, PermissionDenied};
+    let opening = dir.join(OPENING_DIR);
+    if !fs::symlink_metadata(&opening).is_ok_and(|found| found.is_dir()) {
+        return Ok(());
+    }
+    let files = match fs::read_dir(&opening) {
+        Err(error) if matches!(error.kind(), NotFound | PermissionDenied) => return Ok(()),
         other => other?,
     };
     for file in files {
-        match fsutil::try_lock_file(&file?.path(), LockKind::Exclusive) {
+        let file = file?;
+        if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        match fsutil::try_lock_file(&file.path(), LockKind::Exclusive) {
             Ok(Some(_ended)) => {}
             Ok(None) => {
                 let reason = "a workspace of it is still being opened";
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
             }
-            // Somebody else released the run meanwhile.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // `NotFound`: somebody else released the run meanwhile.
+            Err(error) if matches!(error.kind(), NotFound | PermissionDenied) => {}
             Err(error) => return Err(error),
         }
     }

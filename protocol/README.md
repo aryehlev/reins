@@ -331,8 +331,8 @@ connection. Who sends it depends on the contract:
 * the host sends `hello` to the runtime (section 8.2);
 * the runtime sends `hello` to a worker (section 7.2), unless the worker is configured with `handshake: false`.
 
-The side that receives `hello` sends nothing before its reply: what a runtime asks the host for a run it
-recovers comes after it.
+The side that receives `hello` sends no request of its own before its reply: what a runtime asks the host for a
+run it recovers comes after it.
 
 Both sides state the range of versions they speak as `protocol: {min, max}`. The responder selects the highest
 version in both ranges and returns it as `protocol`; if the ranges do not overlap it replies

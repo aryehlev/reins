@@ -998,7 +998,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     child that could not be opened for a passing reason was failed; it is now tried again
     (`a_child_that_cannot_be_opened_for_a_moment_is_tried_again`), with pauses in which others are opened, and
     after those that did not fail (`a_child_that_keeps_failing_does_not_keep_the_others_waiting`,
-    `children_that_are_slow_to_fail_rest_like_any_and_let_others_pass`).
+    `children_that_are_slow_to_fail_rest_like_any_and_let_others_pass`,
+    `a_child_that_can_be_opened_goes_before_the_failing_ones_of_another_parent`).
   - The lease of a run was not renewed while its workers and workspaces were opened, so another engine could take
     the run over meanwhile and both would drive it. It is now renewed, and confirmed before the run is driven or
     failed and before a tool call forks a workspace (`the_lease_is_renewed_while_the_run_is_opened`,
@@ -1037,7 +1038,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     ended, and what was placed is removed, the use markers of the run's first open included: they kept the content
     of the snapshot for good. A run is not released while such an open is still at work (a retryable error),
     because what the open writes afterwards would come back (`a_first_open_that_is_given_up_keeps_no_content`,
-    `a_run_is_released_once_an_open_that_was_given_up_has_ended`).
+    `a_run_is_released_once_an_open_that_was_given_up_has_ended`). A snapshot that nobody waits for no longer
+    brings the directory of a released run back (`work_that_nobody_waits_for_brings_no_released_run_back`).
     A command whose caller goes away ends with everything it started, as at its deadline.
   - An open that fails removes what it placed, and a start whose workspace cannot be opened leaves no directory of
     the run behind.

@@ -2160,8 +2160,8 @@ impl DirWorkspaces {
     /// Open workspace `request.id` of `request.run` from `source` (the run does not have it
     /// yet): the opener's partition key and use marker of the revision first, so that garbage
     /// collection keeps the objects; then the content, materialized into a temporary directory
-    /// renamed into place; the metadata last. From the content to the metadata the open holds the
-    /// workspace's lock, and one that waited for it finds the workspace there and opens it with its
+    /// renamed into place; the metadata last. For all of it the open holds the workspace's lock,
+    /// and one that waited for it finds the workspace there and opens it with its
     /// current content. The source run's directory is only read, and the root of a `local` source
     /// is never read.
     async fn open_source(
@@ -2174,15 +2174,16 @@ impl DirWorkspaces {
                 "opening a workspace from a revision failed: {error}"
             ))
         };
-        let (shared, run, origin) = (self.shared.clone(), request.run.clone(), source.clone());
-        let located = tokio::task::spawn_blocking(move || locate(&shared, &run, &origin))
-            .await
-            .map_err(failed)??;
         let opening = self.shared.opening(&request.run, &request.id).await?;
         if let Some(meta) = self.shared.read_meta(&request.run, &request.id)? {
             return self.open_stored(request, &meta);
         }
         let placed = async {
+            let (held, origin) = (opening.clone(), source.clone());
+            let located =
+                tokio::task::spawn_blocking(move || locate(&held.shared, &held.run, &origin))
+                    .await
+                    .map_err(failed)??;
             let (held, spec) = (opening.clone(), request.spec.clone());
             let materialized =
                 tokio::task::spawn_blocking(move || materialize(&held, located, &spec))

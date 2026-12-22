@@ -344,6 +344,15 @@ pub(crate) fn create_dirs(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Create `dir` durably, unless it exists, in its parent, which must exist (`NotFound`).
+pub(crate) fn create_dir(dir: &Path) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+        Ok(()) => dir.parent().map_or(Ok(()), sync_dir),
+    }
+}
+
 /// Write `content` to `path` atomically and durably: a temporary file in the same directory,
 /// flushed to disk, renamed over `path`, and the directory flushed ([`sync_dir`]). With `mode`
 /// the file gets those permission bits (Unix).

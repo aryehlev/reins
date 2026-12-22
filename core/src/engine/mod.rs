@@ -620,6 +620,7 @@ impl EngineBuilder {
             retrying: Mutex::default(),
             activating: Mutex::new(HashSet::new()),
             resting: Mutex::default(),
+            waiting: Mutex::default(),
         };
         Ok(Engine {
             inner: Arc::new(inner),
@@ -686,6 +687,8 @@ pub(crate) struct Inner {
     /// Child runs whose activation failed for a passing reason: until when they are left alone,
     /// and for how long after the next failure.
     resting: Mutex<HashMap<RunId, (tokio::time::Instant, Duration)>>,
+    /// Child runs that did not fail and found no place, and when they last asked for one.
+    waiting: Mutex<HashMap<RunId, tokio::time::Instant>>,
 }
 
 /// A run that is active in this engine.
@@ -3526,7 +3529,8 @@ impl Inner {
                 });
             }
             let facts = if facts {
-                self.stored_facts(&record).await
+                // A shutdown waits for the commit, not for a workspace.
+                unless(&self.closed, self.stored_facts(&record)).await?
             } else {
                 Facts::default()
             };

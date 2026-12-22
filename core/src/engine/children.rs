@@ -777,12 +777,21 @@ struct Place {
 }
 
 impl Place {
-    /// The place of `run`; `None` when the child has one already or no place is free.
+    /// The place of `run`; `None` when the child has one already, no place is free, or it goes to
+    /// another: a child that failed before waits while one that did not has found no place. Each
+    /// asks at every tick of its parent, so one that has not asked for two ticks waits no more.
     fn take(inner: &Arc<Inner>, run: &RunId) -> Option<Self> {
-        let rests = super::lock(&inner.resting)
+        let now = tokio::time::Instant::now();
+        let failed = super::lock(&inner.resting)
             .get(run)
-            .is_some_and(|(until, _)| *until > tokio::time::Instant::now());
-        if rests {
+            .map(|(until, _)| *until);
+        if failed.is_some_and(|until| until > now) {
+            return None;
+        }
+        let mut waiting = super::lock(&inner.waiting);
+        let ticks = 2 * std::time::Duration::from_millis(inner.watch_ms);
+        waiting.retain(|_, asked| *asked + ticks > now);
+        if failed.is_some() && !waiting.is_empty() {
             return None;
         }
         let mut activating = super::lock(&inner.activating);
@@ -791,9 +800,16 @@ impl Place {
             .filter(|active| active.parent.is_some() && !activating.contains(&active.id))
             .count();
         let driven = (active + activating.len()) as u64;
-        if driven >= inner.children.engine_active || !activating.insert(run.clone()) {
+        if driven >= inner.children.engine_active {
+            if failed.is_none() && !activating.contains(run) {
+                waiting.insert(run.clone(), now);
+            }
             return None;
         }
+        if !activating.insert(run.clone()) {
+            return None;
+        }
+        waiting.remove(run);
         Some(Self {
             inner: inner.clone(),
             run: run.clone(),

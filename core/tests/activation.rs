@@ -1043,6 +1043,47 @@ async fn children_that_are_slow_to_fail_rest_like_any_and_let_others_pass() {
     }
 }
 
+/// So has a child of another parent, whichever parent's tick comes first when the only place is
+/// free.
+#[tokio::test(start_paused = true)]
+async fn a_child_that_can_be_opened_goes_before_the_failing_ones_of_another_parent() {
+    for takes in [5_000, 5_050, 5_100, 5_200] {
+        for later in [10, 60, 110, 160, 210] {
+            let harness = Harness::new();
+            let workspaces = Shared {
+                failing: Duration::from_millis(takes),
+                ..Shared::over(&harness)
+            };
+            for run in ["p/0/a", "p/0/b"] {
+                for _ in 0..100 {
+                    workspaces.fail(run, passing("locked"));
+                }
+            }
+            let child = |key: &str| json!({"key": key, "controller": "thinker", "input": 0});
+            let locked = json!([child("a"), child("b")]);
+            let engine = family(&harness, &Thinker::default())
+                .watch_ms(250)
+                .controller("locked", controller(parent(locked)))
+                .controller("other", controller(parent(json!([child("c")]))))
+                .workspaces(Arc::new(workspaces.clone()))
+                .children(ChildSettings::default().with_engine_active(1))
+                .build()
+                .unwrap();
+            start_family(&engine, "p", "locked", 3).await;
+            tokio::time::sleep(Duration::from_millis(1_000 + later)).await;
+            start_family(&engine, "q", "other", 3).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let child = engine.result(&run_id("q/0/c"), None).await.unwrap();
+            assert_eq!(child.status, RunStatus::Completed, "{takes} {later}");
+            // Nothing is ahead of the failing ones any more: they are tried again.
+            let before = workspaces.log().len();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert!(workspaces.log().len() > before + 3, "{takes} {later}");
+            shut_down(&engine).await;
+        }
+    }
+}
+
 /// A child that is cancelled while it is opened is let go at the next renewal of its lease: its
 /// place is free for others, its workers are closed, and nobody holds a lease on it.
 #[tokio::test]
@@ -2297,6 +2338,8 @@ async fn a_cancel_that_meets_the_shutdown_ends_with_it() {
             async move { shut_down(&old).await }
         });
         tokio::time::sleep(MOMENT).await;
+        // It does not wait for the workspace.
+        assert_eq!(stopping.is_finished(), !active, "{run}");
         commits.open();
         if let Some(signalling) = signalling {
             let _ = signalling.await.unwrap();
