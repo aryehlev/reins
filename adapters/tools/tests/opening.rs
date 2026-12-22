@@ -138,29 +138,40 @@ fn names(dir: &Path) -> Vec<String> {
 /// Where a thread of a provider waits until the test lets it go on, or the test ends.
 #[derive(Clone, Default)]
 struct Stop {
-    /// Whether a thread is to wait, waits, and may go on.
-    state: Arc<(Mutex<(bool, bool, bool)>, Condvar)>,
+    state: Arc<(Mutex<Stopped>, Condvar)>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Stopped {
+    /// No thread is to wait, or none any more.
+    #[default]
+    No,
+    /// The next one that comes by is to wait.
+    Next,
+    /// One waits.
+    Now,
 }
 
 impl Stop {
     /// Stop the next thread that comes by.
     fn arm(&self) {
-        self.state.0.lock().unwrap().0 = true;
+        *self.state.0.lock().unwrap() = Stopped::Next;
     }
 
     fn pass(&self) {
         let (state, changed) = &*self.state;
         let mut state = state.lock().unwrap();
-        if std::mem::take(&mut state.0) {
-            state.1 = true;
-            while !state.2 {
+        if *state == Stopped::Next {
+            *state = Stopped::Now;
+            while *state == Stopped::Now {
                 state = changed.wait(state).unwrap();
             }
         }
     }
 
     async fn reached(&self) {
-        until("a thread comes by", || self.state.0.lock().unwrap().1).await;
+        let waits = || *self.state.0.lock().unwrap() == Stopped::Now;
+        until("a thread comes by", waits).await;
     }
 
     fn release(&self) -> impl Drop {
@@ -174,7 +185,7 @@ impl Stop {
     }
 
     fn go_on(&self) {
-        self.state.0.lock().unwrap().2 = true;
+        *self.state.0.lock().unwrap() = Stopped::No;
         self.state.1.notify_all();
     }
 
