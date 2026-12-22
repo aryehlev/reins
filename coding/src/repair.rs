@@ -50,10 +50,10 @@
 //! `max_history_bytes` the attempt ends, and a repair attempt then starts a fresh conversation
 //! from a recap: the task, the current diff (`workspace.diff`, when known) and the failing check
 //! output. The first message of a conversation (and a recap) takes at most half of
-//! `max_history_bytes` ([`opening_budget`]), so the model always has room to work, and repository
-//! text in it cannot open or close the message's tags ([`crate::chat::neutralize_tags`]). The
-//! state therefore stays bounded by about the history cap plus one turn: a reply
-//! larger than the cap by itself is cut (its text to `max_tool_result_bytes`, its calls not
+//! `max_history_bytes` ([`opening_budget`]), so the model always has room to work, and the
+//! context and repository text in it cannot open or close the message's tags
+//! ([`crate::chat::neutralize_tags`]). The state therefore stays bounded by about the history cap
+//! plus one turn: a reply larger than the cap by itself is cut (its text to `max_tool_result_bytes`, its calls not
 //! run, its `raw` not kept) and ends the attempt; a turn with more calls than fit stops
 //! dispatching at the cap; the summary, read and diff errors, check summaries
 //! ([`MAX_SUMMARY_BYTES`](crate::checks::MAX_SUMMARY_BYTES)) and denial causes
@@ -76,8 +76,8 @@ use serde_json::{json, Map, Value};
 
 use crate::chat::{
     assistant_message, bounded_error, chat_tool, escape_attribute, json_size, list_size,
-    neutralize_tags, parse_output, render_error, render_tool_output, render_value, text_block,
-    to_json, tool_result, truncate, user_message, ProposedCall, MESSAGE_TAGS,
+    neutralize_tags, parse_output, render_error, render_tool_output, render_value, task_text,
+    text_block, to_json, tool_result, truncate, user_message, ProposedCall, MESSAGE_TAGS,
 };
 use crate::checks::{Check, CheckResult, ResolvedCheck, Verify, CHECK_TOOL};
 use crate::options::{RepairOptions, Schema};
@@ -1095,19 +1095,11 @@ impl Step<'_> {
         self.model_call()
     }
 
-    fn task_text(&self) -> String {
-        let mut text = self.input.task.clone();
-        if let Some(context) = &self.input.context {
-            text.push_str(&format!("\n\n<context>\n{context}\n</context>"));
-        }
-        text
-    }
-
     /// The first message: the task, the files of `paths` and the checks with the failing
     /// baseline output, within [`opening_budget`] (each file and output cut to an equal share
     /// when they do not fit, the whole text as a last resort).
     fn first_message(&self) -> String {
-        let task = self.task_text();
+        let task = task_text(&self.input.task, self.input.context.as_deref());
         let failing: Vec<CheckResult> = self
             .st
             .baseline
@@ -1416,7 +1408,7 @@ impl Step<'_> {
     /// The first message of a fresh conversation: the task, the diff so far and the failing
     /// checks, within [`opening_budget`] like the first message of the run.
     fn recap(&self, diff: Option<String>) -> String {
-        let task = self.task_text();
+        let task = task_text(&self.input.task, self.input.context.as_deref());
         let budget = opening_budget(self.lp.options.max_history_bytes);
         let parts = usize::from(diff.is_some()) + self.st.failing.len();
         let fixed = task.len()

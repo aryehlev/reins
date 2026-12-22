@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -331,6 +333,108 @@ func TestAnAgentServesTheModelsOfItsFallbacks(t *testing.T) {
 		_, err := start(map[string]reins.ModelBinding{"critic": binding})
 		if !reins.IsCode(err, reins.CodeValidationFailed) || !strings.Contains(err.Error(), `two different served models are named "backup"`) {
 			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+// Two closures of one function literal are two models, although they share their code: an agent refuses them
+// under one name instead of serving only the first. One pointer in two bindings is one model.
+func TestTwoClosuresAreTwoModels(t *testing.T) {
+	needRuntime(t)
+	var saying []reins.ModelBinding
+	for _, text := range []string{"a", "b"} { // a loop: a function that returns a closure may be inlined, with its code
+		saying = append(saying, reins.ServedModel("mine", reins.ModelFunc(func(context.Context, reins.ModelCall, func(any)) (any, error) {
+			return reins.ChatOutput{Text: text, Stop: reins.StopEnd}, nil
+		})))
+	}
+	connect := func(coder, critic reins.ModelBinding) error {
+		agent := reins.New(reins.Config{
+			Runtime: reins.Options{Runtime: runtimePath, Logf: t.Logf, Stderr: testWriter{t}},
+			Model:   coder, Models: map[string]reins.ModelBinding{"critic": critic}, Loop: reins.BuiltinLoop("one-pass", nil),
+		})
+		defer agent.Close()
+		_, err := agent.Connect(timeout(t))
+		return err
+	}
+	err := connect(saying[0], saying[1])
+	if !reins.IsCode(err, reins.CodeValidationFailed) || !strings.Contains(err.Error(), "the value of one ServedModel call for all roles") {
+		t.Fatalf("two closures: %v", err)
+	}
+	pointer := &answers{}
+	for name, bindings := range map[string][2]reins.ModelBinding{
+		"one binding": {saying[0], saying[0]},
+		"one pointer": {reins.ServedModel("mine", pointer), reins.ServedModel("mine", pointer)},
+	} {
+		if err := connect(bindings[0], bindings[1]); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+// A fallback has no fallbacks of its own: the runtime refuses a binding that has some instead of a run that
+// never tries them.
+func TestAFallbackWithFallbacksIsRefused(t *testing.T) {
+	needRuntime(t)
+	second := reins.Replay("second")
+	second.Fallback = []reins.ModelTarget{reins.Replay("third").Target()}
+	first := reins.Replay("first")
+	first.Fallback = []reins.ModelTarget{second.Target()}
+	agent := reins.New(reins.Config{
+		Runtime: reins.Options{Runtime: runtimePath, Logf: t.Logf, Stderr: testWriter{t}},
+		Model:   first, Loop: reins.BuiltinLoop("one-pass", nil),
+	})
+	defer agent.Close()
+	_, err := agent.Start(timeout(t), reins.Task{Goal: "x"})
+	var failure *reins.Error
+	if !errors.As(err, &failure) || failure.Code != reins.CodeInvalidMessage ||
+		failure.Data["path"] != "/params/config/models/coder/fallback/0/fallback" {
+		t.Fatalf("Start: %v", err)
+	}
+}
+
+// Over HTTP an agent serves what its configuration needs under the worker name of the client. The error for a
+// client without one says so.
+func TestAnAgentNeedsAWorkerNameOverHTTP(t *testing.T) {
+	server := startHTTP(t, nil)
+	client, _ := connectHTTP(t, server, reins.HTTPOptions{})
+	agent := reins.New(reins.Config{
+		Client: client,
+		Model:  playing(),
+		Tools:  tools.Host(lintTool),
+		Loop:   reins.HostLoop("finisher", finisher),
+	})
+	_, err := agent.Start(timeout(t), reins.Task{Goal: "x"})
+	if !reins.IsCode(err, reins.CodeValidationFailed) || !strings.Contains(err.Error(), "HTTPOptions.Worker") ||
+		!strings.Contains(err.Error(), "[controller finisher model scripted tool lint]") || strings.Contains(err.Error(), "capability provide") {
+		t.Fatalf("Start: %v", err)
+	}
+}
+
+// The runtime may be on another system than this process: only a path that is relative by the rules of both
+// kinds of systems is taken from the current directory.
+func TestAWorkspaceTakesARelativeDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	here, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for root, want := range map[string]string{
+		"project":         filepath.Join(here, "project"),
+		"path/to/project": filepath.Join(here, "path", "to", "project"),
+		"../project":      filepath.Join(filepath.Dir(here), "project"),
+		".":               here,
+		"/srv/project":    "/srv/project",
+		`C:\project`:      `C:\project`,
+		"c:/project":      "c:/project",
+		`\\server\share`:  `\\server\share`,
+		`\\?\C:\project`:  `\\?\C:\project`,
+		"C:project":       "C:project", // the runtime refuses this and the next two
+		`\project`:        `\project`,
+		"":                "",
+	} {
+		disposable, local := reins.Disposable(root, reins.EffectFSRead), reins.Local(root)
+		if disposable.Root != want || disposable.Kind != "disposable" || local.Root != want || local.Kind != "local" {
+			t.Errorf("%q: %+v %+v, want %q", root, disposable, local, want)
 		}
 	}
 }

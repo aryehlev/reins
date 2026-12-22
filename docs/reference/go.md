@@ -114,7 +114,12 @@ These functions make the common bindings:
 | `reins.Replay(name)` | a recording named in the runtime's settings (`models.replay`; [recording and replay](models.md#recording-and-replay)) |
 
 A fallback can be a model that your program serves too: `reins.ServedModel(name, model).Target()` makes the entry of
-`Fallback`, and an `Agent` serves it as well.
+`Fallback`, and an `Agent` serves it as well. A fallback has no fallbacks of its own: the target of a binding that has
+some is refused with `invalid_message`.
+
+To use one `reins.ModelFunc` for several roles, or for a role and a fallback, call `ServedModel` once and use its value
+for each. Go cannot tell whether two functions are the same, so an `Agent` refuses two bindings of one name with
+`validation_failed`, unless both hold the same pointer.
 
 A key is never part of a configuration, an event or a result. The runtime's adapters read it from the runtime's
 environment, which is your program's environment unless `Options.Env` replaces it. The runtime decides which variable
@@ -174,7 +179,9 @@ A `Task` has a `Goal`, which becomes the member `task` of the controller's input
 nil or an object). Without a goal, `Input` is the controller's input as it is.
 
 `reins.Disposable(directory, effects...)` gives the run a private copy of a directory,
-`reins.Local(directory, effects...)` the directory itself. The effects are what tools may do there.
+`reins.Local(directory, effects...)` the directory itself. The effects are what tools may do there. A relative directory
+is taken from your program's current directory. The runtime may be on another system, so a path that is absolute on
+POSIX or on Windows (`/srv/app`, `C:\app`, `\\server\app`) stays as it is. `C:app` and `\app` are refused.
 
 | Method of `*reins.Client` | What it does |
 |---|---|
@@ -397,8 +404,9 @@ A `*Run` has `ID` and the operations of the client for its run: `Events`, `Subsc
 
 **An agent with your own client.** The store belongs to the runtime process, so `Store` together with `Client` is
 refused. What the agent needs and the connection does not serve yet, the agent adds with
-[`client.Update`](#changing-what-a-connection-serves). It refuses the client when that is not possible, and when a
-served controller would get [capabilities](#capabilities) that it does not handle.
+[`client.Update`](#changing-what-a-connection-serves). It refuses the client when that is not possible, such as an HTTP
+client without a [worker name](#serving-handlers-over-http), and when a served controller would get
+[capabilities](#capabilities) that it does not handle.
 
 Parts that do not fit together fail with a `*reins.Error` of the code `validation_failed`, before a run starts.
 

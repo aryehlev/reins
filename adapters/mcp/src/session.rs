@@ -72,12 +72,15 @@ pub(crate) fn client_capabilities(config: &ServerConfig) -> Value {
     Value::Object(capabilities)
 }
 
-/// Why a handshake failed.
+/// [`Failure::Ended`] during `server/discover`: some legacy servers exit on a request before
+/// `initialize`.
+pub(crate) const PROBE: &str = "the version probe";
+
+/// Why a handshake or a listing failed.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// The connection ended during the `server/discover` probe: some legacy servers exit on a
-    /// request before `initialize`.
-    EndedDuringProbe(Ended),
+    /// The connection ended: how, and during what.
+    Ended(Ended, &'static str),
     /// Anything else.
     Failed(String),
 }
@@ -139,20 +142,22 @@ enum Answer {
     Failed(String, Option<u16>),
 }
 
-async fn ask(link: &Link, method: &str, params: Map<String, Value>) -> Result<Answer, Ended> {
-    let call = link.call(method, params, None, Extras::default())?;
+async fn ask(
+    link: &Link,
+    method: &'static str,
+    params: Map<String, Value>,
+) -> Result<Answer, Failure> {
+    let call = link
+        .call(method, params, None, Extras::default())
+        .map_err(|how| Failure::Ended(how, method))?;
     match call.reply.await {
         Ok(Reply::Result(result)) => Ok(Answer::Result(result)),
         Ok(Reply::Error(error)) => Ok(Answer::Error(error)),
         Ok(Reply::Malformed(reason)) => Ok(Answer::Malformed(reason)),
         Ok(Reply::Http(failure)) => Ok(Answer::Failed(failure.message, failure.status)),
-        Ok(Reply::Gone(ended)) => Err(ended),
-        Err(_) => Err(Ended::Exited),
+        Ok(Reply::Gone(how)) => Err(Failure::Ended(how, method)),
+        Err(_) => Err(Failure::Ended(Ended::Exited, method)),
     }
-}
-
-fn ended(label: &str, during: &str, how: &Ended) -> String {
-    format!("{} during {during}", how.describe(label))
 }
 
 /// Find out the server's era and open a session. With `legacy`, skip the probe.
@@ -173,7 +178,7 @@ pub(crate) async fn open(
         );
         let call = link
             .call("server/discover", params, None, Extras::default())
-            .map_err(Failure::EndedDuringProbe)?;
+            .map_err(|how| Failure::Ended(how, PROBE))?;
         let id = call.id;
         let legacy_because = match tokio::time::timeout(probe, call.reply).await {
             // No answer: a legacy server that ignores requests before `initialize`. The probe
@@ -214,23 +219,21 @@ pub(crate) async fn open(
             }
             Ok(Ok(Reply::Http(failure))) => {
                 return Err(Failure::Failed(format!(
-                    "{label} {} during the version probe",
+                    "{label} {} during {PROBE}",
                     failure.message
                 )))
             }
             Ok(Ok(Reply::Gone(Ended::Dropped))) => {
                 "the response stream ended without a response".to_owned()
             }
-            Ok(Ok(Reply::Gone(how))) => return Err(Failure::EndedDuringProbe(how)),
-            Ok(Err(_)) => return Err(Failure::EndedDuringProbe(Ended::Exited)),
+            Ok(Ok(Reply::Gone(how))) => return Err(Failure::Ended(how, PROBE)),
+            Ok(Err(_)) => return Err(Failure::Ended(Ended::Exited, PROBE)),
         };
         say(&format!(
             "the version probe server/discover failed ({legacy_because}): a legacy server; sending initialize"
         ));
     }
-    initialize(link, label, config.roots, capabilities)
-        .await
-        .map_err(Failure::from)
+    initialize(link, label, config.roots, capabilities).await
 }
 
 fn discovered(result: Value, label: &str, client: Value) -> Result<Session, String> {
@@ -309,7 +312,7 @@ async fn initialize(
     label: &str,
     roots: bool,
     client: Value,
-) -> Result<Session, String> {
+) -> Result<Session, Failure> {
     // A legacy server may ping the client once it received `initialize`.
     link.begin_legacy(roots);
     let capabilities = if roots {
@@ -325,29 +328,31 @@ async fn initialize(
     let Value::Object(params) = params else {
         unreachable!("a JSON object literal");
     };
-    let result = match ask(link, "initialize", params).await {
-        Ok(Answer::Result(result)) => result,
-        Ok(Answer::Error(error)) => {
+    let result = match ask(link, "initialize", params).await? {
+        Answer::Result(result) => result,
+        Answer::Error(error) => {
             return Err(format!(
                 "{label} refused initialize: error {}: {}",
                 error.code, error.message
-            ))
+            ).into())
         }
-        Ok(Answer::Malformed(reason)) => {
+        Answer::Malformed(reason) => {
             return Err(format!(
                 "{label} answered initialize with a malformed response: {reason}"
-            ))
+            ).into())
         }
-        Ok(Answer::Failed(message, Some(404 | 405))) if link.is_http() => {
+        Answer::Failed(message, Some(404 | 405)) if link.is_http() => {
             return Err(format!(
                 "{label} {message} to initialize too: it is not a Streamable HTTP endpoint (the HTTP+SSE transport of 2024-11-05 is not supported; use stdio or Streamable HTTP)"
-            ))
+            ).into())
         }
-        Ok(Answer::Failed(message, _)) => return Err(format!("{label} {message} to initialize")),
-        Err(how) => return Err(ended(label, "initialize", &how)),
+        Answer::Failed(message, _) => return Err(format!("{label} {message} to initialize").into()),
     };
-    let malformed =
-        |reason: &str| format!("{label} answered initialize with a malformed result: {reason}");
+    let malformed = |reason: &str| {
+        Failure::Failed(format!(
+            "{label} answered initialize with a malformed result: {reason}"
+        ))
+    };
     let Value::Object(mut result) = result else {
         return Err(malformed("it is not an object"));
     };
@@ -358,12 +363,12 @@ async fn initialize(
         return Err(format!(
             "{label} answered initialize with the MCP version {version}, which this client does not speak (it speaks {PROTOCOL_VERSION}, {})",
             LEGACY_VERSIONS.join(", ")
-        ));
+        ).into());
     }
     if version == "2024-11-05" && link.is_http() {
         return Err(format!(
             "{label} answered initialize with MCP 2024-11-05: the HTTP+SSE transport of 2024-11-05 is not supported; use stdio or Streamable HTTP"
-        ));
+        ).into());
     }
     let version = version.to_owned();
     let capabilities = match result.remove("capabilities") {
@@ -412,7 +417,7 @@ pub(crate) async fn list_tools(
     link: &Link,
     session: &Session,
     label: &str,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, Failure> {
     if !session.has_tools() {
         return Ok(Vec::new());
     }
@@ -425,26 +430,30 @@ pub(crate) async fn list_tools(
         if let Some(cursor) = &cursor {
             params.insert("cursor".to_owned(), Value::String(cursor.clone()));
         }
-        let result = match ask(link, "tools/list", session.params(params)).await {
-            Ok(Answer::Result(result)) => result,
-            Ok(Answer::Error(error)) => {
+        let result = match ask(link, "tools/list", session.params(params)).await? {
+            Answer::Result(result) => result,
+            Answer::Error(error) => {
                 return Err(format!(
                     "{label} refused tools/list: error {}: {}",
                     error.code, error.message
-                ))
+                )
+                .into())
             }
-            Ok(Answer::Malformed(reason)) => {
+            Answer::Malformed(reason) => {
                 return Err(format!(
                     "{label} answered tools/list with a malformed response: {reason}"
-                ))
+                )
+                .into())
             }
-            Ok(Answer::Failed(message, _)) => {
-                return Err(format!("{label} {message} to tools/list"))
+            Answer::Failed(message, _) => {
+                return Err(format!("{label} {message} to tools/list").into())
             }
-            Err(how) => return Err(ended(label, "tools/list", &how)),
         };
-        let malformed =
-            |reason: &str| format!("{label} answered tools/list with a malformed result: {reason}");
+        let malformed = |reason: &str| {
+            Failure::Failed(format!(
+                "{label} answered tools/list with a malformed result: {reason}"
+            ))
+        };
         let Value::Object(mut result) = result else {
             return Err(malformed("it is not an object"));
         };
@@ -462,14 +471,14 @@ pub(crate) async fn list_tools(
                 if tools.len() + page.len() > MAX_TOOLS {
                     return Err(format!(
                         "{label} lists more than {MAX_TOOLS} tools, which is more than this client accepts"
-                    ));
+                    ).into());
                 }
                 for tool in &page {
                     bytes += serialized_len(tool);
                     if bytes > MAX_LISTING_BYTES {
                         return Err(format!(
                             "{label} lists tools of more than {MAX_LISTING_BYTES} bytes in all, which is more than this client accepts"
-                        ));
+                        ).into());
                     }
                 }
                 tools.extend(page);
@@ -488,7 +497,5 @@ pub(crate) async fn list_tools(
             Some(_) => return Err(malformed("nextCursor is not a string")),
         }
     }
-    Err(format!(
-        "{label} lists tools on more than {MAX_PAGES} pages"
-    ))
+    Err(format!("{label} lists tools on more than {MAX_PAGES} pages").into())
 }

@@ -7,7 +7,7 @@
 //!   `options`), `signal` and `resolve` (`invalid_message`, `data.reason` `too_deep`), a decision
 //!   (`controller_failed` with that `invalid_message` as `data.cause`), and the reply of a tool or
 //!   a model adapter (`validation_failed`, stage `output`, `data.reason` `too_deep`; for the `data`
-//!   of an error reply, `tool_failed` or `model_failed`).
+//!   of an error reply, a context builder's included, `tool_failed` or `model_failed`).
 //! * **Results** (sections 5.3, 5.4 and 8.10; H6). [`ResultLimits`] bounds each evidence item, the
 //!   evidence bound to one revision, the file list of a [`DiffRef`](reins_protocol::common::DiffRef)
 //!   and the whole result of a run, so that a `result` reply, the `run.completed` event and every
@@ -256,10 +256,10 @@ pub(crate) fn response_too_deep(response: &ResolveResponse) -> Option<ErrorObjec
 }
 
 /// A decision (section 6.5): `state` within [`MAX_STATE_DEPTH`], action arguments, `output`,
-/// the `schema` of an `input` action, the `data` of a `fail` error and of `emit` items within
-/// [`MAX_VALUE_DEPTH`]. The error is
-/// the `invalid_message` that becomes `data.cause` of `controller_failed`, with `data.path` a
-/// pointer into the decide reply.
+/// the `schema` of an `input` action, the `input` of each child of a `spawn`, the `data` of a
+/// `fail` error and of `emit` items within [`MAX_VALUE_DEPTH`]. The error is the
+/// `invalid_message` that becomes `data.cause` of `controller_failed`, with `data.path` a pointer
+/// into the decide reply.
 pub(crate) fn decision_too_deep(decision: &Decision) -> Option<ErrorObject> {
     if let Some(path) = deep_map_at("/state", &decision.state, MAX_STATE_DEPTH) {
         return Some(errors::too_deep(&path, MAX_STATE_DEPTH));
@@ -283,6 +283,13 @@ pub(crate) fn decision_too_deep(decision: &Decision) -> Option<ErrorObject> {
             schema: Some(schema),
             ..
         } => deep_at("/action/schema", schema.as_value(), limit),
+        Action::Spawn { children } => children.iter().enumerate().find_map(|(index, child)| {
+            deep_at(
+                &format!("/action/children/{index}/input"),
+                &child.input,
+                limit,
+            )
+        }),
         _ => None,
     };
     let found = found.or_else(|| {
@@ -337,10 +344,10 @@ pub(crate) fn output_too_deep(
     Some(too_deep_output(what, &path, limit))
 }
 
-/// The error a tool or a model adapter returned, when its `data` nests too deeply (section 12,
-/// rule 8): `code` (`tool_failed` or `model_failed`) with `data.cause` the error without its
-/// `data`, `data.reason` `too_deep`, `data.limit` and `data.path` (into the error). `None` when
-/// the error is within the limit.
+/// The error a tool, a model adapter or a context builder returned, when its `data` nests too
+/// deeply (section 12, rule 8): `code` (`tool_failed` or `model_failed`) with `data.cause` the
+/// error without its `data`, `data.reason` `too_deep`, `data.limit` and `data.path` (into the
+/// error). `None` when the error is within the limit.
 pub(crate) fn error_too_deep(error: &ErrorObject, code: ErrorCode) -> Option<ErrorObject> {
     let path = deep_map_at("/data", error.data.as_ref()?, MAX_VALUE_DEPTH)?;
     Some(

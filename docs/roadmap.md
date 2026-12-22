@@ -179,7 +179,7 @@ the tests run on Windows and macOS in CI ([`docs/releasing.md`](releasing.md), s
   (plan section 4) are not started.
 * **Optional learning.** Observers receive redacted events and remote export is opt-in (protocol sections 10.13
   and 12); since phase 4 a host or a worker can serve an observer (section 7.9, P8). There is no learning
-  component.
+  component in the packages; [`examples/learner`](../examples/learner/README.md) shows one that is built on them.
 
 ## 3. Before a release: steps only the owner can take
 

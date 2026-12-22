@@ -248,6 +248,48 @@ async fn a_worker_that_ignores_cancel_and_its_input_ending_is_killed_in_time() {
     host.assert_clean();
 }
 
+/// Close the input of a runtime whose six workers ignore the end of theirs, with the default
+/// `workers.stop_ms` of 2 s: one after another they would take 12 s.
+async fn six_workers_that_do_not_stop(runs: usize, workers_of_a_run: usize) {
+    assert_eq!(runs * workers_of_a_run, 6);
+    let (_dir, log) = scratch();
+    let host = Host::start();
+    hello_as_driver(&host).await;
+    for run in 0..runs {
+        let workers: serde_json::Map<String, Value> = (0..workers_of_a_run)
+            .map(|index| (format!("w{index}"), worker(&log, true)))
+            .collect();
+        let extra = json!({"workers": workers});
+        let params = driven(&format!("r{run}"), json!(null), &[], extra);
+        host.ok("start", params).await;
+        assert_eq!(host.next_request().await["op"], "decide");
+    }
+    let pids: std::collections::BTreeSet<u64> =
+        worker_log(&log).into_iter().map(|(pid, _)| pid).collect();
+    assert_eq!(pids.len(), 6);
+    let closed = std::time::Instant::now();
+    host.close().await;
+    let took = closed.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    #[cfg(target_os = "linux")]
+    for pid in pids {
+        ends(pid, "a worker of a runtime that has stopped").await;
+    }
+    host.assert_clean();
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn the_workers_of_one_run_are_stopped_at_the_same_time() {
+    six_workers_that_do_not_stop(1, 6).await;
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn the_workers_of_all_runs_are_stopped_at_the_same_time() {
+    six_workers_that_do_not_stop(6, 1).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_stopped_or_crashed_worker_leaves_no_process_of_its_own_behind() {

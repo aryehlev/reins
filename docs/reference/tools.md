@@ -500,7 +500,22 @@ They run the `git` program in the workspace, for at most 120 seconds, and only r
 - In a copy, only its own `.git` counts. The git tools never show a repository above the state directory. A command
   that runs `git` in a copy without git data still finds it.
 - A `local` workspace may be a subdirectory of a repository: `git` finds it in the directories above. The tools then
-  show the whole repository, and the paths of `git.status` and `git.show` start at its top directory.
+  [keep to the workspace](#a-workspace-inside-of-a-repository).
+
+#### A workspace inside of a repository
+
+The git tools keep the limit of the file tools. Paths are relative to the workspace, in arguments and in results, and
+nothing outside of it is shown:
+
+- `git.status` and `git.diff` leave out what lies elsewhere. A file moved in from there shows as a new one.
+- `git.log` lists the commits that change the workspace.
+- `git.show` shows the message of any commit, with the part of its patch that is in the workspace.
+- `revision` must name a commit, as in `HEAD~2`, a branch, a tag, or for `git.diff` a range. A file or a tree
+  (`HEAD:x`, `HEAD^{tree}`, or its object ID) fails with `validation_failed`. Name files with `path` and `paths`.
+
+The names of branches and the messages of commits belong to the repository and stay visible. A workspace at the top of
+a repository, of a linked worktree or of a submodule, or one that holds a bare repository, shows all of it. A
+workspace outside of the work tree of its repository, such as a directory in `.git`, fails with `tool_failed`.
 
 ### `exec.run`
 

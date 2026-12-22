@@ -25,7 +25,7 @@ import pytest
 from reins import aio
 
 from conftest import ROOT, run, runtime_path
-from conformance_runner import RawConnection, known_failure, run_scenario
+from conformance_runner import Host, RawConnection, known_failure, run_scenario
 
 RUNNER = "python"
 CONFORMANCE = ROOT / "conformance"
@@ -131,7 +131,9 @@ async def _play_all(runtime: str) -> dict[tuple[str, str], dict[str, Any]]:
             verdicts[(doc["name"], transport)] = verdict
 
     by_name = {doc["name"]: doc for doc in SCENARIOS}
-    await asyncio.gather(*(one(by_name[name], transport) for name, transport in PAIRS))
+    # Those that wait for a lease to be renewed or to expire first: at the end they would hold the suite up alone.
+    ordered = sorted(PAIRS, key=lambda pair: "http_lease_ms" not in by_name[pair[0]].get("runtime", {}))
+    await asyncio.gather(*(one(by_name[name], transport) for name, transport in ordered))
     return verdicts
 
 
@@ -153,6 +155,24 @@ def test_scenario(verdicts: dict[tuple[str, str], dict[str, Any]], name: str, tr
     print(f"{name}/{transport}: {verdict['outcome']} in {verdict['seconds']}s")
     if verdict["outcome"] in ("failed", "unexpected_pass"):
         pytest.fail(f"{name}/{transport}: {verdict['outcome']}: {verdict.get('detail', '')}")
+
+
+def test_a_runner_that_stands_still_is_not_called_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a loaded machine a runner stands still for a while. Over HTTP a call whose lease expires meanwhile is
+    offered again, and the counts of the scenarios would take that for a fault (conformance/README.md, "Leases")."""
+    invoked = Host.invoked
+    stalls = [1.5]
+
+    def stall(self: Host, kind: str, name: str, request: Any) -> int:
+        if stalls:
+            time.sleep(stalls.pop())  # it stops the event loop, and so the renewals too
+        return invoked(self, kind, name, request)
+
+    monkeypatch.setattr(Host, "invoked", stall)
+    path = CONFORMANCE / "scenarios" / "controller-decide-no-deadline.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert run(run_scenario(doc, runtime_path(), http=True)) is None
+    assert not stalls
 
 
 def test_a_send_the_runtime_stopped_reading_is_not_a_failure(tmp_path: Path) -> None:

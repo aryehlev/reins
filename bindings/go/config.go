@@ -3,6 +3,7 @@ package reins
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -134,8 +135,24 @@ type ModelTarget struct {
 	Options  map[string]any `json:"options,omitempty"`
 
 	// served is the implementation an Agent registers on its connection (ServedModel).
-	served Model
+	served *servedModel
+	// fallback are those of the binding that Target was called on. A target has none: they are written
+	// so that the runtime refuses them.
+	fallback []ModelTarget
 }
+
+// MarshalJSON writes the target.
+func (t ModelTarget) MarshalJSON() ([]byte, error) {
+	type plain ModelTarget
+	return json.Marshal(struct {
+		plain
+		Fallback []ModelTarget `json:"fallback,omitempty"`
+	}{plain(t), t.fallback})
+}
+
+// servedModel is the implementation of one ServedModel call. The copies of its binding share it, which
+// tells that they are one model: Go cannot compare functions.
+type servedModel struct{ model Model }
 
 // ModelBinding binds a model role to a provider: built into the runtime ("anthropic",
 // "openai", a replay provider of its settings), or served by this host (Options.Models) or a
@@ -150,19 +167,22 @@ type ModelBinding struct {
 	Fallback []ModelTarget `json:"fallback,omitempty"`
 
 	// served is the implementation an Agent registers on its connection (ServedModel).
-	served Model
+	served *servedModel
 }
 
-// Target is the binding as a fallback of another one, without its own fallbacks. The target of a
-// ServedModel keeps the implementation, so that an Agent serves it.
+// Target is the binding as a fallback of another one. The target of a ServedModel keeps the
+// implementation, so that an Agent serves it. A fallback has no fallbacks of its own: a run with the
+// target of a binding that has some is refused with invalid_message.
 func (b ModelBinding) Target() ModelTarget {
-	return ModelTarget{Provider: b.Provider, Model: b.Model, Options: b.Options, served: b.served}
+	return ModelTarget{Provider: b.Provider, Model: b.Model, Options: b.Options, served: b.served, fallback: slices.Clone(b.Fallback)}
 }
 
 // ServedModel binds a role to a model this host serves under the provider name, with its
-// implementation: an Agent registers it on the connection it opens (Options.Models).
+// implementation: an Agent registers it on the connection it opens (Options.Models). To use one
+// ModelFunc for several roles, or as a fallback too, make one binding and use it for each: two
+// bindings with functions are two models, and an Agent refuses two models of one name.
 func ServedModel(provider string, model Model) ModelBinding {
-	return ModelBinding{Provider: provider, served: model}
+	return ModelBinding{Provider: provider, served: &servedModel{model}}
 }
 
 // Anthropic binds a role to the runtime's built-in Anthropic adapter. The adapter reads its

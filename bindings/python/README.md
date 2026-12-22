@@ -70,16 +70,19 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
         result = await run.result()
         print("result: ", result.status)
         if result.status == reins.Status.COMPLETED:
-            diff = await run.verified_diff(result.diffs[0])
-            diff.apply_to(project)            # only now does your project change
+            for change in result.diffs:       # empty when nothing had to change
+                diff = await run.verified_diff(change)
+                diff.apply_to(project)        # only now does your project change
         else:
             print("reason: ", result.error)
 ```
 
 The *loop* decides each next step, the *policy* says which tool calls may run, and `grants` lists the kinds of side
 effect a run may have at all.
-Try it on your own project with `asyncio.run(fix_tests("path/to/project", reins.anthropic("MODEL")))`. In a Python
-project that has a `pyproject.toml`, for example, require `python.test` instead, which runs `pytest`. The
+
+Try it on your own project with `asyncio.run(fix_tests("path/to/project", reins.anthropic("MODEL")))`. Only a Rust
+project has the check `cargo.test`; without it the run fails with "blocked: the check cargo.test cannot run". In a
+project with a `pyproject.toml`, for example, require `python.test` instead, which runs `pytest`. The
 [list of checks](https://github.com/aryehlev/reins/blob/main/docs/reference/tools.md#checks) has the other languages,
 and the files by which a check is found.
 
@@ -140,7 +143,8 @@ async def follow(run: reins.Run, after: int = 0) -> reins.RunResult:
 ```
 
 - **Reconnect:** `follow(run, seq)` goes on after event `seq`. `await agent.run(run_id)` finds a run by its `run.id`.
-  From 0 you see every request again, and answering one twice is refused with `already_resolved`.
+  From 0 you see every request again. A request takes one answer: the same one again is refused with
+  `already_resolved`, another one with `request_not_pending`.
 - **Stop:** `await run.cancel(reason="The user pressed stop.")`. Cancelling an `await` stops the waiting, not the run.
 - **Send a message:** `await run.signal({"note": "Keep the public API."})` reaches only a loop that reads messages.
   The built-in loops and the script loops below refuse it with `unsupported_capability`.

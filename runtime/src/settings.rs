@@ -1290,7 +1290,8 @@ pub enum TokenSource {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CorsSettings {
-    /// The origins (`https://console.example`), compared exactly.
+    /// The origins as a browser sends them (`https://console.example`: lower case, no default
+    /// port, no path), compared exactly.
     pub origins: Vec<String>,
 }
 
@@ -1486,16 +1487,24 @@ impl HttpSettings {
                 return Err("http.cors.origins: no origin".to_owned());
             }
             for origin in &cors.origins {
-                let valid = (origin.starts_with("http://") || origin.starts_with("https://"))
-                    && !origin.ends_with('/')
-                    && origin.is_ascii()
-                    && !origin
-                        .bytes()
-                        .any(|byte| byte.is_ascii_control() || byte == b' ');
-                if !valid {
-                    return Err(format!(
-                        "http.cors.origins: {origin:?} is not an origin such as https://console.example"
-                    ));
+                // As a browser sends it: lower case, no default port, no path. Another spelling
+                // would never equal an `Origin` header.
+                let sent = reins_models::reqwest::Url::parse(origin)
+                    .ok()
+                    .filter(|url| matches!(url.scheme(), "http" | "https"))
+                    .map(|url| url.origin().ascii_serialization());
+                match sent {
+                    Some(sent) if sent == *origin => {}
+                    Some(sent) => {
+                        return Err(format!(
+                            "http.cors.origins: {origin:?} never matches; a browser sends {sent:?}"
+                        ))
+                    }
+                    None => {
+                        return Err(format!(
+                            "http.cors.origins: {origin:?} is not an origin such as https://console.example"
+                        ))
+                    }
                 }
             }
         }
@@ -1551,7 +1560,8 @@ pub struct ToolSettings {
     /// `profiles`, `isolation`, `timeout_ms`. Absent: detection from marker files.
     #[serde(default)]
     pub checks: Option<Value>,
-    /// The commands `exec.run` may run. Empty (the default): there is no `exec.run`.
+    /// The commands `exec.run` may run, each with a program. Empty (the default): there is no
+    /// `exec.run`.
     #[serde(default)]
     pub exec: Vec<ExecRule>,
     /// The resource limits of the commands the built-in tools run (`exec.run`, git, checks).
@@ -2225,7 +2235,12 @@ impl Settings {
             variable("models.allow_key_env", name)?;
         }
         for name in &self.workers.allow_env_from {
-            variable("workers.allow_env_from", name)?;
+            // `{"from": NAME}` of a run configuration takes no other names.
+            if name.parse::<EnvName>().is_err() {
+                return Err(format!(
+                    "workers.allow_env_from: {name:?} is not the name of an environment variable that a worker can be given"
+                ));
+            }
         }
         if self.lease_ms == Some(0) {
             return Err("lease_ms must be positive".to_owned());
@@ -2258,6 +2273,13 @@ impl Settings {
             .limits
             .limits_for("workers", Platform::current())?;
         self.tools.limits.limits_for("tools", Platform::current())?;
+        for (index, rule) in self.tools.exec.iter().enumerate() {
+            if rule.argv.first().is_none_or(String::is_empty) {
+                return Err(format!(
+                    "tools.exec.{index}.argv: names no program, so the entry allows nothing"
+                ));
+            }
+        }
         if let Some(checks) = &self.tools.checks {
             if !checks.is_object() {
                 return Err("tools.checks must be an object".to_owned());
@@ -2479,6 +2501,63 @@ mod tests {
             r#"{"mcp": {"timeout": 1}}"#,
         ] {
             assert!(Settings::from_json(text).is_err(), "{text}");
+        }
+    }
+
+    /// A rule that can never match would silently allow nothing: the message names the member.
+    #[test]
+    fn rules_that_can_never_match_are_refused() {
+        let origins = |origin: &str| {
+            serde_json::json!({"http": {
+                "principals": {"ops": {"tokens": [{"file": "/x"}], "host": true}},
+                "cors": {"origins": ["https://console.example", origin]}
+            }})
+            .to_string()
+        };
+        for (text, member) in [
+            (
+                r#"{"tools": {"exec": [{"argv": []}]}}"#.to_owned(),
+                "tools.exec.0.argv: ",
+            ),
+            (
+                r#"{"tools": {"exec": [{"argv": ["make"]}, {"argv": [], "extra_args": true}]}}"#
+                    .to_owned(),
+                "tools.exec.1.argv: ",
+            ),
+            (
+                r#"{"tools": {"exec": [{"argv": ["", "test"]}]}}"#.to_owned(),
+                "tools.exec.0.argv: ",
+            ),
+            // `{"from": NAME}` of a run configuration cannot say these.
+            (
+                r#"{"workers": {"allow_env_from": ["GOCACHE", "$HOME"]}}"#.to_owned(),
+                r#"workers.allow_env_from: "$HOME" "#,
+            ),
+            // A browser sends its origin in lower case, without the default port or a path.
+            (
+                origins("https://Console.example"),
+                r#"http.cors.origins: "https://Console.example" never matches; a browser sends "https://console.example""#,
+            ),
+            (
+                origins("https://console.example:443"),
+                r#"http.cors.origins: "https://console.example:443" "#,
+            ),
+            (
+                origins("https://console.example/app"),
+                r#"http.cors.origins: "https://console.example/app" "#,
+            ),
+            (origins("https://"), r#"http.cors.origins: "https://" "#),
+        ] {
+            let error = Settings::from_json(&text).expect_err(&text);
+            assert!(error.starts_with(member), "{text}: {error}");
+        }
+        for text in [
+            r#"{"tools": {"exec": []}, "workers": {"allow_env_from": ["_x1", "GOCACHE"]}}"#
+                .to_owned(),
+            origins("http://localhost:3000"),
+            origins("http://[::1]:8080"),
+        ] {
+            Settings::from_json(&text).unwrap_or_else(|error| panic!("{text}: {error}"));
         }
     }
 

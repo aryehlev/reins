@@ -1696,6 +1696,44 @@ async fn prices_from_options_and_unknown_models() {
     assert_eq!(output(&result.value).usage.cost_usd, Some(3.0));
 }
 
+/// `.price(..)` and the option `prices` dropped the price of long prompts, so that their cost, and
+/// what counted against a cost budget, was too low.
+#[tokio::test]
+async fn a_long_prompt_has_the_long_context_price_that_was_set() {
+    let answer = |prompt: u64| {
+        MockResponse::sse(stream(vec![
+            vec![start("my-custom-model", prompt)],
+            text_block(0, &["x"]),
+            end("end_turn", 0),
+        ]))
+    };
+    let server = MockServer::start(vec![
+        answer(200_000),
+        answer(400_000),
+        answer(200_000),
+        answer(400_000),
+    ])
+    .await;
+    let price = Price::new(3.0, 15.0).with_long_context(200_000, 6.0, 22.5);
+    let with_code = mock_provider(&server).0.price("my-custom-model", price);
+    let with_option = mock_provider(&server).0;
+    let options = json!({"prices": {"my-custom-model": {"input": 3, "output": 15,
+        "long_context": {"threshold_tokens": 200_000, "input": 6, "output": 22.5}}}});
+    for (provider, options) in [(with_code, None), (with_option, Some(options))] {
+        for expected in [0.6, 2.4] {
+            let mut call = call_with(hello(), Some("my-custom-model"), None);
+            if let Some(options) = &options {
+                call.options = Some(options.as_object().unwrap().clone());
+            }
+            let result = provider
+                .call(call, DeltaSink::discard(), CancelToken::new())
+                .await
+                .unwrap();
+            assert_eq!(output(&result.value).usage.cost_usd, Some(expected));
+        }
+    }
+}
+
 #[test]
 fn prepare_shows_the_request_without_sending() {
     let provider = AnthropicProvider::new()

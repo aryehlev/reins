@@ -378,13 +378,13 @@ same.
 
 ### Repository text
 
-Files, check output and diffs are data, but they stand between tags of the loop's own messages. Text in them that would
-open or close one of these tags (`context`, `file`, `check`, `diff`, `changes`, in upper or lower case) has its `<`
-written as `&lt;`. Other markup, such as HTML or `<files>`, is left alone. Paths and check names in attributes are
-escaped and stay on one line.
+Files, check output, diffs and the `context` of the input are data, but they stand between tags of the loop's own
+messages. Text in them that would open or close one of these tags (`context`, `file`, `check`, `diff`, `changes`, in
+upper or lower case) has its `<` written as `&lt;`. Other markup, such as HTML or `<files>`, is left alone. Paths and
+check names in attributes are escaped and stay on one line.
 
-`task` and `context` are your own words, and the model gets them unchanged. If you put text of a repository there, pass
-it through `chat::neutralize_tags(text, &chat::MESSAGE_TAGS)` first.
+`task` is your own instruction, and the model gets it unchanged. Put text of a repository or an issue in `context`
+instead.
 
 This keeps the parts of a message apart. It cannot keep a model from following instructions that it reads in a file:
 limit what the run may do with grants, the policy and the sandbox.

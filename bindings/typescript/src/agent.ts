@@ -423,6 +423,12 @@ export class Agent {
       if (missing.length > 0) {
         if (!client.canServe) {
           missing.sort();
+          // Over HTTP the capability is always in effect, and only a worker name is missing.
+          if (client.hasCapability("provide")) {
+            throw composition(
+              `reins: AgentConfig.client does not serve what the configuration needs (${missing.join(", ")}); an HTTP client serves it under a worker name: connect with the option worker of Client.connectHTTP, a name the token's principal may serve`,
+            );
+          }
           throw composition(
             `reins: AgentConfig.client does not serve what the configuration needs (${missing.join(", ")}) and cannot provide it (the host capability provide was not negotiated); serve it in the ClientOptions of Client.connect, or leave client unset so that the agent connects`,
           );

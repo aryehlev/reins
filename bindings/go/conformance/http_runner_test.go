@@ -74,6 +74,16 @@ func (r *runner) connectHTTP() (*reins.Client, error) {
 	})
 }
 
+// httpSettings is the settings' http object, without the principals, for the scenario's member
+// runtime. The runner sets no lease of its own (conformance/README.md, "Leases").
+func httpSettings(spec map[string]any) map[string]any {
+	settings := map[string]any{"heartbeat_ms": 1000}
+	if lease, ok := spec["http_lease_ms"]; ok {
+		settings["lease_ms"] = lease
+	}
+	return settings
+}
+
 // startServer starts the runtime with the runner's principals and the remote workers of the
 // scenario.
 func (r *runner) startServer() error {
@@ -99,9 +109,8 @@ func (r *runner) startServer() error {
 		Runtime:    r.runtime,
 		Dir:        dir,
 		Principals: principals,
-		// Short leases make a served handler learn of a cancellation within half a second.
-		HTTP: map[string]any{"lease_ms": r.leaseMS, "heartbeat_ms": 1000},
-		Args: r.args,
+		HTTP:       r.httpSettings,
+		Args:       r.args,
 	})
 	if err != nil {
 		return err

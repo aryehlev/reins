@@ -30,6 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reins_core::context::ContextBuilder;
@@ -51,6 +52,7 @@ use reins_protocol::config::{ControllerKind, RunConfig};
 use reins_protocol::host::ProvidedNames;
 use reins_protocol::ident::{Name, RunId};
 use reins_protocol::{ErrorCode, ErrorObject};
+use tokio::task::JoinSet;
 
 use crate::allow::Allowlist;
 use crate::lease::{Announcement, LeasedChannel, Remote};
@@ -256,14 +258,20 @@ impl RunWorker {
         }
     }
 
-    async fn stop(&self) {
+    /// Add stopping the worker to `stops`.
+    fn stop(&self, stops: &mut JoinSet<()>) {
         if let RunWorker::Process(handle) = self {
-            handle.stop().await;
+            let handle = handle.clone();
+            stops.spawn(async move { handle.stop().await });
         }
     }
 }
 
 type RunWorkers = BTreeMap<String, RunWorker>;
+
+/// What a shutdown gives workers and MCP servers beyond the time they have to exit by
+/// themselves: to be killed, and to pass on the rest of their standard error.
+const KILL_MARGIN: Duration = Duration::from_secs(2);
 
 /// What one `open` of a run started: its workers, the MCP servers its tools name, and the
 /// observers served to it.
@@ -298,15 +306,22 @@ impl Opened {
         self.stop().await;
     }
 
-    /// Stop the observers, the worker processes and the MCP servers of scope `run` at once.
+    /// Stop the observers at once, then the worker processes and the MCP servers of scope `run`,
+    /// all at the same time.
     async fn stop(&self) {
+        let mut stops = JoinSet::new();
+        self.begin_stop(&mut stops);
+        stops.join_all().await;
+    }
+
+    fn begin_stop(&self, stops: &mut JoinSet<()>) {
         for observer in self.observers() {
             observer.abort();
         }
         for worker in self.workers.values() {
-            worker.stop().await;
+            worker.stop(stops);
         }
-        self.mcp.stop().await;
+        self.mcp.begin_stop(stops);
     }
 }
 
@@ -803,8 +818,10 @@ impl Resolver {
         })
     }
 
-    /// Stop every worker and MCP server of every open run, wait for those a `close` is
-    /// stopping, then stop the MCP servers every run shares (the runtime is shutting down).
+    /// Stop every worker and MCP server at the same time (the runtime is shutting down): those of
+    /// every open run, those a `close` is stopping, which are waited for, and the MCP servers
+    /// every run shares. One limit holds for all of them, so that the shutdown takes no longer
+    /// with many than with one: what is left then is killed and no longer waited for.
     pub(crate) async fn stop_all(&self) {
         let mut opens: Vec<Arc<Opened>> = self
             .lock()
@@ -812,10 +829,20 @@ impl Resolver {
             .flat_map(|(_, opens)| opens.into_iter())
             .collect();
         opens.extend(self.closing().iter().cloned());
+        let mut stops = JoinSet::new();
         for opened in opens {
-            opened.stop().await;
+            opened.begin_stop(&mut stops);
         }
-        self.mcp.stop_all().await;
+        self.mcp.begin_stop(&mut stops);
+        let limit = Duration::from_millis(self.workers.stop_ms)
+            .max(self.mcp.stop_limit())
+            .saturating_add(KILL_MARGIN);
+        if tokio::time::timeout(limit, stops.join_all()).await.is_err() {
+            self.log.say(format_args!(
+                "some workers or MCP servers did not end within {} ms; they are killed",
+                limit.as_millis()
+            ));
+        }
     }
 
     /// [`Extensions::open`]: start the run's workers and its MCP servers and take what the host
@@ -919,9 +946,11 @@ impl Resolver {
     }
 
     async fn stop(workers: &RunWorkers) {
+        let mut stops = JoinSet::new();
         for worker in workers.values() {
-            worker.stop().await;
+            worker.stop(&mut stops);
         }
+        stops.join_all().await;
     }
 
     /// Remove the run's directory of workspace copies (`<state_dir>/workspaces/runs/<run>`)

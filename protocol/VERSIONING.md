@@ -296,7 +296,7 @@ Phase 1:
   on such a message being accepted. 1.4 turns an unpredictable later failure into a guaranteed floor plus a
   defined early refusal. **Borderline:** a deployment where a 101–124-level value used to get through (for
   example an in-process controller and a pipe host) now sees it refused. An error reply of a tool or model
-  adapter whose `data` is too deep becomes the code of a failed call of that adapter (`tool_failed` or
+  adapter, or of a context builder, whose `data` is too deep becomes the code of a failed call (`tool_failed` or
   `model_failed`, codes every controller handles), with the adapter's error, without the `data` that could not
   be delivered, as `data.cause`. A dropped `delta` changes nothing a peer relies on: deltas could always be
   merged or dropped (section 7.4).

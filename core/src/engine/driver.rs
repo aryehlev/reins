@@ -842,10 +842,7 @@ impl Inner {
                 .clone()
                 .unwrap_or_else(|| crate::ids::name("default"));
             let Some(builder) = active.ext.builders.get(builder_name.as_str()).cloned() else {
-                let error = errors::validation_failed(
-                    "config",
-                    format!("unknown context builder {builder_name}"),
-                );
+                let error = errors::unknown_context_builder(builder_name.as_str());
                 return self.model_failed(active, &phase, error, None, None).await;
             };
             let request = ContextRequest {
@@ -891,7 +888,9 @@ impl Inner {
                     call_args = context.args;
                 }
                 Raced::Done(Err(error)) => {
-                    return self.model_failed(active, &phase, error, None, None).await
+                    let error = super::bounds::error_too_deep(&error, ErrorCode::ModelFailed)
+                        .unwrap_or(error);
+                    return self.model_failed(active, &phase, error, None, None).await;
                 }
                 Raced::Deadline => {
                     let error = errors::deadline_exceeded("assembling the context", deadline.ms);

@@ -46,8 +46,9 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
         result = await run.result()
         print("result: ", result.status)
         if result.status == reins.Status.COMPLETED:
-            diff = await run.verified_diff(result.diffs[0])
-            diff.apply_to(project)            # only now does your project change
+            for change in result.diffs:       # empty when nothing had to change
+                diff = await run.verified_diff(change)
+                diff.apply_to(project)        # only now does your project change
         else:
             print("reason: ", result.error)
 

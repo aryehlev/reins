@@ -15,6 +15,8 @@ use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::store::Store;
 use reins_core::tool::Tool;
 use reins_mcp::Era;
+#[cfg(unix)]
+use reins_mcp::{McpOptions, McpServer};
 use reins_protocol::schema::CompiledSchema;
 use reins_protocol::ErrorCode;
 use serde_json::{json, Value};
@@ -50,7 +52,9 @@ async fn servers_that_crash_while_starting() {
     let fx = hostile(&["--legacy", "--crash-at", "initialize"]);
     let error = fx.server.start().await.unwrap_err();
     assert!(
-        error.message.contains("exited during initialize"),
+        error
+            .message
+            .contains("exited during initialize (exit status: 9); "),
         "{error}"
     );
     assert_eq!(fx.server.starts(), 1);
@@ -60,7 +64,9 @@ async fn servers_that_crash_while_starting() {
     let fx = hostile(&["--crash-at", "tools/list"]);
     let error = fx.server.start().await.unwrap_err();
     assert!(
-        error.message.contains("exited during tools/list"),
+        error
+            .message
+            .contains("exited during tools/list (exit status: 9); "),
         "{error}"
     );
 
@@ -86,6 +92,51 @@ async fn servers_that_crash_while_starting() {
     assert!(error.is_retryable());
     assert!(error.message.contains("tools/list"), "{}", error.message);
     fx.server.stop().await;
+}
+
+/// A wrong path or argument in a configuration makes the server exit at once. The error said only
+/// that it exited: not how, and not where its own message went.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_that_exits_while_starting_says_how_and_where_its_output_is() {
+    let start = |script: &str, options: McpOptions| {
+        let command = json!({"command": ["sh", "-c", script]});
+        let config = serde_json::from_value(command).unwrap();
+        let server = McpServer::new("t", config, options).unwrap();
+        async move { server.start().await.unwrap_err().message }
+    };
+    let fail = "echo 'no module s3cret' >&2; exit 3";
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    assert_eq!(
+        start(fail, options(&lines)).await,
+        "the MCP server t exited during initialize (exit status: 3); its standard error went to \
+         the diagnostics"
+    );
+    let said = "[the MCP server t] stderr: no module s3cret";
+    assert!(lines.lock().unwrap().iter().any(|line| line == said));
+    assert_eq!(
+        start(fail, McpOptions::default()).await,
+        "the MCP server t exited during initialize (exit status: 3); its standard error was \
+         discarded, because diagnostics are off"
+    );
+    for (script, how) in [
+        ("kill -KILL $$", "(signal: 9 (SIGKILL))"),
+        // It answers the version probe, and its closed input is noticed before it exits.
+        (
+            "read probe; exec <&-; echo '{\"jsonrpc\": \"2.0\", \"id\": 1, \"error\": {\"code\": \
+             -32601, \"message\": \"no\"}}'; i=0; while [ $i -lt 9999 ]; do i=$((i+1)); done; exit 4",
+            "(exit status: 4)",
+        ),
+    ] {
+        let message = start(script, McpOptions::default()).await;
+        assert!(
+            message.contains(&format!("exited during initialize {how}; ")),
+            "{message}"
+        );
+    }
+    // It closes its output and stays: how it ends after that is the client's doing.
+    let message = start("exec >&-; sleep 30", options(&lines)).await;
+    assert!(!message.contains("signal"), "{message}");
 }
 
 #[tokio::test]

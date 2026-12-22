@@ -345,6 +345,18 @@ pub fn escape_attribute(text: &str) -> String {
     escaped
 }
 
+/// The start of a first message: the host's `task` as it is, and its `context` in the tag of that
+/// name, with the message tags in it neutralized.
+pub(crate) fn task_text(task: &str, context: Option<&str>) -> String {
+    match context {
+        Some(context) => {
+            let context = neutralize_tags(context, &MESSAGE_TAGS);
+            format!("{task}\n\n<context>\n{context}\n</context>")
+        }
+        None => task.to_owned(),
+    }
+}
+
 /// Serialize a typed value of the protocol to JSON.
 pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)

@@ -394,7 +394,7 @@ packages themselves.
 
 It also packages and verifies `reins-bench` (9 files), which has `publish = false` and is never published;
 `bench/test_bench.py` checks what that package holds. The only warnings are `ignoring test ...` for tests that a package
-leaves out on purpose, because they read files of the repository: `fixtures`, `http`, `licence`, `plan_examples`, `platform_gates`, `release_page`. The packaged tests of the other crates
+leaves out on purpose, because they read files of the repository: `fixtures`, `http`, `licence`, `plan_examples`, `platform_gates`, `quickstart`, `readmes`, `release_page`. The packaged tests of the other crates
 also read files of the repository (fixtures, scenarios, workers of other languages); they run from the repository, not
 from an unpacked crate.
 

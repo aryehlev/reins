@@ -1,6 +1,7 @@
 //! A link to a server: a process over stdio, or an endpoint over Streamable HTTP. The session and
 //! the server code use one interface for both.
 
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -99,6 +100,15 @@ impl Link {
             Link::Stdio(connection) => connection.stop(grace).await,
             #[cfg(feature = "http")]
             Link::Http(link) => link.stop(grace).await,
+        }
+    }
+
+    /// How a stdio server exited; see [`Connection::exit_status`]. `None` over HTTP.
+    pub async fn exit_status(&self, within: Duration) -> Option<ExitStatus> {
+        match self {
+            Link::Stdio(connection) => connection.exit_status(within).await,
+            #[cfg(feature = "http")]
+            Link::Http(_) => None,
         }
     }
 

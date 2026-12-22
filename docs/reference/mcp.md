@@ -482,7 +482,16 @@ The codes below reach the controller as they are. `reason` is `data.reason`. An 
 | Another content type than JSON or an event stream, or a body that is not JSON | `tool_failed`, `data.cause` with the code `invalid_message` |
 | An argument that cannot be sent as a [header](#requests); nothing was sent | `validation_failed`, `data.stage` `input`, `data.path` |
 
-A failed `McpServer::start` returns a `StartError` with a message.
+A failed `McpServer::start` returns a `StartError` with a message. For a server that exits while it starts, as with a
+wrong path of a script in `command`, it says the exit status or the signal that ended it:
+
+```text
+the MCP server docs exited during initialize (exit status: 2); its standard error went to the diagnostics
+```
+
+The message never quotes the standard error, which may hold secrets. Read it in the diagnostic lines: they go to
+`McpOptions::diagnostics`, and the runtime writes them with `--log`. When nothing takes them, the message says that the
+standard error was discarded.
 
 ## Server processes
 

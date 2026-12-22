@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -354,14 +356,24 @@ class WorkspaceSpec(Record):
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
-def disposable(root: str, *grants: str) -> WorkspaceSpec:
-    """A disposable copy of the directory root, with the effects granted."""
-    return WorkspaceSpec(kind="disposable", root=str(root), grants=list(grants) or None)
+def _absolute(root: str) -> str:
+    """A relative path, against the current directory. The runtime may be on another system, so a path that is
+    absolute by the rules of POSIX or of Windows stays as it is. So does one with a drive or a leading backslash
+    that is not absolute (``C:x``, ``\\x``), and an empty one: the runtime refuses them, where a guess could mean
+    another directory."""
+    return root if re.match(r"[/\\]|[A-Za-z]:|\Z", root) else os.path.abspath(root)
 
 
-def local(root: str, *grants: str) -> WorkspaceSpec:
-    """The directory root itself, with the effects granted."""
-    return WorkspaceSpec(kind="local", root=str(root), grants=list(grants) or None)
+def disposable(root: str | os.PathLike[str], *grants: str) -> WorkspaceSpec:
+    """A disposable copy of the directory root, with the effects granted. A relative root is taken from the
+    current directory of this process."""
+    return WorkspaceSpec(kind="disposable", root=_absolute(os.fspath(root)), grants=list(grants) or None)
+
+
+def local(root: str | os.PathLike[str], *grants: str) -> WorkspaceSpec:
+    """The directory root itself, with the effects granted. A relative root is taken from the current directory
+    of this process."""
+    return WorkspaceSpec(kind="local", root=_absolute(os.fspath(root)), grants=list(grants) or None)
 
 
 @dataclass

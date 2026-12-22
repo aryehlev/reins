@@ -488,6 +488,40 @@ async fn a_runtime_that_stops_with_a_call_in_flight_leaves_no_process_behind() {
     }
 }
 
+/// Three servers that run on after their input was closed and ignore SIGTERM, with the default
+/// `mcp.stop_ms` of 2 s: one after another they would take 12 s.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn servers_that_do_not_stop_are_stopped_at_the_same_time() {
+    if !python() {
+        return;
+    }
+    for scope in ["runtime", "run"] {
+        let entry = || {
+            server(
+                "mcp_server.py",
+                &["--linger", "--ignore-term"],
+                json!({"effects": [], "scope": scope}),
+            )
+        };
+        let servers = json!({"a": entry(), "b": entry(), "c": entry()});
+        let settings = json!({"mcp": {"init_ms": 15000, "servers": servers}});
+        let host = Host::with(RuntimeOptions::new(
+            Settings::from_json(&settings.to_string()).unwrap(),
+        ));
+        host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+        let tools = ["mcp.a.pid", "mcp.b.pid", "mcp.c.pid"];
+        let config = json!({"tools": tools, "grants": [], "policy": {"default": "allow"}});
+        start(&host, "r1", config, None).await;
+        host.next_request().await;
+        let began = Instant::now();
+        host.close().await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(10), "scope {scope}: {took:?}");
+        host.assert_clean();
+    }
+}
+
 /// The variables the runtime passes to a server: the baseline of protocol section 9 and the
 /// server's `env`.
 const BASELINE: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];

@@ -406,7 +406,7 @@ fn check_origin(config: &RunConfig, origin: &Origin) -> Result<(), ErrorObject> 
             return Err(errors::validation_failed_at(
                 "config",
                 "/config/policy/kind",
-                "a host that uses HTTP serves no policy; use a static policy, whose defer rules become approval requests",
+                "a host that uses HTTP serves no policy; use a static policy, whose defer rules become approval requests, or a policy of kind worker, served by a remote worker",
             ));
         }
     }

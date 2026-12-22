@@ -41,8 +41,10 @@ async function fixTests(project: string, model: reins.ModelBinding): Promise<voi
     const result = await run.result();
     console.log("result: ", result.status);
     if (result.status === "completed") {
-      const diff = await run.verifiedDiff(result.diffs[0]!);
-      await diff.applyTo(project); // only now does your project change
+      for (const change of result.diffs) { // empty when nothing had to change
+        const diff = await run.verifiedDiff(change);
+        await diff.applyTo(project); // only now does your project change
+      }
     } else {
       console.log("reason: ", result.error);
     }

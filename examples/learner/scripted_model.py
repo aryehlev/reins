@@ -82,7 +82,7 @@ def improve(asked: dict) -> tuple[str, str, str]:
             return "knowledge.md", knowledge + KNOWLEDGE, "Say how slices treat bad bounds: models forget it."
         if not asked.get("failed"):
             return "knowledge.md", knowledge + STYLE, "Add the whole style guide."
-        return "knowledge.md", knowledge, "Leave it as it is: more rules cost tokens in every run."
+        return "knowledge.md", knowledge, "More rules cost tokens in every run."
     if ONE_ATTEMPT in loop:
         why = "Try up to three patches, and show the model why the last ones failed."
         return "harness.py", loop.replace(ONE_ATTEMPT, THREE_ATTEMPTS), why

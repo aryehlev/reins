@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -174,6 +173,11 @@ func loadScenarios(t testing.TB) []scenarioFile {
 func TestConformance(t *testing.T) {
 	runtimePath := locateRuntime(t)
 	scenarios := loadScenarios(t)
+	// Those that wait for a lease to be renewed or to expire first: at the end they would hold the
+	// suite up alone.
+	sort.SliceStable(scenarios, func(i, j int) bool {
+		return waitsForLease(scenarios[i].doc) && !waitsForLease(scenarios[j].doc)
+	})
 	var mu sync.Mutex
 	var verdicts []verdict
 	t.Cleanup(removeGobin)
@@ -223,6 +227,12 @@ func TestConformance(t *testing.T) {
 			})
 		}
 	}
+}
+
+// waitsForLease reports whether the scenario sets http_lease_ms.
+func waitsForLease(doc map[string]any) bool {
+	spec, _ := doc["runtime"].(map[string]any)
+	return spec["http_lease_ms"] != nil
 }
 
 // knownFailure reports whether the scenario is marked expected_failure for the runner.
@@ -413,8 +423,6 @@ type runner struct {
 	runtime string
 	tmp     string
 	args    []string
-	// leaseMS is the setting http.lease_ms, over HTTP.
-	leaseMS int64
 	host    *host
 	saved   vars
 
@@ -425,12 +433,14 @@ type runner struct {
 
 	// Over HTTP: the runtime serving the endpoint, the clients of the other principals, the
 	// subscriptions of background subscribe steps and the remote worker processes.
-	http       bool
-	remote     map[string]any
-	server     *httpruntime.Server
-	principals map[string]*reins.Client
-	background map[string]*collector
-	workers    []*remoteWorker
+	http   bool
+	remote map[string]any
+	// httpSettings is the settings' http object.
+	httpSettings map[string]any
+	server       *httpruntime.Server
+	principals   map[string]*reins.Client
+	background   map[string]*collector
+	workers      []*remoteWorker
 }
 
 func runScenario(doc map[string]any, runtimePath string, overHTTP bool) (err error) {
@@ -457,21 +467,15 @@ func runScenario(doc map[string]any, runtimePath string, overHTTP bool) (err err
 			return err
 		}
 	}
-	r := &runner{runtime: runtimePath, tmp: tmp, saved: vars{}, http: overHTTP, leaseMS: 1000,
+	r := &runner{runtime: runtimePath, tmp: tmp, saved: vars{}, http: overHTTP,
 		principals: map[string]*reins.Client{}, background: map[string]*collector{}}
 	r.remote, _ = doc["remote_workers"].(map[string]any)
-	if runtimeSpec, ok := doc["runtime"].(map[string]any); ok {
-		args, _ := runtimeSpec["args"].([]any)
-		for _, arg := range args {
-			r.args = append(r.args, arg.(string))
-		}
-		if value, ok := runtimeSpec["http_lease_ms"]; ok {
-			var err error
-			if r.leaseMS, err = strconv.ParseInt(fmt.Sprint(value), 10, 64); err != nil {
-				return err
-			}
-		}
+	runtimeSpec, _ := doc["runtime"].(map[string]any)
+	args, _ := runtimeSpec["args"].([]any)
+	for _, arg := range args {
+		r.args = append(r.args, arg.(string))
 	}
+	r.httpSettings = httpSettings(runtimeSpec)
 	hostSpec, _ := doc["host"].(map[string]any)
 	r.host = newHost(hostSpec)
 	defer func() {
@@ -1327,6 +1331,15 @@ func inputGone(err error) bool {
 	}
 	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
+}
+
+func TestARunnerSetsNoLeaseOfItsOwn(t *testing.T) {
+	if lease, set := httpSettings(nil)["lease_ms"]; set {
+		t.Errorf("a scenario without http_lease_ms has the lease %v, not the runtime's default", lease)
+	}
+	if lease := httpSettings(map[string]any{"http_lease_ms": 10000})["lease_ms"]; lease != 10000 {
+		t.Errorf("a scenario with http_lease_ms 10000 has the lease %v", lease)
+	}
 }
 
 func TestInputGoneOnABrokenPipe(t *testing.T) {

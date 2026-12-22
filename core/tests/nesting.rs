@@ -7,8 +7,10 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
+use reins_core::context::{AssembledContext, ContextBuilder, ContextRequest};
 use reins_core::controller::{DecideCall, Decision, FnController};
-use reins_core::engine::Engine;
+use reins_core::engine::{ChildSettings, Engine};
 use reins_core::model::{ScriptedProvider, ScriptedResponse};
 use reins_core::tool::{FnTool, ToolOutput};
 use reins_core::wire::{MessageKind, SchemaCheck, Tap};
@@ -431,6 +433,77 @@ async fn every_value_of_a_decision_is_checked_with_its_path() {
     harness.check.assert_clean();
 }
 
+/// The input of a child enters with the decision that spawns it: 100 levels reach the child and
+/// come back, a deeper input fails the decision, naming the child, and creates no run.
+#[tokio::test]
+async fn a_childs_input_is_checked_where_it_is_spawned() {
+    let harness = Harness::new();
+    let parent = FnController::new(|call: DecideCall| {
+        let next = match &call.event {
+            ControllerEvent::Start => json!({"type": "spawn", "children": [
+                {"key": "flat", "controller": "child", "input": 1},
+                {"key": "deep", "controller": "child",
+                    "input": nested(call.input["levels"].as_u64().unwrap() as usize)},
+            ]}),
+            ControllerEvent::Spawn { result: Ok(_) } => json!({"type": "join"}),
+            ControllerEvent::Join { result: Ok(joined) } => {
+                json!({"type": "finish", "output": joined.children[1].output})
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        Ok(Decision::new(Map::new(), action(next)))
+    })
+    .with_capabilities(CapabilitySet::all());
+    let child = FnController::new(|call: DecideCall| {
+        Ok(Decision::new(
+            Map::new(),
+            action(json!({"type": "finish", "output": call.input})),
+        ))
+    });
+    let engine = harness
+        .builder()
+        .watch_ms(5)
+        .children(ChildSettings::default())
+        .controller("c", controller(parent))
+        .controller("child", controller(child))
+        .build()
+        .unwrap();
+    let spawning = |levels: usize| {
+        let config = config(json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}}));
+        let run = format!("spawn-{levels}");
+        let started = engine.start(start_params(&run, json!({"levels": levels}), None, config));
+        async {
+            let run = started.await.unwrap().run;
+            ended(&engine, &run).await
+        }
+    };
+
+    let fine = spawning(MAX_VALUE_DEPTH).await;
+    assert_eq!(fine.status, RunStatus::Completed, "{fine:?}");
+    assert_eq!(fine.output, Some(nested(MAX_VALUE_DEPTH)));
+
+    for levels in [101, 105, 115, 123] {
+        let result = spawning(levels).await;
+        assert_eq!(result.status, RunStatus::Failed, "{levels}: {result:?}");
+        let cause = controller_cause(&result);
+        assert_eq!(cause.code, ErrorCode::InvalidMessage, "{levels}: {cause:?}");
+        assert_eq!(
+            refusal(&cause),
+            (
+                json!("too_deep"),
+                json!(100),
+                json!(pointer("/action/children/1/input", 100))
+            )
+        );
+        for key in ["flat", "deep"] {
+            let child = run_id(&format!("spawn-{levels}/1/{key}"));
+            let error = engine.result(&child, None).await.unwrap_err();
+            assert_eq!(error.code(), &ErrorCode::NotFound, "{child}");
+        }
+    }
+    harness.check.assert_clean();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Where values enter from tools and models
 
@@ -484,6 +557,77 @@ async fn a_tool_value_too_deep_fails_validation() {
         (cause.message.as_str(), cause.data),
         ("the tool broke", None)
     );
+    harness.check.assert_clean();
+}
+
+/// A context builder whose error carries `data` as deep as its arguments ask.
+struct DeepBuilder;
+
+#[async_trait]
+impl ContextBuilder for DeepBuilder {
+    async fn assemble(&self, request: ContextRequest) -> Result<AssembledContext, ErrorObject> {
+        let levels = request.args["levels"].as_u64().unwrap() as usize;
+        let mut error = ErrorObject::new(ErrorCode::Internal, "the builder broke");
+        error.data = Some(deep_map(levels));
+        Err(error)
+    }
+}
+
+/// The `data` of a context builder's error is bounded as that of a model adapter's: the model
+/// call fails with the error without its data as the cause.
+#[tokio::test]
+async fn a_context_builders_error_too_deep_is_the_cause_without_its_data() {
+    let harness = Harness::new();
+    let mut config = run_config();
+    config.context = Some(serde_json::from_value(json!({"builder": "deep"})).unwrap());
+    for levels in [MAX_VALUE_DEPTH, MAX_VALUE_DEPTH + 1, 125] {
+        let engine = harness
+            .builder()
+            .controller(
+                "c",
+                controller(FnController::new(first_then_finish(Decision::new(
+                    Map::new(),
+                    action(json!({"type": "model", "name": "coder", "args": {"levels": levels}})),
+                )))),
+            )
+            .tool(tool(deep_tool()))
+            .model_provider("scripted", Arc::new(ScriptedProvider::new()))
+            .context_builder("deep", Arc::new(DeepBuilder))
+            .build()
+            .unwrap();
+        let run = format!("builder-{levels}");
+        let run = engine
+            .start(start_params(&run, json!({}), None, config.clone()))
+            .await
+            .unwrap()
+            .run;
+        ended(&engine, &run).await;
+        let failed = all_events(&engine, &run)
+            .await
+            .into_iter()
+            .find(|event| event["type"] == "model.failed")
+            .expect("the model call failed");
+        let error: ErrorObject = serde_json::from_value(failed["error"].clone()).unwrap();
+        if levels == MAX_VALUE_DEPTH {
+            assert_eq!(error.code, ErrorCode::Internal, "{error:?}");
+            assert_eq!(error.data, Some(deep_map(levels)));
+            continue;
+        }
+        assert_eq!(error.code, ErrorCode::ModelFailed, "{error:?}");
+        assert_eq!(
+            refusal(&error),
+            (
+                json!("too_deep"),
+                json!(100),
+                json!(pointer("/data/deep", 99))
+            )
+        );
+        let cause = error.cause().unwrap();
+        assert_eq!(
+            (cause.code, cause.message.as_str(), cause.data),
+            (ErrorCode::Internal, "the builder broke", None)
+        );
+    }
     harness.check.assert_clean();
 }
 

@@ -795,6 +795,17 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Changed
 
+- Go: `ModelTarget` has unexported fields, so a literal without field names no longer compiles. Write
+  `ModelTarget{Provider: ..., Model: ...}`.
+- Python: `extra` of `ModelTarget` and `ModelBinding` is keyword-only.
+- `reins-runtime` refuses settings that can never match, and names the member: an entry of `tools.exec` without a
+  program, a name in `workers.allow_env_from` that cannot be a variable, and an origin in `http.cors.origins` that is
+  not written as a browser sends it (lower case, no default port, no path).
+- `reins-tools`: the git tools fail with `tool_failed` when the workspace is outside of the work tree of its
+  repository, for example inside of `.git`.
+- `reins-mcp`: a server that closes its input has up to 500 ms to exit by itself before it is killed.
+- Protocol section 7.9 said that fallback bindings retry when a context builder fails. They do not: a fallback replaces
+  a provider that failed (section 7.7), as the engine has always done.
 - **READMEs for newcomers.** The READMEs of the packages and bindings are short guides now, with examples that the tests
   run or compile. Every setting, limit and error they used to list is in `docs/reference/`. `tests/readmes.rs` checks
   that every link of every page leads somewhere.
@@ -912,6 +923,43 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Fixed
 
+- Found by reviews of the READMEs and of the code they describe, each with a test:
+  - `reins-tools`: the git tools showed more than the workspace. In a copy of a directory without a repository they
+    used a repository above the state directory. In a workspace that is a subdirectory of its repository, `git.diff`,
+    `git.status`, `git.log` and `git.show` showed files and changes outside of it. They keep to the workspace now, with
+    paths relative to it, and a revision must name a commit there: `HEAD:x` is refused, use `path`.
+  - `reins-tools`: a check with the counts `unittest` took expected failures and unexpected successes for passed tests.
+    It reports `expected_failures` now, and an unexpected success is a failed test.
+  - `reins-models`: a price lost its long-context price in JSON and through `.price(..)`, so cost and cost budgets were
+    too low for long prompts. Its form is `"long_context": {"threshold_tokens", "input", "output"}`.
+  - `reins-coding`: the `context` of a task or a review could close its tag in the first message, and text after it read
+    as the harness's own. Such tags are escaped now, as in files, check output and diffs.
+  - `reins-core`: the `input` of a child run was not checked for nesting. More than 100 levels fail the decision with
+    `controller_failed` (`too_deep`) now, as `start` refuses such an input. An error of a context builder whose `data`
+    nests too deeply fails the model call with `model_failed` (`too_deep`), as for a model adapter.
+  - `reins-runtime`: a context builder withdrawn during a run fails the model call as an unknown one does:
+    `validation_failed`, stage `config`, `data.path` `/config/context/builder`. It was `unsupported_capability`.
+  - `reins-runtime` stops workers and MCP servers at the same time, at the end of a run and when it shuts down, where one
+    limit holds for all of them (6 s with the default settings). It stopped them one after another, so a few that did
+    not exit by themselves held the shutdown up for more than 10 s.
+  - `reins-runtime`: the refusal of a policy of kind `host` over HTTP also names a policy of kind `worker`, served by a
+    remote worker, which works.
+  - `reins-mcp`: when a server exits during its start, the error gives its exit status or signal and says where its
+    standard error went. It does not quote that text, which may hold secrets.
+  - Go, Python and TypeScript: an `Agent` did not serve a model that only a fallback names. In Go,
+    `ServedModel(name, model).Target()` makes such a fallback.
+  - Go, Python and TypeScript: a served controller that declared its capabilities had to list the base ones (`model`,
+    `tool`, `finish`, `fail`), which always apply.
+  - Go, Python and TypeScript: a served policy did not work with an HTTP client that has a worker name. The run names it
+    as the policy of that remote worker now. Without a worker name, the error says that the client needs one and names
+    the option; it spoke of the options of the pipe connection.
+  - Go, Python and TypeScript: `disposable` and `local` (Go: `Disposable`, `Local`) take a relative directory, against
+    the current directory of the program. The runtime refused it.
+  - Go: two functions served as models under one name are refused. Two closures of one function literal counted as the
+    same model, and the second was silently not served. For several roles, use the value of one `ServedModel` call.
+  - Go: `ModelBinding.Target()` dropped the binding's own fallbacks. A fallback has none, so such a run is refused with
+    `invalid_message` now, as in Python.
+  - The quick start in Python, TypeScript and Rust ended with an error when a completed run had changed nothing.
 - Go, Python and TypeScript: agents started at the same time on one shared client could start a run before the runtime
   had taken over what the client newly serves, and the run failed with "unknown model provider". One agent now waits
   for the other. In Python and TypeScript, something the runtime had refused also counted as served from then on.

@@ -683,8 +683,8 @@ impl RemoteContextBuilder {
             .max(1)
     }
 
-    /// Invoke only while `presence` holds: a builder the host withdrew fails the attempt with
-    /// `unsupported_capability` and `data.capability` `context:<name>` (section 8.15).
+    /// Invoke only while `presence` holds: a builder the host withdrew fails the attempt as an
+    /// unknown one does (section 8.15).
     pub(crate) fn while_provided(mut self, presence: Presence) -> Self {
         self.provided = Some(presence);
         self
@@ -717,10 +717,10 @@ impl RemoteContextBuilder {
 #[async_trait]
 impl ContextBuilder for RemoteContextBuilder {
     async fn assemble(&self, request: ContextRequest) -> Result<AssembledContext, ErrorObject> {
-        let capability = AdapterCapability::new(AdapterKind::Context, self.name.clone());
         if !Presence::holds(self.provided.as_ref()) {
-            return Err(withdrawn(capability));
+            return Err(errors::unknown_context_builder(self.name.as_str()));
         }
+        let capability = AdapterCapability::new(AdapterKind::Context, self.name.clone());
         let id = self.channel.extension_id(extension_base(
             format!("{}/context", request.effect),
             "context",

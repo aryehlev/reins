@@ -15,8 +15,8 @@
 //! `data.path` `/from`: a review of an error message would say nothing about the changes; a
 //! directory workspace knows the revisions of every run over the same directory in its state
 //! directory); `paths` are files read before the first model call. The first message takes at
-//! most half of `max_history_bytes`, and the changes and files cannot open or close its tags
-//! ([`crate::chat::neutralize_tags`]).
+//! most half of `max_history_bytes`, and the context, changes and files cannot open or close its
+//! tags ([`crate::chat::neutralize_tags`]).
 //!
 //! # Guarantees and their enforcement
 //!
@@ -77,8 +77,8 @@ use serde_json::{json, Map, Value};
 
 use crate::chat::{
     assistant_message, bounded_error, chat_tool, json_size, list_size, neutralize_tags,
-    parse_output, render_error, render_tool_output, text_block, to_json, tool_result, truncate,
-    user_message, ProposedCall, MESSAGE_TAGS,
+    parse_output, render_error, render_tool_output, task_text, text_block, to_json, tool_result,
+    truncate, user_message, ProposedCall, MESSAGE_TAGS,
 };
 use crate::options::{ReviewOptions, Schema};
 use crate::prompts;
@@ -783,13 +783,10 @@ impl Step<'_> {
 
     /// The first message: the task, the changes and the files of `paths`, within
     /// [`opening_budget`] like the coding loop's (each piece cut to an equal share when they do
-    /// not fit, the whole text as a last resort). The changes and the files are repository
-    /// content: the message's tags in them are neutralized.
+    /// not fit, the whole text as a last resort). The message's tags in the context, the
+    /// changes and the files are neutralized.
     fn first_model_call(&mut self) -> Result<Action, ErrorObject> {
-        let mut text = self.input.task.clone();
-        if let Some(context) = &self.input.context {
-            text.push_str(&format!("\n\n<context>\n{context}\n</context>"));
-        }
+        let mut text = task_text(&self.input.task, self.input.context.as_deref());
         let mut changes = Vec::new();
         if let Some(diff) = &self.input.changes {
             changes.push(truncate(diff, self.max_result()));

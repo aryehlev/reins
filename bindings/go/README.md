@@ -93,21 +93,26 @@ func fixTests(ctx context.Context, project string, model reins.ModelBinding) err
 	if result.Status != reins.StatusCompleted {
 		return fmt.Errorf("the run %s: %w", result.Status, result.Error)
 	}
-	if len(result.Diffs) == 0 {
-		return nil // nothing had to change
+	for _, change := range result.Diffs { // empty when nothing had to change
+		diff, err := run.VerifiedDiff(ctx, change)
+		if err != nil {
+			return err
+		}
+		if err := diff.ApplyTo(project); err != nil { // only now does your project change
+			return err
+		}
 	}
-	diff, err := run.VerifiedDiff(ctx, result.Diffs[0])
-	if err != nil {
-		return err
-	}
-	return diff.ApplyTo(project) // only now does your project change
+	return nil
 }
 ```
 
 The *loop* decides each next step, the *policy* says which tool calls may run, and `Grants` lists the kinds of side
 effect a run may have at all.
-Try it on your own project with `fixTests(ctx, "path/to/project", reins.Anthropic("MODEL"))`. For Go, require the check
-`go.test`, which runs `go test ./...`; [other languages](../../docs/reference/tools.md#checks) have their own names.
+
+Try it on your own project with `fixTests(ctx, "path/to/project", reins.Anthropic("MODEL"))`. Only a Rust project has
+the check `cargo.test`; without it the run fails with "blocked: the check cargo.test cannot run". In a project with a
+`go.mod`, require `go.test` instead, which runs `go test ./...`. The
+[list of checks](../../docs/reference/tools.md#checks) has the other languages.
 
 ## Choose a model
 
@@ -193,7 +198,8 @@ func follow(ctx context.Context, run *reins.Run, after int64) (reins.RunResult, 
 ```
 
 - **Reconnect:** `follow(ctx, run, seq)` goes on after event `seq`. `agent.Run(ctx, id)` finds a run by its `run.ID`.
-  From 0 you see every request again, and answering one twice is refused with `already_resolved`.
+  From 0 you see every request again. A request takes one answer: the same one again is refused with
+  `already_resolved`, another one with `request_not_pending`.
 - **Stop:** `run.Cancel(ctx, reins.Reason("The user pressed stop."))`. Cancelling `ctx` stops the waiting, not the run.
 - **Send a message:** `run.Signal(ctx, "Keep the public API.")` works only with a loop that reads messages. The built-in
   loops and the scripts below refuse it with `unsupported_capability`.

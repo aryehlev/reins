@@ -947,10 +947,11 @@ class RemoteWorker:
 
 class Runner:
     def __init__(self, runtime: str, tmp: str, args: list[str], host: Host, *, http: bool = False,
-                 remote: dict[str, Any] | None = None, http_lease_ms: int = 1000):
+                 remote: dict[str, Any] | None = None, http_lease_ms: int | None = None):
         self.runtime = runtime
         self.tmp = tmp
         self.args = args
+        #: The setting http.lease_ms, over HTTP; the runtime's default when the scenario has none.
         self.http_lease_ms = http_lease_ms
         self.host = host
         self.saved: dict[str, Any] = {}
@@ -1004,12 +1005,14 @@ class Runner:
         ]
         if remote:
             principals.append(Principal("conformance-workers", workers=remote))
+        settings = {"heartbeat_ms": 1000}
+        if self.http_lease_ms is not None:
+            settings["lease_ms"] = self.http_lease_ms
         server = HttpRuntime(
             runtime=self.runtime,
             dir=Path(self.tmp, ".http"),
             principals=principals,
-            # Short leases make a served handler learn of a cancellation within half a second.
-            http={"lease_ms": self.http_lease_ms, "heartbeat_ms": 1000},
+            http=settings,
             args=self.args,
             cwd=self.tmp,
         )
@@ -1503,7 +1506,7 @@ async def run_scenario(doc: dict[str, Any], runtime: str, http: bool = False) ->
         args = list(doc.get("runtime", {}).get("args", []))
         host = Host(doc.get("host"))
         runner = Runner(runtime, tmp, args, host, http=http, remote=doc.get("remote_workers"),
-                        http_lease_ms=doc.get("runtime", {}).get("http_lease_ms", 1000))
+                        http_lease_ms=doc.get("runtime", {}).get("http_lease_ms"))
         failure: str | None = None
         try:
             await runner.play(doc)

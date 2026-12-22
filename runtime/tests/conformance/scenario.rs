@@ -68,9 +68,7 @@ fn run_with(
                 .collect()
         })
         .unwrap_or_default();
-    let http_lease_ms = scenario["runtime"]["http_lease_ms"]
-        .as_u64()
-        .unwrap_or(1000);
+    let http_lease_ms = scenario["runtime"]["http_lease_ms"].as_u64();
     let host = Arc::new(Host::new(
         scenario.get("host").cloned().unwrap_or(json!({})),
     ));
@@ -373,8 +371,8 @@ struct Runner {
     /// Applied to the runtime's output (not to a fake runtime's).
     mutation: Option<Mutation>,
     args: Vec<String>,
-    /// The setting `http.lease_ms`, over HTTP.
-    http_lease_ms: u64,
+    /// The setting `http.lease_ms`, over HTTP; the runtime's default when the scenario has none.
+    http_lease_ms: Option<u64>,
     host: Arc<Host>,
     vars: Vars,
     conn: Option<Conn>,
@@ -830,14 +828,17 @@ impl Runner {
                     own_runs: false,
                 });
             }
-            // Short leases make a served handler learn of a cancellation within half a second.
+            let mut settings = json!({"heartbeat_ms": 1000});
+            if let Some(lease_ms) = self.http_lease_ms {
+                settings["lease_ms"] = json!(lease_ms);
+            }
             let server = Server::start(
                 &self.runtime,
                 &self.tmp.join(".http"),
                 &self.tmp,
                 &self.args,
                 &principals,
-                json!({"lease_ms": self.http_lease_ms, "heartbeat_ms": 1000}),
+                settings,
             )
             .map_err(|problem| format!("starting the runtime: {problem}"))?;
             for name in remote {

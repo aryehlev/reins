@@ -240,7 +240,8 @@ every operation, on both transports.
   `isolation` (`"process"`, `"sandbox"`, `"none"`) and `timeout_ms`. By default it finds the checks from files such as
   `Cargo.toml` in the base revision, and runs them at `process` for at most 600000 ms. See [checks](tools.md#checks).
 - A call of `exec.run` must start with the `argv` of one entry. It may add arguments only when that entry has
-  `extra_args: true`. See [running commands](tools.md#running-commands).
+  `extra_args: true`. Each `argv` names a program: an empty one is refused. See [running
+  commands](tools.md#running-commands).
 
 ### Models
 
@@ -268,6 +269,8 @@ may not be `anthropic` or `openai`. The rules are under [Model endpoints and key
 | `workers.stop_ms` | > 0 | 2000 | How long a worker has to exit after its input was closed. Then it is killed. |
 | `workers.allow_env_from` | array of variable names | `[]` | Runtime variables that `{"from": NAME}` may copy into a worker. |
 | `workers.limits` | object | `{}` | [Resource limits](#resource-limits) of workers and of MCP servers with a `command`. |
+
+An entry of `workers.allow_env_from` that cannot be the name of a variable is refused: it could never match.
 
 ### MCP
 
@@ -344,7 +347,8 @@ named caller with its own tokens.
 - The variable of a token may not be one that leaves the process elsewhere: not in `workers.allow_env_from`,
   `models.allow_key_env`, a `key_env`, or an MCP server's `env` or `token`.
 - A principal's name is a protocol `Name`. It is recorded as the `identity` of its answers to requests.
-- An origin is written exactly, such as `https://console.example`, without a trailing slash.
+- An origin is written exactly as a browser sends it, such as `https://console.example`: in lower case, without a
+  default port or a trailing slash. Any other form would never match, so it is refused.
 - The protocol asks for an `http.lease_ms` of at least 10000. Smaller values are for tests.
 
 ### HTTP limits
@@ -746,7 +750,7 @@ withdrawn, however, is no longer called:
 | Tool | The call fails: `unsupported_capability`, `data.capability` `tool:<name>`. |
 | Model | The call fails: `model_failed`, with that error as `data.cause`. |
 | Policy | It denies: `data.source` `policy`, `data.reason` `withdrawn`. |
-| Context builder | The attempt fails: `unsupported_capability`, `data.capability` `context:<name>`. |
+| Context builder | The model call fails as for an unknown one: `validation_failed`, `data.stage` `config`, `data.path` `/config/context/builder`. |
 | Observer | It receives nothing more. |
 
 ### Context builders
@@ -902,8 +906,9 @@ On Linux, where the sandbox works, a worker with a tool that declares the isolat
 ### Stopping
 
 The runtime closes the worker's standard input, waits `workers.stop_ms`, then kills it and its group. Requests in flight
-end with `internal`. A worker that has not answered `hello` when nobody waits for it any more is killed at once. At
-shutdown the runtime also waits for workers of runs that were closing, and for the rest of their standard error.
+end with `internal`. A worker that has not answered `hello` when nobody waits for it any more is killed at once. The
+workers of a run are stopped at the same time. At [shutdown](#shutdown) the runtime also waits for workers of runs that
+were closing, and for the rest of their standard error.
 
 ## HTTP endpoint
 
@@ -934,7 +939,8 @@ the same, too. The mapping is in the [protocol, section
   MiB; an answer that would be is `internal`.
 - Requests on one connection are answered in order.
 - `start` refuses a controller or policy of kind `host` (`validation_failed` at `/config/controller/kind` or
-  `/config/policy/kind`), because no host is connected.
+  `/config/policy/kind`), because no host is connected. Use one of kind `worker`, served by a remote worker, or a
+  static policy, whose `defer` rules become approval requests.
 - **What a pipe host provides is never offered to runs that HTTP starts or recovers.** A tool only it has is then
   unknown, and a name that it shares with a worker is the worker's. A run started over HTTP keeps that for life: it
   carries the marks `x-origin` (`{"origin": "http"}`) and `x-owner` (`{"principal": <name>}`) from the commit that
@@ -1062,8 +1068,9 @@ Only the read of an artifact takes query parameters. On any other step one is `i
 - The `Lease` holds the whole `decide` or `invoke`. Its `deadline_ms` is what is left at that moment.
 - A lease ID is `lease_` and 36 random hex digits. The `id` of an `invoke` is the bare call ID, unique within one run
   only: a worker that keeps state per request keys it by `run` and `id`. A request leased again keeps its `id`.
-- A request that the current announcement cannot serve fails its call with `unsupported_capability`. One over 16 MiB
-  fails with `internal` and is never queued.
+- A request that the current announcement cannot serve fails its call with `unsupported_capability`, or for a context
+  builder with `validation_failed` at `/config/context/builder`. One over 16 MiB fails with `internal` and is never
+  queued.
 - A policy query is an `invoke` of `policy:<name>`, bounded by `deadlines.decide_ms`. No answer in time, an error, or a
   policy no longer announced denies.
 - Before the lease of a call that is not idempotent is sent, a mark is stored with the run at `x-lease/<call>`: worker,
@@ -1217,9 +1224,12 @@ runs are released, so that another process can take them at once. In order, the 
 1. stops the HTTP endpoint, if it serves one ([HTTP](#http-shutdown-and-recovery));
 2. stops reading, and aborts the operations and subscriptions of the connection;
 3. stops the runs and releases their leases;
-4. stops the workers and MCP servers that are left;
+4. stops the workers and MCP servers that are left, all at the same time (below);
 5. ends its requests to the host, with `cancel`;
 6. writes what is queued, for at most 5 s, and removes a temporary state directory.
+
+Step 4 takes no longer with many workers and servers than with one. One limit holds for all of them: `workers.stop_ms`,
+or twice `mcp.stop_ms` if that is more, and 2 s to kill what is left. With the defaults that is 6 s.
 
 ### Recovery
 

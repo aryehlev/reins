@@ -28,7 +28,7 @@ import asyncio
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import aio
+from . import _http, aio
 from .config import (
     ContextSettings,
     ControllerSpec,
@@ -352,6 +352,12 @@ class Agent:
                     listed = sorted(
                         f"{kind[:-1] if kind != 'policies' else 'policy'} {name}" for kind, items in missing.items() for name in items
                     )
+                    if isinstance(client._conn, _http.HttpConnection):
+                        raise _composition(
+                            f"the client does not serve what the configuration needs ({', '.join(listed)}); an HTTP client "
+                            "serves it under a worker name: connect with worker= of reins.aio.connect_http, a name the "
+                            "token's principal may serve"
+                        )
                     raise _composition(
                         f"the client does not serve what the configuration needs ({', '.join(listed)}) and cannot provide "
                         "it (the host capability provide was not negotiated); serve it in the options of reins.aio.connect, "

@@ -27,6 +27,10 @@ const TESTS: &[Test] = &[
         name: "a_launched_server_dies_with_its_parent",
         run: linux::a_launched_server_dies_with_its_parent,
     },
+    Test {
+        name: "a_launched_server_that_exits_while_starting_says_how",
+        run: linux::a_launched_server_that_exits_while_starting_says_how,
+    },
 ];
 
 #[cfg(not(target_os = "linux"))]
@@ -204,6 +208,20 @@ mod linux {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(ended(server_pid), "the server outlived stop");
+        });
+    }
+
+    pub fn a_launched_server_that_exits_while_starting_says_how() {
+        if !support::python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        block_on(async {
+            let dir = dir.path().to_str().unwrap();
+            let server = launched(dir, Limits::default(), &["--no-such-option"]);
+            let error = server.start().await.unwrap_err();
+            let how = "exited during initialize (exit status: 2); ";
+            assert!(error.message.contains(how), "{error}");
         });
     }
 

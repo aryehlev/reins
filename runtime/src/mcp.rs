@@ -22,6 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use reins_core::error::errors;
 use reins_core::tool::Tool;
@@ -29,6 +30,7 @@ use reins_mcp::{Launcher, McpCompanion, McpOptions, McpServer};
 use reins_protocol::common::ToolSpec;
 use reins_protocol::ident::{Name, RunId};
 use reins_protocol::ErrorObject;
+use tokio::task::JoinSet;
 
 use crate::log::Log;
 use crate::settings::{McpScope, McpSettings};
@@ -95,11 +97,19 @@ impl RunMcp {
         self.tool(name).map(|tool| tool.spec())
     }
 
-    /// Stop the servers of scope `run`.
-    pub(crate) async fn stop(&self) {
+    /// Stop the servers of scope `run`, all at the same time.
+    async fn stop(&self) {
+        let mut stops = JoinSet::new();
+        self.begin_stop(&mut stops);
+        stops.join_all().await;
+    }
+
+    /// Add stopping each server of scope `run` to `stops`.
+    pub(crate) fn begin_stop(&self, stops: &mut JoinSet<()>) {
         for run_server in self.servers.values() {
             if run_server.scope == McpScope::Run {
-                run_server.server.stop().await;
+                let server = run_server.server.clone();
+                stops.spawn(async move { server.stop().await });
             }
         }
     }
@@ -274,13 +284,21 @@ impl McpRegistry {
         Ok(opened)
     }
 
-    /// Stop the servers every run shares (the runtime is shutting down).
-    pub(crate) async fn stop_all(&self) {
-        for registered in self.servers.values() {
-            if let Some(server) = &registered.shared {
-                server.stop().await;
-            }
+    /// Add stopping each server every run shares to `stops` (the runtime is shutting down).
+    pub(crate) fn begin_stop(&self, stops: &mut JoinSet<()>) {
+        for server in self
+            .servers
+            .values()
+            .filter_map(|server| server.shared.clone())
+        {
+            stops.spawn(async move { server.stop().await });
         }
+    }
+
+    /// How long a server may take to exit: `mcp.stop_ms` after its input was closed, and again
+    /// after SIGTERM.
+    pub(crate) fn stop_limit(&self) -> Duration {
+        Duration::from_millis(self.options.stop_ms.saturating_mul(2))
     }
 }
 

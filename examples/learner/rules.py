@@ -23,6 +23,11 @@ class Outcome:
     tokens: int = 0
     problem: str = ""  # of a run that did not solve it
 
+    @property
+    def reliable(self) -> bool:
+        """Whether most of the runs solved it."""
+        return 2 * self.solved > self.runs
+
 
 @dataclass
 class Score:
@@ -51,14 +56,10 @@ class Score:
         return self._per_run("tokens")
 
     def compare(self, other: "Score") -> tuple[list[str], list[str]]:
-        """The projects that this version solves more often than the other, and less often."""
-        gained, lost = [], []
-        for name, outcome in self.projects.items():
-            before = other.projects[name]
-            difference = outcome.solved * before.runs - before.solved * outcome.runs
-            if difference:
-                (gained if difference > 0 else lost).append(name)
-        return gained, lost
+        """The projects that this version solves in most of its runs and the other does not, and the reverse."""
+        changed = [name for name in self.projects if self.projects[name].reliable != other.projects[name].reliable]
+        gained = [name for name in changed if self.projects[name].reliable]
+        return gained, [name for name in changed if name not in gained]
 
     def growth(self, other: "Score") -> float:
         """How many more tokens it takes than the other, as a fraction."""
@@ -66,6 +67,19 @@ class Score:
 
     def __str__(self) -> str:
         return f"{self.rate * len(self.projects):.3g} of {len(self.projects)}"
+
+
+@dataclass
+class Noise:
+    """How far measurements of one version are apart. A smaller difference says nothing."""
+
+    rate: float = 0.0
+    tokens: float = 0.0  # as a fraction, like growth
+
+    @staticmethod
+    def of(scores: list[Score]) -> "Noise":
+        rates, tokens = [score.rate for score in scores], [score.tokens for score in scores]
+        return Noise(max(rates) - min(rates), max(tokens) / min(tokens) - 1 if min(tokens) else 0.0)
 
 
 @dataclass
@@ -81,11 +95,11 @@ class Edit:
     kept: bool
 
 
-def verdict(gain: float, noise: float, kinds: int) -> str:
+def verdict(gain: float, noise: Noise, kinds: int) -> str:
     """What a measurement shows about one kind of change: nothing certain when others were made with it."""
     if kinds > 1:
         return "confounded"
-    return "helped" if exceeds(gain, noise) else "hurt" if exceeds(-gain, noise) else "no effect"
+    return "helped" if exceeds(gain, noise.rate) else "hurt" if exceeds(-gain, noise.rate) else "no effect"
 
 
 def exceeds(value: float, bound: float) -> bool:
@@ -104,25 +118,36 @@ class Limits:
     growth_per_gain: float = 6  # and more for a larger gain: 150% for one more project of four [beta_1]
 
     def files(self, round: int) -> int:
-        """How many files a change may touch: many at first, and one at the end, when it has to be clear what
-        a gain came from. Rounds count from 0."""
+        """How many files a change may touch: fewer in later rounds, when it has to be clear what a gain came from.
+        Rounds count from 0."""
         share = (1 + math.cos(math.pi * round / self.rounds)) / 2
         return math.ceil(1 + (self.max_files - 1) * share - 1e-9)
 
-    def refusal(self, version: Score, current: Score, best: float, noise: float) -> str:
-        """Why a version may not replace the current one, or "". ``best`` is the best rate so far, and ``noise``
-        how far measurements of one version are apart."""
+    def useless(self, change: Score, base: Score, noise: Noise) -> str:
+        """Why a change by itself is not worth a merge, or ""."""
+        gained, lost = change.compare(base)
+        if not change.tokens:
+            return "it never asked the model"
+        saves = change.rate > 0 and not lost and exceeds(-change.growth(base), noise.tokens)
+        return "" if gained or saves else "it does not help"
+
+    def refusal(self, version: Score, current: Score, best: float, noise: Noise) -> str:
+        """Why a version may not replace the current one, or "". ``best`` is the best rate so far."""
         gain, growth = version.rate - current.rate, version.growth(current)
-        if exceeds(best - noise, version.rate):
+        if not version.tokens:
+            return "it never asked the model"
+        if not version.rate:
+            return "it solves nothing"
+        if exceeds(best - noise.rate, version.rate):
             return "it solves less than the best version"
-        if exceeds(gain, noise):
+        if exceeds(gain, noise.rate):
             too_much = exceeds(growth, self.free_growth + self.growth_per_gain * gain)
             return "the gain is not worth the tokens" if too_much else ""
-        return "it solves no more, and saves no tokens" if growth >= 0 else ""
+        return "" if exceeds(-growth, noise.tokens) else "it solves no more, and saves no tokens"
 
-    def stalled(self, rates: list[float], noise: float) -> bool:
+    def stalled(self, rates: list[float], noise: Noise) -> bool:
         """Whether the last rounds brought nothing. ``rates`` has the rate before each round and after the last."""
-        return len(rates) > self.stall and not exceeds(rates[-1] - rates[-1 - self.stall], noise)
+        return len(rates) > self.stall and not exceeds(rates[-1] - rates[-1 - self.stall], noise.rate)
 
     def review(self, history: list[Edit], round: int) -> tuple[list[str], list[str]]:
         """The kinds of change that were never measured, and those that brought nothing for many rounds."""

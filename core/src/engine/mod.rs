@@ -2543,7 +2543,7 @@ impl Inner {
                 Some(found) => {
                     ext.builders.insert(name.as_str().to_owned(), found);
                 }
-                None if strict => return Err(missing(format!("unknown context builder {name}"))),
+                None if strict => return Err(errors::unknown_context_builder(name.as_str())),
                 None => {}
             }
         }

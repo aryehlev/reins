@@ -78,7 +78,8 @@ func (s ToolSet) With(other ToolSet) ToolSet {
 		name := tool.Spec().Name
 		if previous, twice := served[name]; twice {
 			if !sameServed(previous, tool) && joined.err == nil {
-				joined.err = compositionError("reins: two different host tools are named %q", name)
+				joined.err = compositionError("reins: two different host tools are named %q; name each differently, "+
+					"or pass a pointer if they are the same tool, as NewTool returns", name)
 			}
 			continue
 		}
@@ -307,14 +308,18 @@ func (a *Agent) served() (served, error) {
 	for _, binding := range c.Models {
 		targets = append(append(targets, binding.Target()), binding.Fallback...)
 	}
+	bound := map[string]*servedModel{}
 	for _, target := range targets {
-		if target.served == nil {
+		if target.served == nil || target.served.model == nil {
 			continue
 		}
-		if previous, twice := need.models[target.Provider]; twice && !sameServed(previous, target.served) {
-			return served{}, compositionError("reins: two different served models are named %q", target.Provider)
+		if previous := bound[target.Provider]; previous != nil && previous != target.served &&
+			!sameServed(previous.model, target.served.model) {
+			return served{}, compositionError("reins: two different served models are named %q; name each differently, "+
+				"or use the value of one ServedModel call for all roles if they are the same function", target.Provider)
 		}
-		need.models[target.Provider] = target.served
+		bound[target.Provider] = target.served
+		need.models[target.Provider] = target.served.model
 	}
 	if c.Policy != nil && c.Policy.served != nil {
 		need.policies[c.Policy.Host] = c.Policy.served
@@ -437,6 +442,10 @@ func (a *Agent) check(ctx context.Context, client *Client) error {
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		if !client.canUpdate() {
+			if client.http != nil {
+				return compositionError("reins: Config.Client does not serve what the configuration needs (%v); an HTTP client "+
+					"serves it under a worker name: connect with HTTPOptions.Worker, a name the token's principal may serve", missing)
+			}
 			return compositionError("reins: Config.Client does not serve what the configuration needs (%v); "+
 				"serve it in the Options of Connect, connect to a runtime that lists the host capability provide, "+
 				"or leave Client nil so that the agent connects", missing)
@@ -591,19 +600,14 @@ func (r *Run) ReadArtifact(ctx context.Context, ref string) ([]byte, ArtifactRef
 }
 
 // sameServed reports whether two served implementations are the same one, without panicking
-// on implementations of an uncomparable type (functions are compared by their code).
+// on implementations of an uncomparable type. Those count as different: two closures of one
+// function literal share their code, and nothing tells whether they share their variables.
 func sameServed(a, b any) bool {
 	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
 	if !va.IsValid() || !vb.IsValid() || va.Type() != vb.Type() {
 		return !va.IsValid() && !vb.IsValid()
 	}
-	if va.Comparable() && vb.Comparable() {
-		return va.Equal(vb)
-	}
-	if va.Kind() == reflect.Func {
-		return va.Pointer() == vb.Pointer()
-	}
-	return false
+	return va.Comparable() && vb.Comparable() && va.Equal(vb)
 }
 
 // compositionError is how the composition layer refuses a configuration: an *Error with

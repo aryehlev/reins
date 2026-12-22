@@ -59,8 +59,9 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
         result = await run.result()
         print("result: ", result.status)
         if result.status == reins.Status.COMPLETED:
-            diff = await run.verified_diff(result.diffs[0])
-            diff.apply_to(project)            # only now does your project change
+            for change in result.diffs:       # empty when nothing had to change
+                diff = await run.verified_diff(change)
+                diff.apply_to(project)        # only now does your project change
         else:
             print("reason: ", result.error)
 ```
@@ -68,6 +69,9 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
 To use a live model, set `ANTHROPIC_API_KEY` and pass a model name:
 `python3 examples/quickstart/quickstart.py MODEL`. For an OpenAI-compatible server, use `reins.openai(model, url)` and
 [allow its address](bindings/python/README.md#choose-a-model).
+
+For your own project, call `fix_tests` with its path, and require the
+[check of its language](docs/reference/tools.md#checks), such as `python.test`: only a Rust project has `cargo.test`.
 
 The same program in [Rust](examples/quickstart/main.rs), [Go](bindings/go/examples/quickstart/main.go) and
 [TypeScript](bindings/typescript/examples/quickstart.ts).
@@ -93,10 +97,10 @@ round 1: version 0 works on itself
 version 1 solves 3 of 4 projects, and 1 of 2 in the exam
 ```
 
-Each version that solves more makes the next change; after round 2 it solves all of them. It cannot fool itself: a
-version replaces the last one only after it was measured, and it cannot touch the tests or learn the answers. The ideas
-are from recent papers, most of them by Google, and the example says which. It runs with a scripted model, so it shows
-how the machinery works, not how much a real model would learn.
+Each version that solves more makes the next change; after round 2 it solves all of them. Its own word counts for
+nothing: a version replaces the last one only after it was measured, it cannot touch the tests, and a change that names
+one of the projects is refused. The ideas are from recent papers, most of them by Google, and the example says which. It
+runs with a scripted model, so it shows how the machinery works, not how much a real model would learn.
 
 ## What it does for you
 

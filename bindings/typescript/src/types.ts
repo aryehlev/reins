@@ -1,6 +1,8 @@
 // The data of the host API (sections 5, 8 and 10): constants and the shapes of what the runtime
 // returns. Objects use the member names of the wire; members this binding does not know are kept.
 
+import * as nodePath from "node:path";
+
 import type { ErrorObject } from "./errors.ts";
 import type { JsonObject, JsonValue } from "./json.ts";
 
@@ -283,14 +285,27 @@ export interface WorkspaceSpec {
   options?: Record<string, unknown>;
 }
 
-/** A workspace that works on a private copy of root; the original is never changed. */
+/**
+ * A workspace that works on a private copy of root; the original is never changed. A relative root
+ * is taken from the current directory of this process.
+ */
 export function disposable(root: string, ...grants: string[]): WorkspaceSpec {
-  return grants.length > 0 ? { kind: "disposable", root, grants } : { kind: "disposable", root };
+  return { kind: "disposable", root: absolute(root), ...(grants.length > 0 ? { grants } : {}) };
 }
 
-/** A workspace that works in place on root. */
+/** A workspace that works in place on root. A relative root is taken from the current directory of this process. */
 export function local(root: string, ...grants: string[]): WorkspaceSpec {
-  return grants.length > 0 ? { kind: "local", root, grants } : { kind: "local", root };
+  return { kind: "local", root: absolute(root), ...(grants.length > 0 ? { grants } : {}) };
+}
+
+/**
+ * A relative path, against the current directory. The runtime may be on another system, so a path
+ * that is absolute by the rules of POSIX or of Windows stays as it is. So does one with a drive or a
+ * leading backslash that is not absolute (`C:x`, `\x`), and an empty one: the runtime refuses them,
+ * where a guess could mean another directory.
+ */
+function absolute(root: string): string {
+  return /^(?:[/\\]|[A-Za-z]:|$)/.test(root) ? root : nodePath.resolve(root);
 }
 
 /** The scoped handle an adapter receives for one call (section 5.5). */

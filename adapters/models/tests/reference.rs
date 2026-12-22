@@ -102,7 +102,10 @@ fn the_binding_and_its_options_are_accepted() {
 fn the_price_option_is_accepted() {
     let prices = block_with(&reference(), "prices");
     let price = Price::from_json(&prices["prices"]["MODEL"]).unwrap();
-    assert_eq!(price, Price::new(3.0, 15.0).with_cache_read(0.3));
+    let expected = Price::new(3.0, 15.0)
+        .with_cache_read(0.3)
+        .with_long_context(200_000, 6.0, 22.5);
+    assert_eq!(price, expected);
 }
 
 #[test]

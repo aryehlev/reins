@@ -175,7 +175,9 @@ try {
 A `Task` has a `goal`, which becomes the member `task` of the controller's input next to the members of `input` (then
 an object). Without a goal, `input` is the controller's input as it is. `reins.disposable(directory, ...effects)`
 gives the run a private copy of a directory, `reins.local(directory, ...effects)` the directory itself; the effects
-are what tools may do there. The directory is an absolute path.
+are what tools may do there. A relative directory is taken from your program's current directory. The runtime may be on
+another system, so a path that is absolute on POSIX or on Windows (`/srv/app`, `C:\app`, `\\server\app`) stays as it
+is. `C:app` and `\app` are refused.
 
 Every method below returns a promise, and its options also take a `signal` ([waiting and
 aborting](#waiting-and-aborting)).
@@ -385,7 +387,8 @@ A `Run` has `id`, `client` and the operations of the client for its run: `events
 **An agent with your own client.** The store belongs to the runtime process, so `store` together with `client` is
 refused, and so is a `runtime.store` that differs from `store`. What the agent needs and the connection does not serve
 yet, the agent serves on it ([`client.serve`](#changing-what-a-connection-serves)). It refuses the client when that is
-not possible, and when a served controller would get [capabilities](#capabilities) that it does not list.
+not possible, such as an HTTP client without a [worker name](#serving-handlers-over-http), and when a served controller
+would get [capabilities](#capabilities) that it does not list.
 
 Parts that do not fit together throw a `ReinsError` with the code `validation_failed`, before anything is sent: no
 loop, an option the loop does not take, a tool the loop uses that the run lacks, two different host tools of one name,

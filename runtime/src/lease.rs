@@ -42,6 +42,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reins_core::artifacts::Artifacts;
 use reins_core::call::{CancelToken, DeltaSink, StopReason};
+use reins_core::error::errors;
 use reins_core::record::{Phase, RunRecord};
 use reins_core::store::{ArtifactRecord, Store};
 use reins_core::tool::{Reconciliation, ToolOutput};
@@ -1400,15 +1401,17 @@ impl Remote {
                     (Kind::Invoke { .. }, Some(capability))
                         if !announcement.provides(capability) =>
                     {
-                        Some(
-                            ErrorObject::new(
+                        // A builder that is gone fails as an unknown one (section 11.6).
+                        Some(match capability.strip_prefix("context:") {
+                            Some(builder) => errors::unknown_context_builder(builder),
+                            None => ErrorObject::new(
                                 ErrorCode::UnsupportedCapability,
                                 format!(
                                     "the announcement of the remote worker {worker} in effect does not provide {capability}"
                                 ),
                             )
                             .with_data("capability", capability.clone()),
-                        )
+                        })
                     }
                     _ => None,
                 };

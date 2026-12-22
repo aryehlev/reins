@@ -829,6 +829,11 @@ struct Held {
     expires: Mutex<Instant>,
 }
 
+/// The shortest lease the suite works with (conformance/README.md, "Leases"): a runner that stands
+/// still for longer than a lease is called a second time, which the counts of `calls` would take
+/// for a fault.
+const SHORTEST_LEASE: Duration = Duration::from_secs(10);
+
 /// The first and the longest pause before a step of a lease is sent again after a transport
 /// failure (the runtime is restarting, for instance).
 const RESEND_FIRST: Duration = Duration::from_millis(50);
@@ -1326,7 +1331,12 @@ fn lease_loop(shared: &Arc<Shared>, worker: &str) {
 
 fn leased(shared: &Arc<Shared>, worker: &str, lease: &Value) {
     let mut request = lease["request"].clone();
-    let expires = Duration::from_millis(lease["expires_in_ms"].as_u64().unwrap_or(10_000));
+    let expires = Duration::from_millis(lease["expires_in_ms"].as_u64().unwrap_or_default());
+    if expires < SHORTEST_LEASE {
+        shared.host.problem(format!(
+            "a lease of {expires:?}, shorter than {SHORTEST_LEASE:?}"
+        ));
+    }
     let held = Arc::new(Held {
         lease: text_of(&lease["lease"]),
         request: text_of(&request["id"]),

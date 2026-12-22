@@ -431,12 +431,25 @@ The built-in prices, in US dollars per million tokens (Anthropic's own API, stan
 - A model without a price reports tokens but no `cost_usd`.
 
 Set a price in code with `.price(model, Price::new(input, output).with_cache_read(..))`, or with the option `prices`. In
-the option, `input` and `output` are required, `cache_read`, `cache_write` and `cache_write_1h` are optional, and any
-other member is refused. Only the table above has a second price for long prompts. A price of your own applies to
-prompts of any length: `.price(..)` drops what `Price::with_long_context` set.
+the option, `input` and `output` are required, `cache_read`, `cache_write`, `cache_write_1h` and `long_context` are
+optional, and any other member is refused.
+
+`long_context`, in code `Price::with_long_context`, is a second price for long prompts. It applies to the whole request
+when the prompt, with the tokens read from and written to a cache, has more than `threshold_tokens` tokens. Its three
+members are required. Cache tokens of such a request cost the adapter's multiple of the `input` in `long_context`,
+whatever `cache_read` says.
 
 ```json
-{"prices": {"MODEL": {"input": 3, "output": 15, "cache_read": 0.3}}}
+{
+  "prices": {
+    "MODEL": {
+      "input": 3,
+      "output": 15,
+      "cache_read": 0.3,
+      "long_context": {"threshold_tokens": 200000, "input": 6, "output": 22.5}
+    }
+  }
+}
 ```
 
 ### Anthropic errors

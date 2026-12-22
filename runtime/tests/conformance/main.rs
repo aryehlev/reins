@@ -135,7 +135,7 @@ fn conformance() {
                 .collect()
         })
         .unwrap_or_default();
-    let scenarios: Vec<(String, Value, String, &str)> = load_scenarios()
+    let mut scenarios: Vec<(String, Value, String, &str)> = load_scenarios()
         .into_iter()
         .filter(|(name, _, _)| {
             only.is_empty() || only.iter().any(|wanted| name.contains(wanted.as_str()))
@@ -146,6 +146,9 @@ fn conformance() {
                 .map(|transport| (name.clone(), scenario.clone(), digest.clone(), transport))
         })
         .collect();
+    // Those that wait for a lease to be renewed or to expire first: at the end they would hold the
+    // suite up alone.
+    scenarios.sort_by_key(|(_, scenario, _, _)| scenario["runtime"]["http_lease_ms"].is_null());
     let results: Mutex<Vec<Verdict>> = Mutex::default();
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism()

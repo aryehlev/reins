@@ -70,8 +70,11 @@ async fn fix_tests(project: &Path, model: Arc<dyn ModelProvider>) -> Result<(), 
     let result = run.result().await?;
     println!("result:  {}", result.status);
     if result.status == RunStatus::Completed {
-        let diff = agent.diff(&run, &result).await?;
-        diff.apply_to(project)?; // only now does your project change
+        // There is no diff when nothing had to change.
+        if !result.diffs.is_empty() {
+            let diff = agent.diff(&run, &result).await?;
+            diff.apply_to(project)?; // only now does your project change
+        }
     } else if let Some(error) = result.error {
         println!("reason:  {error}");
     }

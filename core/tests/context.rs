@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -572,4 +573,69 @@ async fn the_builder_is_given_what_remains_of_the_model_calls_deadline() {
     assert_eq!(result.status, RunStatus::Completed, "{result:?}");
 
     assert_eq!(*timed.0.lock().unwrap(), vec![Some(90_000), Some(3_500)]);
+}
+
+/// Counts its calls, and fails when `broken`.
+struct Counting {
+    calls: Arc<AtomicUsize>,
+    broken: bool,
+}
+
+#[async_trait]
+impl ContextBuilder for Counting {
+    async fn assemble(&self, request: ContextRequest) -> Result<AssembledContext, ErrorObject> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.broken {
+            return Err(ErrorObject::new(ErrorCode::ModelFailed, "no context"));
+        }
+        Ok(AssembledContext {
+            args: request.args,
+            items: Vec::new(),
+            tokens: None,
+        })
+    }
+}
+
+/// A fallback replaces a provider that failed (section 7.7), not a context builder that did.
+#[tokio::test]
+async fn a_builder_that_fails_tries_no_fallback() {
+    let config = json!({
+        "context": {"builder": "counting"},
+        "models": {"coder": {"provider": "p", "fallback": [{"provider": "q"}]}},
+    });
+    for (broken, asked) in [(true, (1, 0, 0)), (false, (2, 1, 1))] {
+        let harness = Harness::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failing = Arc::new(ScriptedProvider::new().respond(
+            "coder",
+            ScriptedResponse::error(ErrorObject::new(ErrorCode::ModelFailed, "p is down")),
+        ));
+        let other = provider(&[("coder", json!({"text": "ok"}))]);
+        let builder = Counting {
+            calls: calls.clone(),
+            broken,
+        };
+        let engine = harness
+            .builder()
+            .controller("c", controller(FnController::new(asking)))
+            .model_provider("p", failing.clone())
+            .model_provider("q", other.clone())
+            .context_builder("counting", Arc::new(builder))
+            .build()
+            .unwrap();
+        let (_, result) = run(&engine, "r", json!({"args": chat("?")}), config.clone()).await;
+        let status = if broken {
+            assert_eq!(cause(&result)["message"], "no context");
+            RunStatus::Failed
+        } else {
+            RunStatus::Completed
+        };
+        assert_eq!(result.status, status, "{result:?}");
+        let seen = (
+            calls.load(Ordering::SeqCst),
+            failing.calls().len(),
+            other.calls().len(),
+        );
+        assert_eq!(seen, asked, "broken: {broken}");
+    }
 }

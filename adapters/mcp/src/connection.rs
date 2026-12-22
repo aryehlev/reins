@@ -14,6 +14,7 @@
 //!   `notifications/message` to the diagnostics, the rest is ignored.
 
 use std::collections::HashMap;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -279,7 +280,7 @@ pub(crate) struct Connection {
     shared: Arc<Shared>,
     outbox: mpsc::UnboundedSender<Line>,
     controls: Arc<Controls>,
-    supervisor: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    supervisor: tokio::sync::Mutex<Option<JoinHandle<Option<ExitStatus>>>>,
     pid: Option<u32>,
 }
 
@@ -468,6 +469,16 @@ impl Connection {
         let _ = supervisor.await;
     }
 
+    /// How the server exited, when it did so by itself, or does within `within`; its standard
+    /// error has been passed on then.
+    pub async fn exit_status(&self, within: Duration) -> Option<ExitStatus> {
+        let mut supervisor = self.supervisor.lock().await;
+        let ended = tokio::time::timeout(within, supervisor.as_mut()?).await;
+        let status = ended.ok()?;
+        *supervisor = None;
+        status.ok()?
+    }
+
     /// Kill the server at once.
     pub async fn kill(&self) {
         self.shared.end(Ended::Stopped);
@@ -528,6 +539,12 @@ const STDERR_FLUSH: Duration = Duration::from_millis(500);
 /// once; the bound is for a process that escaped the server's group or job and holds the pipe open.
 const OUTPUT_FLUSH: Duration = Duration::from_secs(2);
 
+/// How long a server that does not read its input any more has to exit before it is killed: mostly
+/// it is exiting, and then it is known how.
+const EXIT_FLUSH: Duration = Duration::from_millis(500);
+
+/// Serve the server's output until the server is gone. Returns how it exited, when it did so by
+/// itself.
 async fn supervise(
     (mut child, containment): (Child, Containment),
     stdout: ChildStdout,
@@ -536,7 +553,7 @@ async fn supervise(
     outbox: mpsc::UnboundedSender<Line>,
     controls: Arc<Controls>,
     grace: Duration,
-) {
+) -> Option<ExitStatus> {
     let group = child.id();
     let mut guard = GroupGuard(group);
     let reading = read(stdout, &shared, &outbox, &controls, group);
@@ -561,11 +578,18 @@ async fn supervise(
                 })
         }
     };
-    if killed {
-        process::kill(&mut child).await;
+    let status = if !killed {
+        wind_down(&mut child, &shared, &controls, grace).await
+    } else if shared.lock().ended == Some(Ended::InputClosed)
+        && tokio::time::timeout(EXIT_FLUSH, process::exited(&mut child))
+            .await
+            .is_ok()
+    {
+        reap(&mut child, &shared).await
     } else {
-        wind_down(&mut child, &shared, &controls, grace).await;
-    }
+        process::kill(&mut child).await;
+        None
+    };
     guard.0 = None;
     // On Windows, closing the server's own job object ends whatever is left of its tree.
     if let Some(containment) = containment {
@@ -574,6 +598,7 @@ async fn supervise(
     if let Some(stderr) = stderr {
         let _ = tokio::time::timeout(STDERR_FLUSH, stderr).await;
     }
+    status
 }
 
 /// Read the server's output until it ends or the server must be killed; true when it must.
@@ -751,21 +776,31 @@ fn roots_in_flight(state: &State) -> Vec<Value> {
     roots
 }
 
+/// Reap a server that has exited. Its group is still reserved until then: what is left of it is
+/// killed first.
+async fn reap(child: &mut Child, shared: &Shared) -> Option<ExitStatus> {
+    process::signal_group(child.id(), Signal::Kill);
+    let status = child.wait().await.ok()?;
+    shared.say(&format!("exited: {status}"));
+    Some(status)
+}
+
 /// The server closed its output: give it `grace` to exit, then SIGTERM, then SIGKILL. Whatever
-/// is left of its process group is killed once it has exited.
-async fn wind_down(child: &mut Child, shared: &Shared, controls: &Controls, grace: Duration) {
+/// is left of its process group is killed once it has exited. Returns how it exited, when it was
+/// not told to.
+async fn wind_down(
+    child: &mut Child,
+    shared: &Shared,
+    controls: &Controls,
+    grace: Duration,
+) -> Option<ExitStatus> {
     let group = child.id();
     let mut terminated = false;
     loop {
         tokio::select! {
+            biased;
             () = process::exited(child) => {
-                // The group of the server is still reserved while it is not reaped: kill what is
-                // left of it first, then reap.
-                process::signal_group(group, Signal::Kill);
-                if let Ok(status) = child.wait().await {
-                    shared.say(&format!("exited: {status}"));
-                }
-                return;
+                return reap(child, shared).await.filter(|_| !terminated);
             }
             () = controls.terminate.notified(), if !terminated => {
                 process::signal_group(group, Signal::Terminate);
@@ -783,4 +818,5 @@ async fn wind_down(child: &mut Child, shared: &Shared, controls: &Controls, grac
     }
     shared.say("did not exit after closing its output; it is killed");
     process::kill(child).await;
+    None
 }

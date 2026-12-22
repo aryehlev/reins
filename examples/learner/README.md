@@ -21,13 +21,12 @@ round 1: version 0 works on itself
 version 1 solves 3 of 4 projects, and 1 of 2 in the exam
 round 2: version 1 works on itself
   how it works   Tell the model what initials_of() writes.
-                 -> refused before it ran: it names initials_of, but it must not know the projects that measure it
+                 -> refused before it ran: it says 'initials_of', but it must not know the projects that measure it
                  Show the model the tests that it has to pass.
                  -> 4 of 4, now also initials, with -2% tokens
   what it knows  Add the whole style guide.
                  -> 3 of 4, with +425% tokens: it does not help
-                 Leave it as it is: more rules cost tokens in every run.
-                 -> it proposes no change
+                 no change: More rules cost tokens in every run.
   merged         Take the one that helped.
                  -> 4 of 4, now also initials, with -2% tokens
 version 2 solves 4 of 4 projects, and 2 of 2 in the exam
@@ -46,9 +45,11 @@ The example itself does not change. `--keep DIR` keeps every version in `DIR`, a
 2. **Probe.** Each change runs by itself on the practice projects. It goes on only if it solves something new, or loses
    nothing and saves tokens.
 3. **Merge.** The current version makes one change out of those that helped. That one is measured too, and then
-   [`rules.py`](rules.py) decides whether it replaces the current version.
+   [`rules.py`](rules.py) decides whether it replaces the current version. It also has to show that it can still make a
+   change, because that is its next task.
 
-Proposing, probing and merging are ordinary Reins runs, and `probe` and `decide` are ordinary tools of the host.
+All of these are ordinary Reins runs. The checks that they have to pass, `tests` and `measure`, are ordinary tools of
+the host.
 
 ## What keeps it honest
 
@@ -57,25 +58,30 @@ A harness that may change itself can also learn to cheat. So these rules are not
 - **It cannot say that it is better.** Reins completes a run only when the required check passed on exactly the files it
   hands over. Here the check is the measurement.
 - **It cannot edit the tests.** In a project, the policy allows changes to the source file and to nothing else.
-- **It cannot learn the answers.** A change that names a project's file or function is refused before it runs.
-- **It cannot train for the exam.** It is told what went wrong in `projects/practice`. The projects in `projects/exam`
+- **It may not know the projects.** A change is refused before it runs if it contains the name of a project's file,
+  function or class, or a longer text from its tests.
+- **It is not told about the exam.** It hears what went wrong in `projects/practice`. The projects in `projects/exam`
   are measured for you, and decide nothing. If practice goes up and the exam does not, it learned the wrong things.
-- **It cannot win with luck or money.** The first version is measured three times, and a gain has to be larger than the
-  distance between those results. A gain also may cost only so many more tokens.
+- **Luck and money count for little.** The first version is measured three times. A gain has to be larger than the
+  distance between those results, and it may cost only so many more tokens.
+
+They make cheating harder, not impossible. The code of a project runs in the same process as its tests, so it could
+print what a passed test prints. A search for names does not find a paraphrase, and a harness can keep notes elsewhere
+on your disk. So read what a version writes, not only its score.
 
 ## Where the ideas come from
 
 | Idea here | From |
 |---|---|
 | Two different changes, each measured by itself, then merged; every version kept with what is known about it | [Harness²](https://arxiv.org/pdf/2610.14224), Google Cloud AI Research and Northwestern University |
-| Changes get smaller; a gain must be above the noise and worth its tokens; never fall below the best version; the exam decides nothing; after a stall, try something else | [RRSI](https://arxiv.org/pdf/2609.24972), Google Cloud AI Research |
-| After a stall, go on from another version, drawn by how much it solves and how often it was worked on | [AutoHarness](https://arxiv.org/pdf/2603.03329), Google DeepMind |
+| Changes get smaller; a gain must be above the noise and worth its tokens; no version far below the best one; kinds of change that bring nothing should go; the exam decides nothing; after a stall, try something else | [RRSI](https://arxiv.org/pdf/2609.24972), Google Cloud AI Research and others |
+| Draw the version to go on from, by how much it solves and how often it was worked on (there in every step, here after a stall) | [AutoHarness](https://arxiv.org/pdf/2603.03329), Google DeepMind |
 | Measure every version, because improvements do not add up by themselves | [Improving the Improver](https://arxiv.org/pdf/2612.14010), Carnegie Mellon University |
 
-This is a small example and not a copy of their systems. Harness² learns across many tasks and reads its library of
-versions; here a harness sees the history of changes, and the library is only a place to go on from. RRSI has a second
-model that looks for leaked answers; here it is a search for names, which misses a paraphrase. The price of a gain is
-much more generous than theirs, because one project of four is a large step.
+This is a small example and not a copy of their systems. Harness² needs no tests: it learns from what its runs did,
+over many tasks, and reads its library of versions. Here tests decide, and the library is only a place to go on from.
+RRSI has a second model that looks for leaked answers; here it is a search for names. And because one project of four
+is a large step, it may cost 150% more tokens here.
 
 ## With a live model
 
@@ -88,8 +94,8 @@ ANTHROPIC_API_KEY=... python3 examples/learner/learn.py --keep my-harness MODEL
   Use a container or a virtual machine.
 - **The projects are too easy.** They only make the idea visible, and a current model may solve them all at once. Add
   your own to `projects/practice` and `projects/exam`: a directory `<name>` with `goal.txt`, `<name>.py` and
-  `test_<name>.py`.
-- **It costs many runs.** One measurement is every practice project twice. Each round has at least three, and more when
-  the harness tries again. `--rounds`, `--trials` and `--parallel` set how many.
+  `test_<name>.py`. No test may be skipped.
+- **It costs many runs.** One measurement is every practice project twice. A round has up to three measurements, and
+  more when the harness tries again. `--rounds` and `--trials` set how many, `--parallel` how many at a time.
 - **This has not been tried with a live model yet.** The scripted model shows how the machinery works, not how much a
   real model would learn.

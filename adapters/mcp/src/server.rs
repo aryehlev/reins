@@ -124,6 +124,9 @@ pub(crate) struct Retry {
     pub state: Option<String>,
 }
 
+/// How long a failed start waits to learn how a server exited whose streams have ended.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
 struct Live {
     link: Link,
     session: Session,
@@ -490,12 +493,13 @@ impl McpServer {
         let mut link = self.connect()?;
         let opened = match session::open(&link, &self.label, probe, false, &self.config, &say).await
         {
-            Err(session::Failure::EndedDuringProbe(how)) => {
+            Err(session::Failure::Ended(how, session::PROBE)) => {
                 // Some legacy servers exit on any request before `initialize`.
                 self.say(&format!(
-                        "{} during the version probe: a legacy server; starting it again for initialize",
-                        how.describe("it")
-                    ));
+                    "{} during {}: a legacy server; starting it again for initialize",
+                    how.describe("it"),
+                    session::PROBE
+                ));
                 link = self.connect()?;
                 session::open(&link, &self.label, probe, true, &self.config, &say).await
             }
@@ -503,20 +507,11 @@ impl McpServer {
         };
         let session = match opened {
             Ok(session) => session,
-            Err(failure) => {
-                link.kill().await;
-                return Err(match failure {
-                    session::Failure::Failed(message) => message,
-                    session::Failure::EndedDuringProbe(how) => how.describe(&self.label),
-                });
-            }
+            Err(failure) => return Err(self.failed(&link, failure).await),
         };
         let listed = match session::list_tools(&link, &session, &self.label).await {
             Ok(listed) => listed,
-            Err(message) => {
-                link.kill().await;
-                return Err(message);
-            }
+            Err(failure) => return Err(self.failed(&link, failure).await),
         };
         let (tools, skipped) = self.define(listed, link.is_http()).await;
         for skip in &skipped {
@@ -543,6 +538,32 @@ impl McpServer {
             }),
         };
         Ok(Live { link, session })
+    }
+
+    /// End the link of a start that failed, and say why it failed. What the server wrote to its
+    /// standard error may hold secrets, and a run and a model see the message: it says only where
+    /// that text went.
+    async fn failed(&self, link: &Link, failure: session::Failure) -> String {
+        let (how, during) = match failure {
+            session::Failure::Ended(how, during) => (how, during),
+            session::Failure::Failed(message) => {
+                link.kill().await;
+                return message;
+            }
+        };
+        let status = link.exit_status(EXIT_WAIT).await;
+        link.kill().await;
+        let Some(status) = status else {
+            return format!("{} during {during}", how.describe(&self.label));
+        };
+        let output = match self.options.diagnostics {
+            Some(_) => "went to the diagnostics",
+            None => "was discarded, because diagnostics are off",
+        };
+        format!(
+            "{} exited during {during} ({status}); its standard error {output}",
+            self.label
+        )
     }
 
     /// The tools of a listing that can be offered, and the others with the reason. It yields

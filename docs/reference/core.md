@@ -1086,9 +1086,9 @@ enters:
 | Where | Error |
 |---|---|
 | `start`, `signal`, `resolve` | `invalid_message`, with `data.path` into the parameters |
-| A decision: `state`, `args`, `output`, the `schema` of an `input`, the `data` of a `fail` or of an `emit` | `controller_failed`, with that `invalid_message` as `data.cause` |
+| A decision: `state`, `args`, `output`, the `schema` of an `input`, the `input` of a child, the `data` of a `fail` or of an `emit` | `controller_failed`, with that `invalid_message` as `data.cause` |
 | The value of a tool or a model, or the `data` of evidence | `validation_failed`, stage `output` |
-| The `data` of an error of a tool or a model | `tool_failed` or `model_failed`, with the error without its `data` as `data.cause` |
+| The `data` of an error of a tool, a model or a context builder | `tool_failed`, or `model_failed` for the other two, with the error without its `data` as `data.cause` |
 | A piece of a stream | Dropped. The call goes on. |
 
 Each has `data.reason` `too_deep`, `data.limit` and `data.path`.

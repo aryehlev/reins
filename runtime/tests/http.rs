@@ -1454,6 +1454,33 @@ async fn a_start_the_settings_do_not_allow_is_denied_naming_the_settings_as_its_
     server.stop().await;
 }
 
+/// A host that uses HTTP serves nothing (section 11.4): a start that names a controller or a
+/// policy of kind `host` is refused at that member, and the message names what works instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_needs_a_serving_host_is_refused_with_what_works_instead() {
+    let server = Server::start().await;
+    server.announce(worker_provides()).await;
+    for (member, instead) in [
+        ("controller", ["a remote worker", "a built-in controller"]),
+        ("policy", ["a static policy", "served by a remote worker"]),
+    ] {
+        let mut params = remote_run("r1", false);
+        params["config"][member] = json!({"kind": "host", "name": "mine"});
+        let refused = server.post("/v1/runs", params).await;
+        assert_eq!(refused.code(), "validation_failed", "{:?}", refused.json());
+        let data = refused.data();
+        assert_eq!(data["stage"], "config", "{data}");
+        assert_eq!(data["path"], format!("/config/{member}/kind"), "{data}");
+        let body = refused.json();
+        let message = body["error"]["message"].as_str().unwrap();
+        for way in instead {
+            assert!(message.contains(way), "{way}: {message}");
+        }
+        assert_eq!(server.get("/v1/runs/r1/result").await.status, 404);
+    }
+    server.stop().await;
+}
+
 /// A client that gives up on a slow `start` (its own time limit, a lost network) and closes the
 /// connection leaves nothing half done: the operation runs to its end, as it does over pipes, so
 /// the run exists, a repeated `start` is told so, and no worker is left without a run.

@@ -1166,7 +1166,8 @@ class Runner {
   private readonly runtime: string;
   private readonly tmp: string;
   private readonly args: string[];
-  private readonly httpLeaseMs: number;
+  /** The setting http.lease_ms, over HTTP; the runtime's default when the scenario has none. */
+  private readonly httpLeaseMs: number | undefined;
   readonly host: Host;
   // Over HTTP: the runtime serving the endpoint, the clients of the other principals, the
   // background subscriptions and the remote worker processes.
@@ -1177,7 +1178,7 @@ class Runner {
   private readonly background = new Map<string, Collector>();
   private readonly workers: RemoteWorker[] = [];
 
-  constructor(runtime: string, tmp: string, args: string[], host: Host, http = false, remote: JsonMap = {}, httpLeaseMs = 1000) {
+  constructor(runtime: string, tmp: string, args: string[], host: Host, http = false, remote: JsonMap = {}, httpLeaseMs?: number) {
     this.runtime = runtime;
     this.tmp = tmp;
     this.args = args;
@@ -1228,8 +1229,7 @@ class Runner {
       runtime: this.runtime,
       dir: join(this.tmp, ".http"),
       principals,
-      // Short leases make a served handler learn of a cancellation within half a second.
-      http: { lease_ms: this.httpLeaseMs, heartbeat_ms: 1000 },
+      http: { heartbeat_ms: 1000, ...(this.httpLeaseMs === undefined ? {} : { lease_ms: this.httpLeaseMs }) },
       args: this.args,
       cwd: this.tmp,
     });

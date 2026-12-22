@@ -1081,7 +1081,16 @@ async fn discard_removes_a_fork_and_refuses_the_default_workspace() {
 // ----------------------------------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
+    let output = git_output(dir, args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
         .args([
             // Newer versions of git start maintenance in the background after a commit.
             "-c",
@@ -1098,12 +1107,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z")
         .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z")
         .output()
-        .unwrap();
-    assert!(
-        status.status.success(),
-        "{}",
-        String::from_utf8_lossy(&status.stderr)
-    );
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1364,6 +1368,442 @@ async fn git_tools_in_a_copy_see_no_repository_above_it() {
             }
         }
     }
+}
+
+/// A local workspace on `root`.
+async fn local(state: &Path, root: &Path) -> Arc<DirWorkspace> {
+    let spec = DirWorkspaces::spec(WorkspaceKind::Local, root, vec![EffectClass::FsRead]);
+    let (run, id) = (
+        RunId::new("run_1").unwrap(),
+        WorkspaceId::new("ws_1").unwrap(),
+    );
+    let provider = DirWorkspaces::new(state).unwrap();
+    let request = OpenWorkspace::new(run, id, spec);
+    provider.open_dir(request).await.unwrap()
+}
+
+fn write(root: &Path, files: &[(&str, &str)]) {
+    for (path, content) in files {
+        let full = root.join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, content).unwrap();
+    }
+}
+
+fn commit(root: &Path, message: &str) {
+    git(root, &["add", "--all"]);
+    git(root, &["commit", "--quiet", "--allow-empty", "-m", message]);
+}
+
+/// Every git tool with its executor.
+struct GitTools {
+    status: GitStatus,
+    diff: GitDiff,
+    log: GitLog,
+    show: GitShow,
+}
+
+fn git_tools() -> GitTools {
+    let executor = Arc::new(Executor::new());
+    GitTools {
+        status: GitStatus::new(executor.clone()),
+        diff: GitDiff::new(executor.clone()),
+        log: GitLog::new(executor.clone()),
+        show: GitShow::new(executor),
+    }
+}
+
+async fn text(tool: &dyn Tool, workspace: &Arc<DirWorkspace>, args: Value) -> String {
+    let output = invoke(tool, workspace, args.clone())
+        .await
+        .unwrap_or_else(|error| panic!("{args}: {error:?}"));
+    let text = output["text"].as_str().unwrap().to_owned();
+    if output["truncated"] == false {
+        assert_eq!(output["bytes"], text.len(), "{args}");
+    }
+    text
+}
+
+fn subjects(log: &Value) -> Vec<&str> {
+    let commits = log["commits"].as_array().unwrap().iter();
+    commits
+        .map(|commit| commit["subject"].as_str().unwrap())
+        .collect()
+}
+
+/// The directory of a part of a repository: a name that git quotes, where the platform has one.
+const PART: &str = if cfg!(windows) {
+    "[pa rt] é"
+} else {
+    "[pa rt] \"é\""
+};
+
+/// A repository with `PART` in it, and in every other place content that contains `SECRET`. Its
+/// commits: `first`, `outside`, which changes nothing in the part, and `both`.
+fn repository_with_a_part(root: &Path) -> PathBuf {
+    fs::create_dir_all(root).unwrap();
+    git(root, &["init", "--quiet", "-b", "main"]);
+    let part = root.join(PART);
+    write(
+        &part,
+        &[
+            ("a.txt", "one\n"),
+            ("-dash", "dash\n"),
+            ("sp ace é.txt", "space\n"),
+            ("sub/b.txt", "b\n"),
+        ],
+    );
+    let inner = format!("other/{PART}/a.txt");
+    write(
+        root,
+        &[
+            ("secret.txt", "SECRET 1\n"),
+            (&inner, "SECRET inner\n"),
+            ("other/moved.txt", "SECRET moved\n"),
+        ],
+    );
+    commit(root, "first");
+    write(root, &[("secret.txt", "SECRET 2\n")]);
+    commit(root, "outside");
+    write(root, &[("secret.txt", "SECRET 3\n")]);
+    write(&part, &[("a.txt", "two\n")]);
+    commit(root, "both");
+    part
+}
+
+/// The file tools refuse `../x`, and in a workspace that is a part of its repository the git tools
+/// showed all of the repository, with paths that no other tool takes.
+#[tokio::test]
+async fn git_tools_keep_to_a_workspace_inside_of_a_repository() {
+    if !has("git") {
+        eprintln!("git is not installed; skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let part = repository_with_a_part(&root);
+    let ws = &local(&dir.path().join("state"), &part).await;
+    let tools = git_tools();
+
+    let clean = invoke(&tools.status, ws, json!({})).await.unwrap();
+    assert_eq!(
+        clean,
+        json!({"branch": "main", "clean": true, "entries": []})
+    );
+    write(
+        &root,
+        &[("secret.txt", "SECRET 4\n"), ("new.txt", "SECRET\n")],
+    );
+    let only_outside = invoke(&tools.status, ws, json!({})).await.unwrap();
+    assert_eq!(only_outside, clean);
+    assert_eq!(text(&tools.diff, ws, json!({})).await, "");
+
+    write(&part, &[("a.txt", "three\n"), ("new é.txt", "n\n")]);
+    let moved = format!("{PART}/moved.txt");
+    git(&root, &["mv", "other/moved.txt", &moved]);
+    git(
+        &root,
+        &["mv", &format!("{PART}/-dash"), &format!("{PART}/dash")],
+    );
+    let status = invoke(&tools.status, ws, json!({})).await.unwrap();
+    assert_eq!(
+        status["entries"],
+        json!([
+            {"path": "a.txt", "status": " M"},
+            {"path": "dash", "status": "R ", "from": "-dash"},
+            {"path": "moved.txt", "status": "A "},
+            {"path": "new é.txt", "status": "??"},
+        ])
+    );
+
+    let diff = text(&tools.diff, ws, json!({})).await;
+    assert!(
+        diff.starts_with("diff --git a/a.txt b/a.txt\n") && diff.ends_with("-two\n+three\n"),
+        "{diff}"
+    );
+    let stat = text(&tools.diff, ws, json!({"stat": true})).await;
+    assert!(stat.starts_with(" a.txt | 2 +-\n 1 file"), "{stat}");
+    // The moved file is a new one here: where it was is not told.
+    let staged = text(&tools.diff, ws, json!({"staged": true})).await;
+    assert!(
+        staged.contains("+++ b/moved.txt") && !staged.contains("other"),
+        "{staged}"
+    );
+    for revision in ["HEAD~2..HEAD", "HEAD~2...HEAD", "HEAD^!"] {
+        let diff = text(&tools.diff, ws, json!({"revision": revision})).await;
+        assert!(
+            diff.starts_with("diff --git a/a.txt b/a.txt\n") && diff.ends_with("-one\n+two\n"),
+            "{revision}: {diff}"
+        );
+    }
+    let args = json!({"revision": "HEAD~2", "paths": ["./sub/../a.txt"]});
+    let diff = text(&tools.diff, ws, args).await;
+    assert!(diff.ends_with("-one\n+three\n"), "{diff}");
+    let elsewhere = text(
+        &tools.diff,
+        ws,
+        json!({"revision": "HEAD~2", "paths": ["sub"]}),
+    )
+    .await;
+    assert_eq!(elsewhere, "");
+
+    let log = invoke(&tools.log, ws, json!({})).await.unwrap();
+    assert_eq!(subjects(&log), ["both", "first"]);
+    let log = invoke(&tools.log, ws, json!({"revision": "HEAD~1"}))
+        .await
+        .unwrap();
+    assert_eq!(subjects(&log), ["first"]);
+    let log = invoke(&tools.log, ws, json!({"paths": ["sp ace é.txt"]}))
+        .await
+        .unwrap();
+    assert_eq!(subjects(&log), ["first"]);
+
+    let show = text(&tools.show, ws, json!({"revision": "HEAD"})).await;
+    assert!(
+        show.contains("\n    both\n\ndiff --git a/a.txt b/a.txt\n") && !show.contains("SECRET"),
+        "{show}"
+    );
+    // A commit that changes nothing here has a message and no patch.
+    let show = text(&tools.show, ws, json!({"revision": "HEAD~1"})).await;
+    assert!(show.ends_with("\n    outside\n"), "{show}");
+    git(&root, &["tag", "-a", "v1", "-m", "a tag", "HEAD~2"]);
+    for (revision, path, content) in [
+        ("HEAD", "a.txt", "two\n"),
+        ("HEAD~2", "a.txt", "one\n"),
+        ("v1", "sub/b.txt", "b\n"),
+        ("main@{0}", "-dash", "dash\n"),
+        (":/first", "sub/../sp ace é.txt", "space\n"),
+    ] {
+        let args = json!({"revision": revision, "path": path});
+        assert_eq!(
+            text(&tools.show, ws, args).await,
+            content,
+            "{revision} {path}"
+        );
+    }
+    let tree = text(&tools.show, ws, json!({"revision": "HEAD", "path": "sub"})).await;
+    assert!(tree.ends_with(":./sub\n\nb.txt\n"), "{tree}");
+}
+
+/// A revision can name files and trees too, from the top of the repository.
+#[tokio::test]
+async fn a_revision_does_not_lead_out_of_the_workspace() {
+    if !has("git") {
+        eprintln!("git is not installed; skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let part = repository_with_a_part(&root);
+    let ws = &local(&dir.path().join("state"), &part).await;
+    let tools = git_tools();
+    let all: [&dyn Tool; 3] = [&tools.diff, &tools.log, &tools.show];
+
+    let id = |name: &str| {
+        let output = git_output(&root, &["rev-parse", name]);
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let (blob, tree) = (id("HEAD:secret.txt"), id("HEAD:other"));
+    let range = format!("HEAD~1..{tree}");
+    for revision in [
+        "HEAD:../secret.txt",
+        "HEAD:secret.txt",
+        "HEAD:no-such-file",
+        "HEAD:",
+        "HEAD:./a.txt",
+        ":secret.txt",
+        ":0:secret.txt",
+        ":../secret.txt",
+        "HEAD:other",
+        "HEAD^{tree}",
+        &blob,
+        &tree,
+        &range,
+    ] {
+        let mut messages = Vec::new();
+        for tool in all {
+            let error = invoke(tool, ws, json!({"revision": revision})).await;
+            let error = error.expect_err(revision);
+            assert_eq!(
+                error.code,
+                ErrorCode::ValidationFailed,
+                "{revision}: {error:?}"
+            );
+            messages.push(error.message);
+        }
+        let with_path = json!({"revision": revision, "path": "a.txt"});
+        let error = invoke(&tools.show, ws, with_path)
+            .await
+            .expect_err(revision);
+        assert_eq!(
+            error.code,
+            ErrorCode::ValidationFailed,
+            "{revision}: {error:?}"
+        );
+        messages.push(error.message);
+        // One message, whether the file exists or not.
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.contains("must name a commit: the workspace")),
+            "{revision}: {messages:?}"
+        );
+    }
+
+    // The path does not become a part of the revision (here the end of a search for a message).
+    let message = format!("both:{PART}/a");
+    write(&root, &[("secret.txt", "SECRET 5\n")]);
+    commit(&root, &message);
+    let args = json!({"revision": "HEAD^{/both", "path": "a}"});
+    let error = invoke(&tools.show, ws, args).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ToolFailed, "{error:?}");
+    let two = json!({"revision": "HEAD~1..HEAD", "path": "a.txt"});
+    let error = invoke(&tools.show, ws, two).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+    let unknown = invoke(&tools.show, ws, json!({"revision": "no-such-rev"})).await;
+    assert_eq!(unknown.unwrap_err().code, ErrorCode::ToolFailed);
+    for path in ["../secret.txt", "sub/../../secret.txt", "/etc/hosts"] {
+        let args = json!({"revision": "HEAD", "path": path});
+        let error = invoke(&tools.show, ws, args).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{path}");
+        for tool in [&tools.diff as &dyn Tool, &tools.log] {
+            let error = invoke(tool, ws, json!({"paths": [path]}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{path}");
+        }
+    }
+}
+
+/// Git writes the paths of a combined diff from the top of the repository.
+#[tokio::test]
+async fn merges_and_conflicts_inside_of_a_repository_have_paths_of_the_workspace() {
+    if !has("git") {
+        eprintln!("git is not installed; skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let part = repository_with_a_part(&root);
+    git(&root, &["switch", "--quiet", "-c", "side", "HEAD~1"]);
+    write(&root, &[("secret.txt", "SECRET side\n")]);
+    write(&part, &[("a.txt", "side\n")]);
+    commit(&root, "side");
+    git(&root, &["switch", "--quiet", "main"]);
+    assert!(!git_output(&root, &["merge", "side"]).status.success());
+    let ws = &local(&dir.path().join("state"), &part).await;
+    let tools = git_tools();
+
+    let status = invoke(&tools.status, ws, json!({})).await.unwrap();
+    assert_eq!(
+        status["entries"],
+        json!([{"path": "a.txt", "status": "UU"}])
+    );
+    let diff = text(&tools.diff, ws, json!({})).await;
+    assert!(
+        diff.starts_with("diff --cc a.txt\n") && diff.contains("\n--- a/a.txt\n+++ b/a.txt\n@@@"),
+        "{diff}"
+    );
+    assert!(!diff.contains("SECRET"), "{diff}");
+    let stat = text(&tools.diff, ws, json!({"stat": true})).await;
+    assert!(stat.starts_with(" a.txt | Unmerged\n"), "{stat}");
+
+    write(&root, &[("secret.txt", "SECRET merged\n")]);
+    write(&part, &[("a.txt", "merged\n")]);
+    commit(&root, "merge");
+    let show = text(&tools.show, ws, json!({"revision": "HEAD"})).await;
+    assert!(
+        show.contains("\n    merge\n\ndiff --cc a.txt\n") && show.ends_with("++merged\n"),
+        "{show}"
+    );
+    assert!(!show.contains("SECRET"), "{show}");
+}
+
+/// A workspace that is the top of a work tree (also of a submodule or a linked work tree) holds
+/// all of it, and so does a bare repository.
+#[tokio::test]
+async fn git_tools_at_the_top_of_a_repository_show_all_of_it() {
+    if !has("git") {
+        eprintln!("git is not installed; skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "--quiet", "-b", "main"]);
+    write(&root, &[("app/a.txt", "one\n")]);
+    commit(&root, "first");
+    commit(&root, "empty");
+    let tools = git_tools();
+    let state = |name: &str| dir.path().join("states").join(name);
+
+    let bare = dir.path().join("bare.git");
+    git(
+        &root,
+        &["clone", "--quiet", "--bare", ".", bare.to_str().unwrap()],
+    );
+    let linked = dir.path().join("linked");
+    git(
+        &root,
+        &["worktree", "add", "--quiet", linked.to_str().unwrap()],
+    );
+    for (name, top) in [("top", &root), ("bare", &bare), ("linked", &linked)] {
+        let ws = &local(&state(name), top).await;
+        let log = invoke(&tools.log, ws, json!({})).await.unwrap();
+        assert_eq!(subjects(&log), ["empty", "first"], "{name}");
+        for args in [
+            json!({"revision": "HEAD", "path": "app/a.txt"}),
+            json!({"revision": "HEAD:app/a.txt"}),
+            json!({"revision": "HEAD^{tree}", "path": "app/a.txt"}),
+        ] {
+            assert_eq!(text(&tools.show, ws, args).await, "one\n", "{name}");
+        }
+        let show = text(&tools.show, ws, json!({"revision": "HEAD~1"})).await;
+        assert!(
+            show.contains("diff --git a/app/a.txt b/app/a.txt"),
+            "{show}"
+        );
+    }
+    // A directory of the bare repository is not the repository.
+    let ws = &local(&state("refs"), &bare.join("refs")).await;
+    let error = invoke(&tools.log, ws, json!({})).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ToolFailed);
+
+    let ws = &local(&state("part"), &linked.join("app")).await;
+    let log = invoke(&tools.log, ws, json!({})).await.unwrap();
+    assert_eq!(subjects(&log), ["first"]);
+    let args = json!({"revision": "HEAD", "path": "a.txt"});
+    assert_eq!(text(&tools.show, ws, args).await, "one\n");
+
+    let sub = root.join("app/sub");
+    fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "--quiet", "-b", "main"]);
+    write(&sub, &[("s.txt", "s\n")]);
+    commit(&sub, "of the submodule");
+    commit(&root, "with a submodule");
+    write(&sub, &[("s.txt", "changed\n")]);
+    let ws = &local(&state("sub"), &sub).await;
+    let log = invoke(&tools.log, ws, json!({})).await.unwrap();
+    assert_eq!(subjects(&log), ["of the submodule"]);
+    let status = invoke(&tools.status, ws, json!({})).await.unwrap();
+    assert_eq!(
+        status["entries"],
+        json!([{"path": "s.txt", "status": " M"}])
+    );
+    let ws = &local(&state("app"), &root.join("app")).await;
+    let status = invoke(&tools.status, ws, json!({})).await.unwrap();
+    assert_eq!(status["entries"], json!([{"path": "sub", "status": " M"}]));
+    let show = text(&tools.show, ws, json!({"revision": "HEAD"})).await;
+    assert!(show.contains("diff --git a/sub b/sub"), "{show}");
+
+    // A work tree elsewhere is not the workspace.
+    git(
+        &root,
+        &["config", "core.worktree", linked.to_str().unwrap()],
+    );
+    let ws = &local(&state("elsewhere"), &root).await;
+    let error = invoke(&tools.status, ws, json!({})).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ToolFailed, "{error:?}");
 }
 
 // ----------------------------------------------------------------------------------------

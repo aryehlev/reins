@@ -4,7 +4,7 @@
 // SQLite store shared by two agents.
 
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 
 import {
@@ -27,6 +27,7 @@ import {
   hostPolicy,
   hostTools,
   isCode,
+  local,
   memoryStore,
   policyAllow,
   policyDeny,
@@ -67,6 +68,29 @@ function configJSON(config: AgentConfig | Agent): Record<string, unknown> {
 const finisher = script(async (ctx) => ctx.success({ echoed: (ctx.task as { task?: string }).task ?? null }));
 
 describe("composition", () => {
+  test("a workspace takes a relative directory", () => {
+    // The runtime may be on another system than this process: only a path that is relative by the
+    // rules of both kinds of systems is taken from the current directory.
+    const here = process.cwd();
+    for (const [root, want] of [
+      ["project", join(here, "project")],
+      ["path/to/project", join(here, "path", "to", "project")],
+      ["../project", join(dirname(here), "project")],
+      [".", here],
+      ["/srv/project", "/srv/project"],
+      ["C:\\project", "C:\\project"],
+      ["c:/project", "c:/project"],
+      ["\\\\server\\share", "\\\\server\\share"],
+      ["\\\\?\\C:\\project", "\\\\?\\C:\\project"],
+      ["C:project", "C:project"], // the runtime refuses this and the next two
+      ["\\project", "\\project"],
+      ["", ""],
+    ] as const) {
+      assert.deepEqual(disposable(root, "fs.read"), { kind: "disposable", root: want, grants: ["fs.read"] });
+      assert.deepEqual(local(root), { kind: "local", root: want });
+    }
+  });
+
   test("the composed configuration of the plan's sketch", () => {
     const value = configJSON({
       model: anthropic("model-a"),
@@ -438,6 +462,22 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
     // Without provide the connection's set governs the controller.
     const agent = new Agent({ runtime: { runtime: needRuntime(), capabilities: ["signal", "emit"] }, loop: hostLoop("finisher", declaring("signal")) });
     await assert.rejects(agent.connect(step()), (error) => isCode(error, "validation_failed") && /negotiated \["emit"\],/.test(String(error)));
+  });
+
+  test("over HTTP an agent needs a client with a worker name to serve something", async (t) => {
+    const principals = [{ name: "host", host: true, workers: ["ts-host"] }];
+    const server = new HttpRuntime({ runtime: needRuntime(), dir: tempDir(t, "reins-ts-agent-http-"), principals });
+    t.after(() => server.close());
+    await server.start();
+    const client = await Client.connectHTTP(server.endpoint, server.tokens.get("host")!, step());
+    t.after(() => client.close());
+    const agent = new Agent({ client, model: servedModel("m", () => null), tools: tools.host(lint), loop: hostLoop("finisher", finisher) });
+    await assert.rejects(agent.start({ goal: "x" }, step()), (error) => {
+      assert.ok(isCode(error, "validation_failed"));
+      assert.match(String(error), /\(controller finisher, model m, tool lint\).*the option worker of Client\.connectHTTP/);
+      assert.doesNotMatch(String(error), /capability provide/);
+      return true;
+    });
   });
 
   test("an agent serves its policy over HTTP", async (t) => {

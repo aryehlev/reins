@@ -918,6 +918,55 @@ async fn withdrawn_model_fails_the_call() {
     host.assert_clean();
 }
 
+/// A context builder withdrawn while a run is active: the model call fails with the error an
+/// unknown builder gives (section 8.15), which is also what `start` answers from then on, and
+/// neither the builder nor the model is asked.
+#[tokio::test]
+async fn withdrawn_context_builder_fails_the_call_as_an_unknown_one() {
+    let host = Host::start();
+    host.hello_with(
+        every_capability(),
+        json!({"controllers": [{"name": "ctl"}], "models": [{"name": "hosted"}]}),
+    )
+    .await;
+    host.ok(
+        "provide",
+        json!({"provides": {"context_builders": [{"name": "notes"}]}}),
+    )
+    .await;
+    let extra = json!({
+        "models": {"coder": {"provider": "hosted"}},
+        "context": {"builder": "notes"},
+    });
+    host.ok("start", driven("r1", "ctl", extra.clone())).await;
+    let decide = host.next_request().await;
+    host.ok(
+        "provide",
+        json!({"withdraw": {"context_builders": ["notes"]}}),
+    )
+    .await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "model", "name": "coder", "args": {"q": 1}}),
+    )
+    .await;
+    let decide = host.next_request().await;
+    assert_eq!(decide["op"], "decide", "{decide}");
+    let error = &decide["event"]["error"];
+    assert_eq!(error["code"], "validation_failed", "{decide}");
+    assert_eq!(error["data"]["stage"], "config", "{decide}");
+    assert_eq!(error["data"]["path"], "/config/context/builder", "{decide}");
+    finish(&host, &decide).await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    assert!(sent(&host, "invoke").is_empty());
+
+    let refused = host.err("start", driven("r2", "ctl", extra)).await;
+    assert_eq!(&refused, error, "an unknown builder");
+    host.close().await;
+    host.assert_clean();
+}
+
 // --- adversarial ---------------------------------------------------------------------------
 
 /// Pipelined `provide` requests are applied in the order they were read: each reply shows the

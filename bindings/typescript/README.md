@@ -74,8 +74,10 @@ async function fixTests(project: string, model: reins.ModelBinding): Promise<voi
     const result = await run.result();
     console.log("result: ", result.status);
     if (result.status === "completed") {
-      const diff = await run.verifiedDiff(result.diffs[0]!);
-      await diff.applyTo(project); // only now does your project change
+      for (const change of result.diffs) { // empty when nothing had to change
+        const diff = await run.verifiedDiff(change);
+        await diff.applyTo(project); // only now does your project change
+      }
     } else {
       console.log("reason: ", result.error);
     }
@@ -87,9 +89,11 @@ async function fixTests(project: string, model: reins.ModelBinding): Promise<voi
 
 The *loop* decides each next step, the *policy* says which tool calls may run, and `grants` lists the kinds of side
 effect a run may have at all.
-Try it on your own project with `await fixTests("path/to/project", reins.anthropic("MODEL"))`. In a project with a
-`package.json`, require `npm.test` instead, which runs `npm test`. There are
-[checks for other languages](https://github.com/aryehlev/reins/blob/main/docs/reference/tools.md#checks).
+
+Try it on your own project with `await fixTests("path/to/project", reins.anthropic("MODEL"))`. Only a Rust project has
+the check `cargo.test`; without it the run fails with "blocked: the check cargo.test cannot run". In a project with a
+`package.json`, require `npm.test` instead, which runs `npm test`. The
+[list of checks](https://github.com/aryehlev/reins/blob/main/docs/reference/tools.md#checks) has the other languages.
 
 The examples below use the same three imports.
 
@@ -154,7 +158,8 @@ async function follow(run: reins.Run, after = 0): Promise<reins.RunResult> {
 ```
 
 - **Reconnect:** `follow(run, seq)` goes on after event `seq`. `await agent.run(id)` finds a run by its `run.id`. From 0
-  you see every request again, and answering one twice is refused with `already_resolved`.
+  you see every request again. A request takes one answer: the same one again is refused with `already_resolved`,
+  another one with `request_not_pending`.
 - **Stop:** leaving the loop only stops reading. To end the run, cancel it:
 
 ```ts

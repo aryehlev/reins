@@ -69,14 +69,16 @@ func fixTests(ctx context.Context, project string, model reins.ModelBinding) err
 	if result.Status != reins.StatusCompleted {
 		return fmt.Errorf("the run %s: %w", result.Status, result.Error)
 	}
-	if len(result.Diffs) == 0 {
-		return nil // nothing had to change
+	for _, change := range result.Diffs { // empty when nothing had to change
+		diff, err := run.VerifiedDiff(ctx, change)
+		if err != nil {
+			return err
+		}
+		if err := diff.ApplyTo(project); err != nil { // only now does your project change
+			return err
+		}
 	}
-	diff, err := run.VerifiedDiff(ctx, result.Diffs[0])
-	if err != nil {
-		return err
-	}
-	return diff.ApplyTo(project) // only now does your project change
+	return nil
 }
 
 var files = map[string]string{

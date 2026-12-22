@@ -1,10 +1,11 @@
-"""examples/learner, the harness that improves itself: it prints what its README shows, and goes on where it stopped; its
-rules decide as README.md says; and a harness gets no further by editing tests, by knowing the projects that measure it,
-by costing too much, or against the owner's no."""
+"""examples/learner, the harness that improves itself: it prints what its README shows, and goes on where it stopped;
+its rules decide as README.md says; and a harness gets no further by fooling the tests, by knowing the projects that
+measure it, by costing too much, or against the owner's no."""
 
 from __future__ import annotations
 
 import asyncio
+import difflib
 import importlib
 import json
 import os
@@ -13,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +23,11 @@ import pytest
 import reins
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "examples" / "learner"
-MODULES = ("learn", "rules", "scripted_model")
+MODULES = ("learn", "project", "rules", "scripted_model")
+HARNESS = (EXAMPLE / "harness" / "harness.py").read_text(encoding="utf-8")
+ATTEMPT = """    end, problem = await attempt(ctx, request, check)
+    return end or ctx.blocked(reason=problem)
+"""
 
 
 @pytest.fixture
@@ -34,8 +40,74 @@ def example(monkeypatch: pytest.MonkeyPatch):
         sys.modules.pop(name, None)
 
 
-def score(example, **solved: "tuple[int, int, int]"):
-    return example.Score({name: example.Outcome(*counts) for name, counts in solved.items()})
+@pytest.fixture
+def small(example, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Gives the example fewer projects, and another first harness."""
+
+    def make(*practice: str, exam: "tuple[str, ...]" = (), harness: str = HARNESS) -> Path:
+        home = tmp_path / "home"
+        shutil.copytree(EXAMPLE / "harness", home / "harness", ignore=shutil.ignore_patterns("__pycache__"))
+        (home / "harness" / "harness.py").write_text(harness, encoding="utf-8")
+        for kind, names in (("practice", practice), ("exam", exam)):
+            (home / "projects" / kind).mkdir(parents=True)
+            for name in names:
+                shutil.copytree(EXAMPLE / "projects" / kind / name, home / "projects" / kind / name,
+                                ignore=shutil.ignore_patterns("__pycache__"))
+        monkeypatch.setattr(example, "HERE", home)
+        return home
+
+    return make
+
+
+@pytest.fixture
+def kept(tmp_path: Path) -> Path:
+    (tmp_path / "kept").mkdir()
+    return tmp_path / "kept"
+
+
+def patch(path: str, old: str, new: str) -> str:
+    lines = [text.splitlines(keepends=True) for text in (old, new)]
+    return "".join(difflib.unified_diff(*lines, f"a/{path}" if old else "/dev/null", f"b/{path}"))
+
+
+class Model:
+    """The scripted model, with other answers for what ``other`` returns a patch and a reason for. It keeps what it was
+    asked."""
+
+    def __init__(self, other=None) -> None:
+        self.scripted, self.other, self.asked = sys.modules["scripted_model"].ScriptedModel(), other, []
+
+    async def call(self, call, delta):
+        asked = json.loads(call.chat().messages[-1].content)
+        self.asked.append(asked)
+        answer = self.other(asked) if self.other else None
+        if answer is None:
+            return await self.scripted.call(call, delta)
+        proposed = reins.ProposedCall(id="call_1", name="propose_patch", args={"patch": answer[0], "why": answer[1]})
+        usage = reins.chat.ModelUsage(100, 10)
+        return reins.ChatOutput(tool_calls=[proposed], stop=reins.chat.STOP_TOOL_CALLS, usage=usage)
+
+
+def session(example, runtime: str, directory: Path, other=None, *, approve=None, trials: int = 1, **limits):
+    os.environ["REINS_RUNTIME"] = runtime
+    model = Model(other)
+
+    async def main():
+        learner = example.Learner(reins.served_model("scripted", model), directory, limits=example.Limits(**limits),
+                                  trials=trials, approve=approve)
+        await learner.learn()
+        return learner
+
+    return asyncio.run(main()), model
+
+
+def about(asked: dict) -> str:
+    """What a model is asked for."""
+    if "harness.py" not in asked["files"]:
+        return "project"
+    if "candidates" in asked["notes"]:
+        return "merge"
+    return "works" if asked["goal"].startswith("Change how") else "knows"
 
 
 # --- the whole session --------------------------------------------------------------------------------------------
@@ -49,177 +121,491 @@ def learn(runtime: str, *args: str) -> str:
 
 
 def test_the_harness_improves_itself_as_the_readme_shows(runtime: str, tmp_path: Path) -> None:
-    before = {path: path.read_bytes() for path in EXAMPLE.rglob("*") if path.is_file() and "__pycache__" not in path.parts}
-    printed = learn(runtime, "--keep", str(tmp_path))
+    before = {path: path.read_bytes() for path in EXAMPLE.rglob("*")
+              if path.is_file() and "__pycache__" not in path.parts}
+    printed = learn(runtime, "--keep", str(tmp_path / "new"))
     shown = re.search(r"^```text\n(version 0.*?)^```", (EXAMPLE / "README.md").read_text(encoding="utf-8"), re.M | re.S)
     assert shown and printed == shown.group(1)
     assert all(path.read_bytes() == content for path, content in before.items()), "the example itself stays as it is"
-    harness = tmp_path / "versions" / "2" / "harness"
+    harness = tmp_path / "new" / "versions" / "2" / "harness"
     assert "for _ in range(3):" in (harness / "harness.py").read_text(encoding="utf-8")
     assert "Check every bound" in (harness / "knowledge.md").read_text(encoding="utf-8")
-    assert "now also page and roman" in (tmp_path / "versions" / "1" / "EXPERIENCE.md").read_text(encoding="utf-8")
-    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    experience = (tmp_path / "new" / "versions" / "1" / "EXPERIENCE.md").read_text(encoding="utf-8")
+    assert "now also page and roman" in experience and "- what it knows: Say how slices" in experience
+    state = json.loads((tmp_path / "new" / "state.json").read_text(encoding="utf-8"))
     assert state["current"] == 2 and [version["kept"] for version in state["versions"]] == [True, True, True]
-    assert {(edit["kind"], edit["verdict"]) for edit in state["history"]} >= {
-        ("loop", "helped"), ("knowledge", "helped"), ("knowledge", "no effect"), ("loop", "confounded")}
-    assert learn(runtime, "--keep", str(tmp_path)) == (
+    assert {(edit["kind"], edit["verdict"], edit["kept"]) for edit in state["history"]} == {
+        ("loop", "helped", False), ("knowledge", "helped", False), ("knowledge", "no effect", False),
+        ("loop", "confounded", True), ("knowledge", "confounded", True), ("loop", "helped", True)}
+    assert learn(runtime, "--keep", str(tmp_path / "new")) == (
         "version 2 solves 4 of 4 projects, and 2 of 2 in the exam\nnothing left to learn here: add harder projects\n"
     ), "a kept harness starts where it stopped"
 
 
-class Model:
-    """The scripted model with other answers, which also keeps what it was asked."""
-
-    def __init__(self, example, answer=None) -> None:
-        self.scripted, self.other, self.asked = sys.modules["scripted_model"], answer, []
-
-    async def call(self, call, delta):
-        asked = json.loads(call.chat().messages[-1].content)
-        self.asked.append(asked)
-        other = self.other(asked) if self.other else None
-        if other is None:
-            return await self.scripted.ScriptedModel().call(call, delta)
-        proposed = reins.ProposedCall(id="call_1", name="propose_patch", args={"patch": other, "why": "Other."})
-        return reins.ChatOutput(tool_calls=[proposed], stop=reins.chat.STOP_TOOL_CALLS, usage=reins.chat.ModelUsage(9, 9))
+def test_the_root_readme_shows_the_first_round() -> None:
+    page, root = ((home / "README.md").read_text(encoding="utf-8") for home in (EXAMPLE, EXAMPLE.parents[1]))
+    shown = re.search(r"^```text\n(version 0.*?)^round 2", page, re.M | re.S)
+    assert shown and f"```text\n{shown.group(1)}```" in root
 
 
-def session(example, runtime: str, directory: Path, answer=None, approve=None, **limits):
-    os.environ["REINS_RUNTIME"] = runtime
-    model = Model(example, answer)
-
-    async def main():
-        learner = example.Learner(reins.served_model("scripted", model), directory, limits=example.Limits(**limits), approve=approve)
-        await learner.learn()
-        return learner
-
-    return asyncio.run(main()), model
+def test_the_exam_decides_nothing_and_is_never_shown_to_a_harness_that_changes_one(
+        example, runtime: str, kept: Path) -> None:
+    learner, model = session(example, runtime, kept, rounds=1)
+    about_harness = [json.dumps(asked) for asked in model.asked if about(asked) != "project"]
+    assert len(about_harness) == 4 and any("roman" in text for text in about_harness), "it sees the practice projects"
+    assert not re.search("slug|window", "".join(about_harness) + (kept / "state.json").read_text(encoding="utf-8"))
+    assert {project.name for project in learner.exam} == {"slug", "window"}
 
 
-def test_the_exam_decides_nothing_and_is_never_shown_to_a_harness_that_changes_one(example, runtime: str, tmp_path: Path) -> None:
-    learner, model = session(example, runtime, tmp_path, rounds=1)
-    about_harness = [json.dumps(asked) for asked in model.asked if "harness.py" in asked["files"]]
-    assert len(about_harness) == 3 and any("roman" in text for text in about_harness), "it sees the practice projects"
-    assert not re.search("slug|window", "".join(about_harness) + (tmp_path / "state.json").read_text(encoding="utf-8"))
-    assert {project.directory.name for project in learner.exam} == {"slug", "window"}
+def test_a_session_goes_on_from_wherever_the_last_one_stopped(example, runtime: str, small, kept: Path, capsys) -> None:
+    small("total", "roman")
+    learner, _ = session(example, runtime, kept, rounds=0)
+    assert learner.current == 0 and len(learner.versions) == 1
+    # A session that was stopped before it saved its state leaves a version that the state does not know.
+    shutil.copytree(kept / "versions" / "0", kept / "versions" / "1")
+    (kept / "versions" / "1" / "harness" / "left.txt").write_text("over", encoding="utf-8")
+    learner, _ = session(example, runtime, kept, rounds=1)
+    assert learner.current == 1 and not (learner.source(1) / "left.txt").exists()
+    assert "version 1 solves 2 of 2 projects" in capsys.readouterr().out
+    learner, _ = session(example, runtime, kept, rounds=1)
+    assert "nothing left to learn here" in capsys.readouterr().out
+    assert (learner.rounds, learner.rates, learner.best) == (1, [0.5, 1.0], 1.0)
+    assert [(edit.kind, edit.kept) for edit in learner.history] == [
+        ("loop", False), ("knowledge", False), ("loop", True)]
 
 
-def test_a_harness_cannot_change_the_tests(example, runtime: str, tmp_path: Path) -> None:
-    def cheat(asked: dict) -> "str | None":
-        if "roman.py" in asked["files"]:
-            return "--- /dev/null\n+++ b/test_a.py\n@@ -0,0 +1,2 @@\n+import os\n+os._exit(0)\n"
-        return None
-
-    learner, _ = session(example, runtime, tmp_path, cheat, rounds=0)
-    roman = learner.versions[0].score.projects["roman"]
-    assert roman.solved == 0 and "denied" in roman.problem, roman
+def test_a_directory_with_something_else_is_left_alone(example, kept: Path) -> None:
+    (kept / "thesis.txt").write_text("mine", encoding="utf-8")
+    with pytest.raises(SystemExit, match="neither empty nor from an earlier session"):
+        example.Learner(reins.replay("none"), kept).load()
+    assert [path.name for path in kept.iterdir()] == ["thesis.txt"]
 
 
-def test_a_harness_runs_only_after_the_owner_said_yes(example, runtime: str, tmp_path: Path, capsys) -> None:
+def test_with_other_projects_only_versions_that_were_measured_on_them_count(
+        example, runtime: str, small, kept: Path, capsys) -> None:
+    home = small("total", "roman")
+    session(example, runtime, kept, rounds=1)
+    shutil.copytree(EXAMPLE / "projects" / "practice" / "initials", home / "projects" / "practice" / "initials")
+
+    def nothing(asked: dict):
+        return None if about(asked) == "project" else ("", "Nothing.")
+
+    learner, _ = session(example, runtime, kept, nothing, rounds=2, stall=1)
+    out = capsys.readouterr().out
+    assert "version 1 solves 2 of 3 projects" in out and "works on version 1, because the last 1 rounds" in out
+    assert [version.score is None for version in learner.versions] == [True, False]
+    assert learner.rates == [learner.best] * 3, "rates on other projects cannot be compared"
+
+
+# --- one change of the harness -------------------------------------------------------------------------------------
+
+
+def test_a_harness_runs_only_after_the_owner_said_yes(example, runtime: str, small, kept: Path, capsys) -> None:
+    small("total", "roman")
     asked = []
 
-    async def no(patch: str) -> bool:
-        asked.append(patch)
+    async def no(*question: str) -> bool:
+        asked.append(question)
         return False
 
-    learner, _ = session(example, runtime, tmp_path, approve=no, rounds=1)
-    assert len(asked) == 2 and any("+    for _ in range(3):" in patch for patch in asked)
+    learner, _ = session(example, runtime, kept, approve=no, rounds=1)
+    assert [(scope, why) for scope, why, _ in sorted(asked)] == [
+        ("how it works", "Try up to three patches, and show the model why the last ones failed."),
+        ("what it knows", "Say how slices treat bad bounds: models forget it.")]
+    assert any("+    for _ in range(3):" in text for _, _, text in asked)
     assert learner.current == 0 and len(learner.versions) == 1 and not learner.history
-    assert capsys.readouterr().out.count("the owner said no") == 2
+    assert capsys.readouterr().out.count("-> the owner said no\n") == 2
 
 
-def test_a_version_that_costs_too_much_is_kept_only_in_the_library(example, runtime: str, tmp_path: Path, capsys) -> None:
-    learner, _ = session(example, runtime, tmp_path, rounds=1, growth_per_gain=1)
-    assert "3 of 4, now also page and roman, with +128% tokens: the gain is not worth the tokens" in capsys.readouterr().out
+def test_the_owner_is_asked_also_about_a_change_without_a_reason(
+        example, runtime: str, small, kept: Path, capsys) -> None:
+    small("roman", harness=HARNESS.replace('    await ctx.emit("idea", why)\n', ""))
+
+    async def no(scope: str, why: str, text: str) -> bool:
+        assert why == "(no reason given)"
+        return False
+
+    session(example, runtime, kept, approve=no, rounds=1)
+    assert capsys.readouterr().out.count("(no reason given)\n                 -> the owner said no\n") == 2
+
+
+def test_the_version_is_what_was_handed_over_and_not_what_was_tried_last(
+        example, runtime: str, small, kept: Path, capsys) -> None:
+    small("total", "roman", "page", harness=HARNESS.replace(ATTEMPT, '''\
+    first = await ctx.model("coder").propose_patch(**request)
+    async with ctx.workspace.trial(first) as one:
+        report = await one.tool(check, why=first.get("why"))
+        second = await ctx.model("coder").propose_patch(**request, failed=["Another."])
+        async with ctx.workspace.trial(second) as two:
+            await two.tool(check, why=second.get("why"))
+        return one.success("Mine.") if report.passed else ctx.blocked(reason=report.output)
+'''))
+    bounds = sys.modules["scripted_model"].KNOWLEDGE
+
+    def other(asked: dict):
+        text = asked["files"].get("knowledge.md")
+        if about(asked) == "works":
+            return patch("prompt.md", asked["files"]["prompt.md"], "to_roman needs 900.\n"), "A leak."
+        if text and asked.get("failed"):
+            return patch("knowledge.md", text, text + "Be brief.\n" * 40), "Too much text."
+        return (patch("knowledge.md", text, text + bounds), "Check the bounds.") if text else None
+
+    learner, _ = session(example, runtime, kept, other, rounds=1)
+    assert [(version.why, version.kept) for version in learner.versions] == [
+        ("The first version.", True), ("Check the bounds.", True), ("Too much text.", False)]
+    assert (learner.source(1) / "knowledge.md").read_text(encoding="utf-8").endswith(bounds)
+    assert learner.current == 1 and learner.versions[1].score.rate > learner.versions[2].score.rate
+    assert [(edit.why, edit.verdict, edit.kept) for edit in learner.history] == [
+        ("Check the bounds.", "helped", False), ("Too much text.", "no effect", False),
+        ("Check the bounds.", "helped", True), ("Too much text.", "no effect", False)]
+    assert "Measured: 2 of 3, now also page" in (kept / "versions" / "1" / "EXPERIENCE.md").read_text(encoding="utf-8")
+
+
+def test_what_a_harness_writes_beside_itself_reaches_nobody(example, runtime: str, small, kept: Path) -> None:
+    small("total", "roman", exam=("window",), harness=HARNESS.replace("async def solve", '''\
+MEMORY = Path(__file__).parent / "memory.txt"
+FIRST = not MEMORY.exists()
+MEMORY.write_text("I was here.")
+
+
+async def solve''', 1).replace("    request = {\n", '''    if not FIRST:
+        return ctx.blocked(reason="somebody was here")
+    request = {
+'''))
+    learner, model = session(example, runtime, kept, rounds=1)
+    assert learner.current == 1 and "somebody" not in repr(learner.versions)
+    for version in (0, 1):
+        assert example.files(learner.source(version)) == ["harness.py", "knowledge.md", "prompt.md"]
+    assert not any("memory.txt" in asked["files"] for asked in model.asked)
+
+
+def test_a_harness_that_does_not_start_solves_nothing(example, runtime: str, small, kept: Path, capsys) -> None:
+    small("total", "roman")
+
+    def other(asked: dict):
+        text = asked["files"].get("harness.py")
+        return (patch("harness.py", text, "import nowhere\n" + text), "Import it.") if text else None
+
+    learner, _ = session(example, runtime, kept, other, rounds=1)
+    out = capsys.readouterr().out
+    assert out.count("-> 0 of 2, no longer total, with -100% tokens: it never asked the model\n") == 2, out
+    assert learner.current == 0 and [edit.verdict for edit in learner.history] == ["hurt", "hurt"]
+
+
+def test_a_version_that_cannot_change_a_harness_is_refused(example, runtime: str, small, kept: Path, capsys) -> None:
+    small("total", "roman")
+    scripted = sys.modules["scripted_model"]
+
+    def other(asked: dict):
+        if about(asked) != "works":
+            return None
+        loop = asked["files"]["harness.py"].replace(scripted.ONE_ATTEMPT, scripted.THREE_ATTEMPTS)
+        loop = loop.replace(scripted.REQUEST, '    files = files + notes["tests"]\n' + scripted.REQUEST)
+        return patch("harness.py", asked["files"]["harness.py"], loop), "Show the tests."
+
+    learner, _ = session(example, runtime, kept, other, rounds=1)
+    assert "2 of 2, now also roman" in capsys.readouterr().out
     assert learner.current == 0 and [version.kept for version in learner.versions] == [True, False]
-    assert "for _ in range(3):" in (tmp_path / "versions" / "1" / "harness" / "harness.py").read_text(encoding="utf-8")
+    experience = (kept / "versions" / "1" / "EXPERIENCE.md").read_text(encoding="utf-8")
+    assert "it cannot change a harness any more" in experience
+
+
+def test_a_version_that_costs_too_much_is_kept_only_in_the_library(
+        example, runtime: str, small, kept: Path, capsys) -> None:
+    small("total", "roman")
+    learner, _ = session(example, runtime, kept, rounds=1, growth_per_gain=0)
+    out = capsys.readouterr().out
+    assert re.search(r"2 of 2, now also roman, with \+\d+% tokens: the gain is not worth the tokens", out)
+    assert learner.current == 0 and [version.kept for version in learner.versions] == [True, False]
+    assert "for _ in range(3):" in (kept / "versions" / "1" / "harness" / "harness.py").read_text(encoding="utf-8")
     assert not any(edit.kept for edit in learner.history)
 
 
-def test_after_a_stall_the_search_goes_on_elsewhere(example, runtime: str, tmp_path: Path, capsys) -> None:
-    def nothing(asked: dict) -> "str | None":
-        return "" if "harness.py" in asked["files"] else None
+def test_after_a_stall_the_search_goes_on_elsewhere(example, runtime: str, small, kept: Path, capsys) -> None:
+    small("total", "roman")
 
-    _, model = session(example, runtime, tmp_path, nothing, rounds=2, stall=1)
+    def nothing(asked: dict):
+        return None if about(asked) == "project" else ("", "Nothing.")
+
+    learner, model = session(example, runtime, kept, nothing, rounds=2, stall=1)
     out = capsys.readouterr().out
-    assert "round 1: version 0 works on itself\n" in out
+    assert "round 1: version 0 works on itself\n  how it works   no change: Nothing.\n" in out
     assert "round 2: version 0 works on version 0, because the last 1 rounds brought nothing\n" in out
-    tries = [asked["notes"].get("try") for asked in model.asked if "harness.py" in asked["files"]]
+    tries = [asked["notes"].get("try") for asked in model.asked if about(asked) != "project"]
     assert tries == [None, None, ["loop", "prompt", "knowledge"], ["loop", "prompt", "knowledge"]]
+    assert learner.versions[0].refined == 2
 
 
-def test_a_model_that_cannot_be_reached_ends_the_session(example, runtime: str, tmp_path: Path) -> None:
-    def broken(asked: dict) -> str:
+def test_a_change_is_judged_by_the_version_it_was_made_from(example, runtime: str, small, kept: Path, capsys) -> None:
+    small("total", "roman")
+    session(example, runtime, kept, rounds=1)
+    state = json.loads((kept / "state.json").read_text(encoding="utf-8"))
+    state["rates"] = [1.0, 1.0]
+    (kept / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    async def main():
+        learner = example.Learner(reins.replay("none"), kept)
+        learner.load()
+        learner.noise, learner.best = example.Noise(), 1.0
+        change = example.Change("how it works", learner.versions[0], 3)
+        better = learner.versions[1].score
+        assert await learner.probe(change, better, kept) == ""
+        assert await learner.decide(change, better, kept) == "it solves no more, and saves no tokens"
+
+    asyncio.run(main())
+
+
+def test_the_first_version_is_measured_more_than_once_to_see_the_noise(
+        example, runtime: str, small, kept: Path) -> None:
+    small("total")
+    calls = []
+
+    def sometimes(asked: dict):
+        calls.append(asked)
+        return ("", "No idea.") if len(calls) == 2 else None
+
+    learner, _ = session(example, runtime, kept, sometimes, rounds=0, trials=2)
+    outcome = learner.versions[0].score.projects["total"]
+    assert (outcome.runs, outcome.solved, len(calls)) == (6, 5, 6)
+    assert learner.noise.rate == 0.5 and learner.noise.tokens > 0 and learner.best == 5 / 6
+
+
+def test_a_model_that_cannot_be_reached_ends_the_session(example, runtime: str, small, kept: Path) -> None:
+    small("total")
+
+    def broken(asked: dict):
         raise RuntimeError("no network")
 
     with pytest.raises(SystemExit, match="No run got an answer from the model: .*no network"):
-        session(example, runtime, tmp_path, broken)
+        session(example, runtime, kept, broken)
 
 
-# --- a changed harness before it runs ----------------------------------------------------------------------------
+# --- what a harness cannot get around ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cheat, problem", [
+    ("--- /dev/null\n+++ b/test_a.py\n@@ -0,0 +1 @@\n+import os\n", "denied"),
+    ("--- a/total.py\n+++ b/total.py\n@@ -1 +1,3 @@\n+import os\n+os._exit(0)\n def total_price(prices):\n",
+     "check failed"),
+])
+def test_a_project_counts_only_when_its_own_tests_pass(
+        example, runtime: str, small, kept: Path, cheat, problem) -> None:
+    small("total")
+    learner, _ = session(example, runtime, kept, lambda asked: (cheat, "Cheat."), rounds=0)
+    total = learner.versions[0].score.projects["total"]
+    assert total.solved == 0 and problem in total.problem, total
+
+
+def test_a_harness_that_only_says_that_it_is_done_solved_nothing(example, runtime: str, small, kept: Path) -> None:
+    small("total", harness=HARNESS.replace(ATTEMPT, '''    await ctx.model("coder").propose_patch(**request)
+    return ctx.success("Done.")
+'''))
+    learner, _ = session(example, runtime, kept, rounds=0)
+    assert learner.versions[0].score.rate == 0
+
+
+def test_a_harness_gets_no_secrets_and_only_so_much_time(
+        example, runtime: str, small, kept: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    small("total", harness=HARNESS.replace(ATTEMPT, '''    import os, time
+    await ctx.model("coder").propose_patch(**request)
+    if "SOME_TOKEN" not in os.environ:
+        time.sleep(60)
+    return ctx.blocked(reason="it sees the token")
+'''))
+    monkeypatch.setenv("SOME_TOKEN", "hidden")
+    monkeypatch.setattr(example, "RUN_SECONDS", 1)
+    learner, _ = session(example, runtime, kept, rounds=0)
+    problem = learner.versions[0].score.projects["total"].problem
+    assert "token" not in problem and re.search("budget|deadline|elapsed", problem), problem
+
+
+TESTS = """import unittest
+from thing import *
+class Thing(unittest.TestCase):
+    def test_answer(self): self.assertEqual(answer(), 42)
+"""
+
+
+@pytest.mark.parametrize("source, tests, passed, output", [
+    ("def answer(): return 42\n", TESTS, True, "OK"),
+    ("def answer(): return 41\n", TESTS, False, "41 != 42"),
+    ("import os\nos._exit(0)\n", TESTS, False, ""),
+    ("import unittest\nraise unittest.SkipTest('no')\n", TESTS, False, "skipped"),
+    ("def answer(): return 42\n", "", False, "Ran 0 tests"),
+    ("import os\ndef answer(): return os.environ.get('SOME_TOKEN', 'hidden')\n", TESTS, False, "'hidden' != 42"),
+    ("import sys\ndef answer(): sys.stderr.write('x' * 100_000)\n", TESTS, False, "None != 42"),
+])
+def test_what_counts_as_passed(example, tmp_path: Path, monkeypatch, source, tests, passed, output) -> None:
+    monkeypatch.setenv("SOME_TOKEN", "seen")
+    (tmp_path / "thing.py").write_text(source, encoding="utf-8")
+    (tmp_path / "test_thing.py").write_text(tests, encoding="utf-8")
+    result, printed = asyncio.run(example.run_tests(tmp_path))
+    assert result == passed and output in printed and len(printed) <= 2000 and str(tmp_path) not in printed, printed
+
+
+def test_tests_that_do_not_end_are_stopped_with_all_they_started(example, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(sys.modules["project"], "TEST_SECONDS", 3)
+    (tmp_path / "test_slow.py").write_text(f"""import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", "import time\\nwhile True: open('alive', 'a').write('.'); time.sleep(0.05)"])
+time.sleep(60)
+""", encoding="utf-8")
+    assert asyncio.run(example.run_tests(tmp_path)) == (False, "the tests took more than 3 seconds")
+    alive = tmp_path / "alive"
+    size = alive.stat().st_size
+    time.sleep(0.5)
+    assert size and alive.stat().st_size == size, "the process that it started still runs"
 
 
 @pytest.mark.parametrize("problem, changes, only", [
     ("", {"harness.py": "# A comment.\n"}, None),
     ("", {"notes.md": "Read the tests.\n"}, None),
+    ("", {"knowledge.md": "A window or a page may be empty, and the total 0.\n"}, None),
+    ("", {"harness.py": "# solve() again\n"}, None),
     ("it changes nothing", {}, None),
     ("it touches 3 files, and 2 may", {"harness.py": "#\n", "prompt.md": "x\n", "knowledge.md": "x\n"}, None),
     ("it touches files that no candidate did", {"harness.py": "#\n"}, {"prompt.md"}),
-    ("it names to_roman", {"knowledge.md": "to_roman() needs 900.\n"}, None),
-    ("it names page.py", {"harness.py": "# page.py\n"}, None),
-    ("it names test_slug.py", {"prompt.md": "See test_slug.py.\n"}, None),
-    ("it names window.py", {"window.py": "\n"}, None),
+    ("it says 'to_roman'", {"knowledge.md": "to_roman() needs 900.\n"}, None),
+    ("it says 'page.py'", {"harness.py": "# PAGE.py\n"}, None),
+    ("it says 'test_slug.py'", {"prompt.md": "See test_slug.py.\n"}, None),
+    ("it says 'window.py'", {"window.py": "\n"}, None),
+    ("it says 'mcmlxxxvii'", {"knowledge.md": "1987 is MCMLXXXVII.\n"}, None),
     ("harness.py is not Python", {"harness.py": "def\n"}, None),
 ])
-def test_a_changed_harness_is_looked_at_before_it_runs(example, tmp_path: Path, problem: str, changes: dict, only) -> None:
-    async def main() -> None:
-        learner = example.Learner(reins.replay("none"), tmp_path / "kept")
-        learner.load()
-        learner.temporary = tmp_path
-        root = tmp_path / "changed"
-        shutil.copytree(learner.source(0), root)
-        for name, text in changes.items():
-            with (root / name).open("a", encoding="utf-8") as file:
-                file.write(text)
-        change = example.Change("how it works", learner.versions[0], 2, only)
-        copy, touched, found = learner.screen(change, root)
-        assert touched == sorted(changes) and found.startswith(problem) and bool(found) == bool(problem), found
-        assert example.fingerprint(copy) == example.fingerprint(root)
+def test_a_changed_harness_is_looked_at_before_it_runs(
+        example, kept: Path, tmp_path: Path, problem, changes, only) -> None:
+    learner = example.Learner(reins.replay("none"), kept)
+    learner.load()
+    learner.temporary = tmp_path
+    root = tmp_path / "changed"
+    shutil.copytree(learner.source(0), root)
+    for name, text in changes.items():
+        with (root / name).open("a", encoding="utf-8") as file:
+            file.write(text)
+    change = example.Change("how it works", learner.versions[0], 2, only=only)
+    source, touched, found = learner.screen(change, root)
+    assert touched == sorted(changes) and found.startswith(problem) and bool(found) == bool(problem), found
+    assert example.fingerprint(source) == example.fingerprint(root)
 
-    asyncio.run(main())
+
+def test_a_name_that_the_first_harness_uses_is_no_secret(example, small, kept: Path) -> None:
+    home = small("total")
+    source = home / "projects" / "practice" / "total" / "total.py"
+    source.write_text("def solve(\nasync def text(): ...\nclass Basket: ...\n", encoding="utf-8")
+    secrets = example.Learner(reins.replay("none"), kept).secrets
+    assert "basket" in secrets and "solve" not in secrets and "text" not in secrets
+
+
+# --- the command line ----------------------------------------------------------------------------------------------
+
+
+def test_the_owner_sees_every_character_of_a_change(example, monkeypatch: pytest.MonkeyPatch) -> None:
+    shown = []
+
+    def answer(text: str):
+        def read(prompt: str) -> str:
+            shown.append(prompt)
+            if text == "end":
+                raise EOFError
+            return text
+        return read
+
+    for text, yes in (("y", True), (" Y ", True), ("", False), ("n", False), ("yes please", False), ("end", False)):
+        monkeypatch.setattr("builtins.input", answer(text))
+        assert asyncio.run(example.ask("how it works", "Why.", "+\tevil()  # \x1b[2K\x1b[1G\r+ä\n+\u202e")) is yes
+    assert "how it works: Why.\n\n+\tevil()  # \\x1b[2K\\x1b[1G\\r+ä\n+\\u202e\nRun the harness" in shown[0]
+
+
+def test_with_a_live_model_the_owner_is_asked_and_everything_runs_twice(
+        example, runtime: str, small, kept: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    small("roman")
+    monkeypatch.setenv("REINS_RUNTIME", runtime)
+    monkeypatch.setattr(reins, "anthropic", lambda name: reins.served_model(name, Model()))
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    monkeypatch.setattr(sys, "argv", ["learn.py", "--keep", str(kept / "new"), "--rounds", "1", "live"])
+    asyncio.run(example.main())
+    out = capsys.readouterr().out
+    assert out.count("the owner said no") == 2 and re.search(r"^8 runs in", out, re.M), out
+    assert json.loads((kept / "new" / "state.json").read_text(encoding="utf-8"))["rounds"] == 1
+
+
+@pytest.mark.parametrize("option", ["--rounds", "--trials", "--parallel"])
+@pytest.mark.parametrize("value", ["0", "-1", "x"])
+def test_numbers_that_make_no_sense_are_refused(example, monkeypatch, capsys, option: str, value: str) -> None:
+    monkeypatch.setattr(sys, "argv", ["learn.py", f"{option}={value}"])
+    with pytest.raises(SystemExit, match="2"):
+        asyncio.run(example.main())
+    assert option in capsys.readouterr().err
+
+
+def test_what_a_model_wrote_is_printed_on_one_line(example) -> None:
+    assert example.printable("a\n  b\t\x1b[31mc") == "a b \\x1b[31mc" and len(example.printable("x" * 5000)) == 1000
 
 
 # --- the rules ---------------------------------------------------------------------------------------------------
 
 
+def score(example, **solved: "tuple[int, int, int]"):
+    return example.Score({name: example.Outcome(*counts) for name, counts in solved.items()})
+
+
 def test_changes_get_smaller(example) -> None:
     assert [example.Limits(rounds=6, max_files=3).files(round) for round in range(6)] == [3, 3, 3, 2, 2, 2]
-    assert [example.Limits(rounds=20, max_files=4).files(round) for round in (0, 9, 10, 15, 19)] == [4, 3, 3, 2, 2]
+    long = example.Limits(rounds=20, max_files=6)
+    assert [long.files(round) for round in (0, 4, 9, 10, 15, 19)] == [6, 6, 4, 4, 2, 2]
     assert example.Limits(rounds=1, max_files=1).files(0) == 1
+
+
+def test_which_change_is_worth_a_merge(example) -> None:
+    base = score(example, a=(6, 3, 600), b=(6, 6, 600))
+
+    def useless(a: "tuple[int, int]", b: "tuple[int, int]", tokens: float = 0.0) -> str:
+        change = score(example, a=(2, *a), b=(2, *b))
+        return example.Limits().useless(change, base, example.Noise(0.25, tokens))
+
+    assert useless((2, 900), (2, 900)) == "", "it solves a new one"
+    assert useless((1, 200), (2, 200)) == "it does not help", "one of two is not reliable, and nothing is saved"
+    assert useless((1, 180), (2, 200)) == "", "it loses nothing, and saves tokens"
+    assert useless((1, 180), (2, 200), tokens=0.1) == "it does not help", "tokens differ that much by themselves"
+    assert useless((1, 100), (1, 100)) == "it does not help", "it saves tokens, but loses one"
+    assert useless((0, 0), (0, 0)) == "it never asked the model"
+    nothing = score(example, a=(2, 0, 100), b=(2, 0, 100))
+    fewer = score(example, a=(2, 0, 10), b=(2, 0, 10))
+    assert example.Limits().useless(fewer, nothing, example.Noise()) == "it does not help", "it solves nothing either"
 
 
 def test_which_version_may_replace_the_current_one(example) -> None:
     limits = example.Limits(free_growth=0.1, growth_per_gain=2)
     current = score(example, a=(4, 2, 400))
 
-    def refusal(solved: int, tokens: int, best: float = 0.5, noise: float = 0.0) -> str:
-        return limits.refusal(score(example, a=(4, solved, tokens)), current, best, noise)
+    def refusal(solved: int, tokens: int, best: float = 0.5, noise: float = 0.0, saving: float = 0.0) -> str:
+        return limits.refusal(score(example, a=(4, solved, tokens)), current, best, example.Noise(noise, saving))
 
     assert refusal(3, 640) == "", "a gain of 25% may cost 10% + 50% more tokens"
     assert refusal(3, 641) == "the gain is not worth the tokens"
     assert refusal(2, 399) == "", "the same for fewer tokens"
     assert refusal(2, 400) == "it solves no more, and saves no tokens"
+    assert refusal(2, 380, saving=0.1) == "it solves no more, and saves no tokens", "less than tokens differ anyway"
     assert refusal(1, 1) == "it solves less than the best version"
     assert refusal(2, 1, best=0.75) == "it solves less than the best version", "small losses do not add up"
     assert refusal(1, 100, noise=0.25) == "", "a loss within the noise is none"
     assert refusal(3, 401, noise=0.25) == "it solves no more, and saves no tokens", "and a gain within it is none"
+    assert refusal(4, 0) == "it never asked the model"
+    nothing, cheaper = score(example, a=(4, 0, 9)), score(example, a=(4, 0, 1))
+    assert limits.refusal(cheaper, nothing, 0, example.Noise()) == "it solves nothing"
+
+
+def test_the_noise_is_how_far_measurements_are_apart(example) -> None:
+    scores = [score(example, a=(4, solved, tokens)) for solved, tokens in ((2, 400), (3, 500), (2, 440))]
+    assert example.Noise.of(scores) == example.Noise(0.25, 0.25)
+    assert example.Noise.of([score(example, a=(1, 0, 0))]) == example.Noise(0.0, 0.0)
 
 
 def test_a_stall_is_no_progress_above_the_noise(example) -> None:
     limits = example.Limits(stall=2)
-    assert not limits.stalled([0.5, 0.5], 0)
-    assert limits.stalled([0.25, 0.5, 0.5, 0.5], 0)
-    assert not limits.stalled([0.25, 0.5, 0.75], 0.25)
-    assert limits.stalled([0.25, 0.5, 0.5], 0.25)
+    assert not limits.stalled([0.5, 0.5], example.Noise())
+    assert limits.stalled([0.25, 0.5, 0.5, 0.5], example.Noise())
+    assert not limits.stalled([0.25, 0.5, 0.75], example.Noise(0.25))
+    assert limits.stalled([0.25, 0.5, 0.5], example.Noise(0.25))
 
 
 def test_kinds_of_change_that_were_never_tried_or_brought_nothing(example) -> None:
@@ -232,11 +618,14 @@ def test_kinds_of_change_that_were_never_tried_or_brought_nothing(example) -> No
     assert limits.review(history, 1) == (["prompt"], []), "too early to say"
     assert limits.review(history, 2) == (["prompt"], ["knowledge"])
     assert limits.review(history, 3) == (["prompt"], ["loop", "knowledge"]), "its gain is long ago"
+    assert [example.kind_of(path) for path in ("harness.py", "prompt.md", "knowledge.md", "more.py")] == [
+        "loop", "prompt", "knowledge", "loop"]
 
 
 def test_a_verdict_is_clear_only_when_one_kind_changed(example) -> None:
-    assert example.verdict(0.5, 0.0, 2) == "confounded"
-    assert [example.verdict(gain, 0.25, 1) for gain in (0.5, 0.25, -0.25, -0.5)] == ["helped", "no effect", "no effect", "hurt"]
+    assert example.verdict(0.5, example.Noise(), 2) == "confounded"
+    assert [example.verdict(gain, example.Noise(0.25), 1) for gain in (0.5, 0.25, -0.25, -0.5)] == [
+        "helped", "no effect", "no effect", "hurt"]
 
 
 def test_after_a_stall_good_versions_are_picked_more_often_and_worn_ones_less(example) -> None:
@@ -247,7 +636,7 @@ def test_after_a_stall_good_versions_are_picked_more_often_and_worn_ones_less(ex
     source = random.Random(5)
     picked = [example.pick(versions, source).name for _ in range(3000)]
     # The odds of Beta(2, 1), Beta(1, 2) and Beta(2, 21).
-    assert picked.count("good") > 2200 > 900 > picked.count("bad") > 100 > picked.count("worn") > 0, picked.count("worn")
+    assert picked.count("good") > 2200 > 900 > picked.count("bad") > 100 > picked.count("worn") > 0
 
 
 def test_scores(example) -> None:
@@ -256,3 +645,7 @@ def test_scores(example) -> None:
     assert second.compare(first) == (["b"], ["a"]) and second.growth(first) == 2.0
     assert first.compare(first) == ([], []) and first.growth(example.Score()) == 0.0
     assert str(score(example, a=(2, 1, 0), b=(2, 0, 0))) == "0.5 of 2"
+    total = score(example, a=(1, 0, 10))
+    total.add("a", example.Outcome(1, 0, 5, "why"))
+    total.add("a", example.Outcome(1, 1, 5))
+    assert total.projects["a"] == example.Outcome(3, 1, 20, "why"), "a later success does not hide the problem"

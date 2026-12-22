@@ -3,6 +3,8 @@ package reins
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"regexp"
 )
 
 // Status is the state of a run (section 10.1).
@@ -220,14 +222,32 @@ type WorkspaceSpec struct {
 }
 
 // Disposable is a workspace that works on a private copy of root; the original is never
-// changed.
+// changed. A relative root is taken from the current directory of this process.
 func Disposable(root string, grants ...string) *WorkspaceSpec {
-	return &WorkspaceSpec{Kind: "disposable", Root: root, Grants: grants}
+	return &WorkspaceSpec{Kind: "disposable", Root: absolute(root), Grants: grants}
 }
 
-// Local is a workspace that works in place on root.
+// Local is a workspace that works in place on root. A relative root is taken from the current
+// directory of this process.
 func Local(root string, grants ...string) *WorkspaceSpec {
-	return &WorkspaceSpec{Kind: "local", Root: root, Grants: grants}
+	return &WorkspaceSpec{Kind: "local", Root: absolute(root), Grants: grants}
+}
+
+var notRelative = regexp.MustCompile(`^(?:[/\\]|[A-Za-z]:|$)`)
+
+// absolute is a relative path against the current directory. The runtime may be on another system,
+// so a path that is absolute by the rules of POSIX or of Windows stays as it is. So does one with a
+// drive or a leading backslash that is not absolute (`C:x`, `\x`), and an empty one: the runtime
+// refuses them, where a guess could mean another directory.
+func absolute(root string) string {
+	if notRelative.MatchString(root) {
+		return root
+	}
+	path, err := filepath.Abs(root)
+	if err != nil {
+		return root // there is no current directory: the runtime refuses the path
+	}
+	return path
 }
 
 // WorkspaceHandle is the scoped handle an adapter receives for one call (section 5.5).

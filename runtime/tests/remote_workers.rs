@@ -2289,6 +2289,51 @@ async fn a_remote_worker_serves_a_context_builder_and_an_observer_whose_lost_bat
     server.stop().await;
 }
 
+/// A context builder that the announcement in effect no longer provides is missing for the run,
+/// as one a host withdrew (sections 8.15 and 11.6): the model call fails with the error of an
+/// unknown builder, and nothing is leased for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_builder_a_remote_worker_withdrew_fails_the_call_as_an_unknown_one() {
+    let server = Server::start().await;
+    let capabilities = json!(["model", "tool", "finish", "provide"]);
+    let mut provides = worker_provides();
+    provides["context_builders"] = json!([{"name": "ctx"}]);
+    announce_declaring(&server, capabilities.clone(), provides.clone()).await;
+    let config = |run: &str| {
+        run_with(run, false, |config| {
+            config["models"] = json!({"coder": {"provider": "remote-model"}});
+            config["context"] = json!({"builder": "ctx"});
+        })
+    };
+    start(&server, config("r1")).await;
+    let decide = server.leased().await;
+    provides["context_builders"] = json!([]);
+    announce_declaring(&server, capabilities, provides).await;
+    answer(
+        &server,
+        &decide,
+        json!({"type": "model", "name": "coder", "args": {}}),
+    )
+    .await;
+    let decide = server.leased().await;
+    assert_eq!(decide["request"]["op"], "decide", "{decide}");
+    let error = &decide["request"]["event"]["error"];
+    assert_eq!(error["code"], "validation_failed", "{decide}");
+    assert_eq!(error["data"]["stage"], "config", "{decide}");
+    assert_eq!(error["data"]["path"], "/config/context/builder", "{decide}");
+    answer(
+        &server,
+        &decide,
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(server.settle("r1").await["status"], "completed");
+    let refused = server.post("/v1/runs", config("r2")).await;
+    assert_eq!(refused.status, 422, "{:?}", refused.json());
+    assert_eq!(&refused.json()["error"], error, "an unknown builder");
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_workers_model_serves_the_chat_features_it_declares() {
     // Section 7.7 (revision 1.4): a model a worker announces with `features` serves requests

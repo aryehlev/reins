@@ -24,13 +24,13 @@ async def solve(ctx: reins.ScriptContext, goal: str, files: list[str], check: st
 async def attempt(ctx: reins.ScriptContext, request: dict, check: str) -> tuple[reins.Outcome | None, str]:
     """Ask for a patch and try it. Returns how the run ends, or else what is wrong with the patch."""
     answer = await ctx.model("coder").propose_patch(**request)
-    why = answer.get("why")
+    why = str(answer.get("why") or "(no reason given)")
     await ctx.emit("idea", why)
     if not answer.get("patch"):
-        return ctx.blocked(reason="it proposes no change"), ""
+        return ctx.blocked(reason=f"no change: {why}"), ""
     try:
         async with ctx.workspace.trial(answer) as trial:
-            report = await trial.tool(check)
+            report = await trial.tool(check, why=why)
             if report.passed:
                 return trial.success(why), ""
             return None, f"{why} The check failed: {report.output}"

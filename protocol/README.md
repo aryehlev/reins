@@ -2747,9 +2747,9 @@ worker in its second announcement, section 11.6) may provide context builders an
 
 **Context builders.** `config.context.builder` names the builder of a run (section 9): one built into the
 runtime, or one a host or a worker provides. The runtime looks the name up among its own builders, the pipe
-host's (under the origin rule of section 8.12) and the run's workers. A name provided by more than one source
-refuses the run with `validation_failed`, stage `config`, and `data.path` `/config/context/builder`, as for any
-name without an order of precedence.
+host's (under the origin rule of section 8.12) and the run's workers. A name that no source provides, or more
+than one, refuses the run with `validation_failed`, stage `config`, and `data.path` `/config/context/builder`:
+no source has precedence.
 
 The runtime invokes a served builder once per model attempt, where it would call a built-in one: before the
 model effect is marked started. The `invoke` has `capability` `context:<name>`, `run`, `effect` the model
@@ -2818,13 +2818,14 @@ The value of the reply is a `ContextValue`:
 
 The runtime checks the value: at most `context.items` items (default 4 096, at most 65 536); assembled `args`
 that are still a `ChatRequest` when the original was one; and the chat features they use against the role's
-(section 7.7). A value that fails a check fails the model attempt with `model_failed`, `data.cause` a
+(section 7.7). A value that fails a check fails the model call with `model_failed`, `data.cause` a
 `validation_failed` error with stage `output`. A builder that fails or does not answer before its deadline fails
-the attempt as a built-in builder does; fallback bindings retry, and each attempt assembles again. A builder
-only reads, so its `invoke` is idempotent, and over a lease it may be leased again. The event `context.assembled`
-names the served builder in `builder` and records the items it returned (section 10.13). Nothing new is
-written: the assembled `args` are the model call's, and `context.assembled` commits with `model.started`. After
-a crash the recovered run assembles again.
+the call as a built-in builder does. No provider was asked, so no fallback binding is tried (section 7.7). A
+fallback that is tried because a provider failed assembles the context again. A builder only reads, so its
+`invoke` is idempotent, and over a lease it may be leased again. The event `context.assembled` names the served
+builder in `builder` and records the items it returned (section 10.13). Nothing new is written: the assembled
+`args` are the model call's, and `context.assembled` commits with `model.started`. After a crash the recovered
+run assembles again.
 
 **Observers.** An observer receives the committed events of runs, redacted as the runtime's own observers see
 them: payloads removed and credential-like strings masked. It never receives ephemeral deltas. Its scope has no
@@ -3914,8 +3915,8 @@ The rules:
   `data.controller`; a withdrawn tool fails the call with `unsupported_capability` and `data.capability`
   `tool:<name>`; a withdrawn model fails the call with `model_failed`, `data.cause` the same error; a query to a
   withdrawn policy fails closed (`denied`, `data.source` `policy`, `data.reason` `withdrawn`); a withdrawn
-  context builder fails the model call as an unknown builder does; and a withdrawn observer receives nothing
-  more.
+  context builder fails the model call as an unknown builder does, with `validation_failed`, `data.stage`
+  `config` and `data.path` `/config/context/builder`; and a withdrawn observer receives nothing more.
 * **Order.** `provide` requests are applied in the order the runtime reads them, and each is atomic: a `start`
   sent at the same time sees what the connection provided before or after it, never a mixture.
 * **Durability.** What a connection provides is held in memory only. When the connection ends it is gone; a
@@ -4092,8 +4093,8 @@ fails with `validation_failed`, `data.stage` `config` and `data.path` `/config/p
 | `max_bytes` | integer ≥ 1 | no | Upper bound on the assembled context, in bytes. |
 | `options` | object | no | Settings for the builder. |
 
-`builder` names a built-in builder, or one a host or a worker provides (section 7.9; revision 1.4). A name
-provided by more than one source refuses the run with `validation_failed`, stage `config`, and `data.path`
+`builder` names a built-in builder, or one a host or a worker provides (section 7.9; revision 1.4). A name that
+no source provides, or more than one, refuses the run with `validation_failed`, stage `config`, and `data.path`
 `/config/context/builder`. A served builder receives `options` in its `invoke`.
 
 **`budget`**
@@ -4651,6 +4652,9 @@ failure fails the `spawn` with `validation_failed`, `data.stage` `input`, and th
 The reference runtime's bounds are its settings `children.per_spawn`, `children.per_run` and
 `children.depth`, which `data.bound` names.
 
+The `input` of a child is a free-form value of the decide reply. One that nests too deeply for the runtime
+fails the reply with `controller_failed` (section 12, rule 8), like any other such value, not the `spawn`.
+
 *Creation and admission.* A valid `spawn` creates every child at once, with one `child.started` each in the
 parent's log. At most `max_concurrency` children (section 10.8) are admitted and executed. The others wait
 until an admitted child ends: they are `running` with only `run.started` in their log. A waiting child
@@ -5182,9 +5186,10 @@ requests of runs active in that process are offered there only.
   `data.cause` `unsupported_capability`.
 * When the runtime needs what a remote worker provides and no announcement of it is in effect (for example
   after a restart of the runtime), it waits for one; the wait counts against the deadline of the request it is
-  forming. A tool or model that the announcement in effect no longer provides is missing for the run, as for a
-  process worker that no longer provides it and for an item a host withdraws (section 8.15): a call of such a
-  tool fails with `unsupported_capability` and `data.capability` `tool:<name>`, not with `tool_failed`.
+  forming. A tool, model or context builder that the announcement in effect no longer provides is missing for
+  the run, as for a process worker that no longer provides it and for an item a host withdraws (section 8.15): a
+  call of such a tool fails with `unsupported_capability` and `data.capability` `tool:<name>`, not with
+  `tool_failed`, and a model call with such a builder as for an unknown builder.
 
 <!-- fixture: fixtures/valid/adapter/WorkerAnnouncement/model-only.json -->
 ```json
@@ -5478,12 +5483,12 @@ status this section does not use.
    enters: a host operation with `invalid_message` (`data.path`, `data.reason` `too_deep`, `data.limit`); a
    decide reply with `controller_failed`, whose `data.cause` is that `invalid_message`; a tool's or model's
    value or evidence with `validation_failed` (stage `output`, `data.reason` `too_deep`); and an error reply of
-   a tool or model adapter whose `data` is too deep with `tool_failed` or `model_failed` (`data.reason`
-   `too_deep`, `data.limit`, `data.path` into the error, `data.cause` the error without its `data`). The
-   `schema` of an `input` action is bounded like a free-form value, because `input.requested` and the
-   `pending` of a result carry it. A runtime MAY drop a stream item whose `delta` nests deeper than 100 levels
-   instead of delivering it in `tool.progress` or `model.delta` (deltas may be dropped anyway, section 7.4),
-   so that every message it derives stays within 128. Revision 1.4.
+   an adapter whose `data` is too deep with `tool_failed` for a tool, and `model_failed` for a model or a
+   context builder (`data.reason` `too_deep`, `data.limit`, `data.path` into the error, `data.cause` the error
+   without its `data`). The `schema` of an `input` action is bounded like a free-form value, because
+   `input.requested` and the `pending` of a result carry it. A runtime MAY drop a stream item whose `delta`
+   nests deeper than 100 levels instead of delivering it in `tool.progress` or `model.delta` (deltas may be
+   dropped anyway, section 7.4), so that every message it derives stays within 128. Revision 1.4.
 9. **Display.** Events carry untrusted strings (tool names from model output, file paths, prompts). A host
    MUST treat them as untrusted when rendering them.
 10. **Transport.** Pipes to child processes are private to the two processes. The HTTP endpoint requires

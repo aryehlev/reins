@@ -15,8 +15,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { VERSION } from "../src/index.ts";
-import { type JsonMap, isObject } from "./conformance-patterns.ts";
-import { RawConnection, knownFailure, runScenario } from "./conformance-runner.ts";
+import { type Json, type JsonMap, isObject } from "./conformance-patterns.ts";
+import { Host, RawConnection, knownFailure, runScenario } from "./conformance-runner.ts";
 import { needRuntime, noRuntime } from "./helpers.ts";
 import { repoRoot } from "./paths.ts";
 
@@ -115,6 +115,10 @@ test("conformance", { skip: noRuntime }, async (t) => {
   const scenarios = loadScenarios();
   const verdicts: Verdict[] = [];
   const queue = scenarios.flatMap((scenario) => [nativeTransport(scenario.doc), "http"].map((transport) => ({ ...scenario, transport })));
+  // Those that wait for a lease to be renewed or to expire first: at the end they would hold the suite
+  // up alone.
+  const waits = (doc: JsonMap) => isObject(doc["runtime"]) && "http_lease_ms" in doc["runtime"];
+  queue.sort((a, b) => Number(waits(b.doc)) - Number(waits(a.doc)));
   const worker = async () => {
     for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
       const { doc, digest, transport } = next;
@@ -147,6 +151,22 @@ test("conformance", { skip: noRuntime }, async (t) => {
       assert.ok(verdict.outcome !== "failed" && verdict.outcome !== "unexpected_pass", `${label}: ${verdict.outcome}: ${verdict.detail ?? ""}`);
     });
   }
+});
+
+test("a runner that stands still is not called twice", { skip: noRuntime }, async (t) => {
+  // On a loaded machine a runner stands still for a while. Over HTTP a call whose lease expires
+  // meanwhile is offered again, and the counts of the scenarios would take that for a fault
+  // (conformance/README.md, "Leases").
+  const invoked = Host.prototype.invoked;
+  let stalls = 0;
+  t.mock.method(Host.prototype, "invoked", function (this: Host, kind: string, name: string, request: Json) {
+    // It stops the event loop, and so the renewals too.
+    if (stalls++ === 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+    return invoked.call(this, kind, name, request);
+  });
+  const file = join(CONFORMANCE, "scenarios", "controller-decide-no-deadline.json");
+  assert.equal(await runScenario(JSON.parse(readFileSync(file, "utf8")) as JsonMap, needRuntime(), true), undefined);
+  assert.ok(stalls > 0);
 });
 
 test("a send the runtime stopped reading is not a failure", async () => {

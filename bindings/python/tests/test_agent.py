@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -321,6 +322,58 @@ def test_an_agent_serves_its_policy_over_http(runtime: str, tmp_path: Path) -> N
         run(main())
     finally:
         server.close()
+
+
+def test_an_agent_needs_a_worker_name_over_http(runtime: str, tmp_path: Path) -> None:
+    """Over HTTP an agent serves what its configuration needs under the worker name of the client. The error for a
+    client without one says so."""
+    server = HttpRuntime(runtime, tmp_path / "http", [Principal("host", host=True, workers=["py-host"])]).start()
+
+    async def main() -> None:
+        client = await reins.aio.connect_http(server.endpoint, server.tokens["host"], logger=lambda text: None)
+        try:
+            agent = reins.Agent(
+                client=client,
+                model=reins.served_model("scripted", lambda call, delta: None),
+                tools=tools.host(lint_tool),
+                loop=reins.host_loop("finisher", finisher),
+            )
+            with pytest.raises(reins.Error, match="worker= of reins.aio.connect_http") as refused:
+                await agent.start(reins.Task(goal="x"))
+            assert refused.value.code == reins.Code.VALIDATION_FAILED
+            assert "(controller finisher, model scripted, tool lint)" in refused.value.message
+            assert "capability provide" not in refused.value.message
+        finally:
+            await client.close()
+
+    try:
+        run(main())
+    finally:
+        server.close()
+
+
+def test_a_workspace_takes_a_relative_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runtime may be on another system than this process: only a path that is relative by the rules of both
+    kinds of systems is taken from the current directory."""
+    monkeypatch.chdir(tmp_path)
+    here = os.getcwd()
+    for root, want in {
+        "project": os.path.join(here, "project"),
+        "path/to/project": os.path.join(here, "path", "to", "project"),
+        "../project": os.path.join(os.path.dirname(here), "project"),
+        ".": here,
+        "/srv/project": "/srv/project",
+        "C:\\project": "C:\\project",
+        "c:/project": "c:/project",
+        "\\\\server\\share": "\\\\server\\share",
+        "\\\\?\\C:\\project": "\\\\?\\C:\\project",
+        "C:project": "C:project",  # the runtime refuses this and the next two
+        "\\project": "\\project",
+        "": "",
+    }.items():
+        assert reins.disposable(root, "fs.read") == reins.WorkspaceSpec(kind="disposable", root=want, grants=["fs.read"])
+        assert reins.local(root) == reins.WorkspaceSpec(kind="local", root=want)
+    assert reins.disposable(Path("project")).root == os.path.join(here, "project")
 
 
 def test_an_agent_starts_a_run_with_the_hosts_id(runtime: str, tracer: Tracer) -> None:

@@ -114,6 +114,16 @@ pub mod errors {
         validation_failed(stage, reason).with_data("path", path)
     }
 
+    /// `validation_failed` for a context builder nobody provides: at `start`, and for a model call
+    /// whose builder is missing or was withdrawn during the run (sections 7.9 and 8.15).
+    pub fn unknown_context_builder(name: &str) -> ErrorObject {
+        validation_failed_at(
+            "config",
+            "/config/context/builder",
+            format!("unknown context builder {name}"),
+        )
+    }
+
     /// `internal`.
     pub fn internal(message: impl Into<String>) -> ErrorObject {
         ErrorObject::new(ErrorCode::Internal, message)
@@ -278,6 +288,7 @@ mod tests {
             errors::run_final("run_1", RunStatus::Completed),
             errors::validation_failed("config", "no such tool"),
             errors::validation_failed_at("input", "/patch", "not a string"),
+            errors::unknown_context_builder("project"),
             errors::internal("boom"),
             errors::denied("policy", "no"),
             errors::request_not_pending("req_1", "expired"),
