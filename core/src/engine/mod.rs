@@ -46,6 +46,7 @@ mod guard;
 mod hub;
 mod media;
 mod structured;
+mod turns;
 
 pub use self::bounds::ResultLimits;
 pub use self::children::{ChildSettings, InheritedMarks};
@@ -604,6 +605,7 @@ impl EngineBuilder {
             owner: format!("engine_{:016x}", crate::ids::random_u64(0x6f776e6572)),
             runs: Mutex::new(HashMap::new()),
             recovering: tokio::sync::Mutex::new(()),
+            turns: turns::Turns::default(),
             hubs: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
@@ -651,6 +653,8 @@ pub(crate) struct Inner {
     pub(crate) owner: String,
     runs: Mutex<HashMap<RunId, Arc<ActiveRun>>>,
     recovering: tokio::sync::Mutex<()>,
+    /// One start or activation of a run at a time.
+    turns: turns::Turns,
     hubs: Mutex<HashMap<RunId, Arc<Hub>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Set when the [`Engine`] shuts down or is dropped. Aborting a task takes effect only when
@@ -746,6 +750,13 @@ impl Cell {
 ///
 /// Dropping the engine stops its tasks immediately, as if the process ended: runs stay in the
 /// store as they were last committed and another engine can resume them.
+///
+/// **Cancellation safety.** The operations that change a run (`start`, `signal`, `resolve`,
+/// `cancel`, `resume`) are to be awaited to their end: one whose future is dropped halfway leaves
+/// what it had begun, such as the extensions it opened for a run that never starts. To stop
+/// waiting for one after a time, spawn it and give up the wait on its task, not the operation.
+/// The operations that only read (`events`, `result`, `artifact`, a [`Subscription`]) can be
+/// dropped at any time.
 pub struct Engine {
     inner: Arc<Inner>,
 }
@@ -2263,9 +2274,11 @@ impl Inner {
             .clone()
             .unwrap_or_else(|| config.controller.name.clone());
         // The run ID: the host's, or one the engine draws. A drawn ID that exists is drawn again
-        // (section 8.3: `run_exists` is for an ID the host chose).
+        // (section 8.3: `run_exists` is for an ID the host chose). The turn is held until the run
+        // is active: another `start` with the same ID waits, then finds the run.
         let chosen = run.is_none();
         let mut run = run.unwrap_or_else(|| self.ids.run());
+        let mut turn = self.turns.take(&run).await;
         let mut draws = 1;
         while self
             .store
@@ -2283,6 +2296,8 @@ impl Inner {
                 .into());
             }
             run = self.ids.run();
+            drop(turn);
+            turn = self.turns.take(&run).await;
             draws += 1;
         }
 
@@ -2321,6 +2336,7 @@ impl Inner {
         if created.is_err() && !activated {
             self.close_failed(&run);
         }
+        drop(turn);
         created
     }
 
@@ -2489,6 +2505,9 @@ impl Inner {
         if let Some(active) = self.active(run) {
             return Ok(Some(active));
         }
+        // Before `recovering`: a run that is still being started holds up only those who ask for
+        // it, and is active when its turn comes.
+        let _turn = self.turns.take(run).await;
         let _guard = self.recovering.lock().await;
         // A recovery that passes this check and races a `shutdown` is stopped by `apply`, which
         // checks `closed` after the run is listed as active (and `shutdown` lists after it
@@ -3136,6 +3155,9 @@ impl Inner {
 
     /// Facts of a stored run that is not active here: its workspace is opened again to compute
     /// the partial result. Best effort: without the workspace the partial result has no diff.
+    ///
+    /// A child that was never driven has changed nothing, and its workspace may not exist yet: it
+    /// is made by the engine that activates the child, which holds its lease, and never from here.
     async fn stored_facts(&self, record: &RunRecord) -> Facts {
         let Some(id) = &record.workspace else {
             return Facts::default();
@@ -3143,13 +3165,17 @@ impl Inner {
         let Some(stored) = record.workspace_record(id) else {
             return Facts::default();
         };
+        let unchanged = || Facts {
+            workspace: Some(id.clone()),
+            revision: Some(stored.base_revision.clone()),
+            ..Facts::default()
+        };
+        if record.never_driven() {
+            return unchanged();
+        }
         match self.workspaces.open(reopen(record, stored)).await {
             Ok(workspace) => workspace_facts(workspace.as_ref(), stored, &self.results).await,
-            Err(_) => Facts {
-                workspace: Some(id.clone()),
-                revision: Some(stored.base_revision.clone()),
-                ..Facts::default()
-            },
+            Err(_) => unchanged(),
         }
     }
 

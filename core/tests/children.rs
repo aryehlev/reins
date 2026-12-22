@@ -22,7 +22,7 @@ use reins_core::store::{
 };
 use reins_core::testing::{revision_of_files, Fault, FaultyStore};
 use reins_core::tool::{FnTool, PatchRef, ToolOutput};
-use reins_core::workspace::MemoryWorkspaces;
+use reins_core::workspace::{MemoryWorkspaces, OpenWorkspace, Workspace, WorkspaceProvider};
 use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{DiffRef, EffectClass, RunStatus, WorkspaceSpec};
 use reins_protocol::config::RunConfig;
@@ -878,6 +878,76 @@ async fn a_waiting_child_is_never_driven_by_another_engine() {
     let result = ended(&engine, &parent).await;
     assert_eq!(result.status, RunStatus::Completed, "{result:?}");
     assert!(!log(&engine, &b).await.contains(&"run.resumed".to_owned()));
+    harness.check.assert_clean();
+}
+
+/// Counts how often the workspace of each run is opened.
+struct CountedOpens {
+    inner: Arc<MemoryWorkspaces>,
+    opens: Mutex<BTreeMap<String, usize>>,
+}
+
+#[async_trait]
+impl WorkspaceProvider for CountedOpens {
+    async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        *self
+            .opens
+            .lock()
+            .unwrap()
+            .entry(request.run.to_string())
+            .or_default() += 1;
+        self.inner.open(request).await
+    }
+}
+
+/// Reading the result of a child that waits for a slot, or cancelling it, leaves its workspace
+/// alone. The workspace does not exist yet: whoever activates the child makes it, and an opening
+/// for a reader would be a second one at the same moment.
+#[tokio::test]
+async fn nobody_but_its_driver_opens_the_workspace_of_a_waiting_child() {
+    let harness = Harness::new();
+    let counted = Arc::new(CountedOpens {
+        inner: harness.workspaces.clone(),
+        opens: Mutex::default(),
+    });
+    let build = |actions: Vec<Value>| {
+        builder(&harness, actions)
+            .workspaces(counted.clone() as Arc<dyn WorkspaceProvider>)
+            .build()
+            .unwrap()
+    };
+    let children: Vec<Value> = ["a", "b", "c"]
+        .iter()
+        .map(|key| json!({"key": key, "controller": "asker", "input": 0}))
+        .collect();
+    let engine = build(vec![spawn(json!(children)), join(), finish()]);
+    let parent = start(
+        &engine,
+        "solo",
+        tree_config(json!({"budget": {"max_steps": 100, "max_concurrency": 1}})),
+    )
+    .await;
+    let [a, b, c] = ["a", "b", "c"].map(|key| child("solo", 0, key));
+    wait_for_status(&engine, &a, RunStatus::AwaitingInput).await;
+    let opens = |run: &RunId| counted.opens.lock().unwrap().get(run.as_str()).copied();
+    assert_eq!(opens(&a), Some(1));
+
+    // In its own engine and in another one.
+    let other = build(Vec::new());
+    for host in [&engine, &other] {
+        let waiting = host.result(&b, None).await.unwrap();
+        assert_eq!(waiting.status, RunStatus::Running);
+        assert_eq!((waiting.diffs, waiting.evidence), (vec![], vec![]));
+    }
+    other.cancel(&c, None).await.unwrap();
+    wait_for_status(&engine, &c, RunStatus::Cancelled).await;
+    assert_eq!((opens(&b), opens(&c)), (None, None));
+
+    answer(&engine, &a, json!("first")).await;
+    answer(&engine, &b, json!("second")).await;
+    let result = ended(&engine, &parent).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!((opens(&a), opens(&b), opens(&c)), (Some(1), Some(1), None));
     harness.check.assert_clean();
 }
 

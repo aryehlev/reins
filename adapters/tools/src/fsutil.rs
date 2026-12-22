@@ -616,9 +616,11 @@ pub(crate) fn encode_name(id: &str) -> String {
     out
 }
 
-/// How long a writer of the object store waits for its lock while garbage collection holds it
+/// How long a writer of the object store waits for its lock while garbage collection holds it,
+/// and an open of a workspace while another open of it puts its content in place
 /// ([`lock_file`]): 10 minutes. A constant, not a setting: garbage collection holds a partition
-/// only while it reads the markers and deletes what they do not name.
+/// only while it reads the markers and deletes what they do not name, and an open holds its
+/// workspace only while it copies.
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(600);
 
 /// The first and the longest pause between two attempts of [`poll_lock`].
@@ -723,7 +725,7 @@ pub(crate) fn poll_lock<T>(
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!(
-                    "the object store stayed locked by garbage collection for {} s",
+                    "the lock stayed held by another process or task for {} s",
                     wait.as_secs()
                 ),
             ));

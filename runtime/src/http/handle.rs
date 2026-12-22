@@ -734,8 +734,23 @@ async fn host(
         "artifact" => HostOp::Artifact(read::<ArtifactParams>(definition, params)?),
         other => unreachable!("{other} is not a host operation"),
     };
-    let value = ops.perform(op, origin).await?;
+    let value = finish(shared.clone(), op, origin).await?;
     Ok(json_response(StatusCode::OK, &value))
+}
+
+/// Run a host operation to its end, whether or not its client still waits: hyper drops the
+/// future of a request whose connection closed, and an operation dropped halfway would leave
+/// what it had begun (the opened workers of a run that never starts, a run that is resumed and
+/// that nobody drives). Over pipes an operation is a task of its own as well.
+async fn finish(shared: Arc<Shared>, op: HostOp, origin: Origin) -> Result<Value, ErrorObject> {
+    let operation = tokio::spawn(async move { shared.ops.perform(op, origin).await });
+    match operation.await {
+        Ok(outcome) => outcome,
+        Err(error) => Err(ErrorObject::new(
+            ErrorCode::Internal,
+            format!("the operation did not finish: {error}"),
+        )),
+    }
 }
 
 /// Take a place to wait for `principal`, or wait for nothing (`Retry-After`).

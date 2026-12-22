@@ -940,3 +940,64 @@ async fn listing_100k_files_stops_at_limit() {
         assert_eq!(under.entries.len(), COUNT / 100);
     }
 }
+
+/// Several opens of one workspace from a revision at the same moment (the engine reads the
+/// partial result of a child run while it activates the child; an engine that lost its lease is
+/// still opening when the next one starts): one of them puts the content in place and the others
+/// find it there. None fails, and none puts the source's content back over what an earlier one
+/// has written since. With one provider, and with several as in several processes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opens_of_one_workspace_at_once_share_its_content() {
+    let files: Vec<(String, String)> = (0..12)
+        .map(|index| (format!("src/{index}.txt"), format!("file {index}\n")))
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    let fixture = Fixture::new(&files);
+    let first = fixture.provider();
+    let base = open(&first, WorkspaceKind::Local, &fixture.root, "run_a")
+        .await
+        .revision()
+        .await
+        .unwrap();
+    for processes in [1, 6] {
+        let providers: Vec<DirWorkspaces> = (0..processes).map(|_| fixture.provider()).collect();
+        for round in 0..12 {
+            let name = format!("run_{processes}_{round}");
+            let barrier = Arc::new(tokio::sync::Barrier::new(6));
+            let opens: Vec<_> = (0..6)
+                .map(|index| {
+                    let provider = providers[index % processes].clone();
+                    let (root, name) = (fixture.root.clone(), name.clone());
+                    let (base, barrier) = (base.clone(), barrier.clone());
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        // Some come a little later, while the first is at work.
+                        tokio::time::sleep(Duration::from_micros(300 * index as u64)).await;
+                        let opened = open_from(&provider, &root, &name, source("run_a", &base))
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        opened
+                            .write(&format!("new/{index}.txt"), Some(b"written\n".to_vec()))
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect();
+            for (index, opened) in opens.into_iter().enumerate() {
+                let written = opened.await.unwrap();
+                assert!(written.is_ok(), "{name}, open {index}: {written:?}");
+            }
+            let left = open_from(&providers[0], &fixture.root, &name, source("run_a", &base))
+                .await
+                .unwrap()
+                .list()
+                .await
+                .unwrap();
+            let written = left.iter().filter(|path| path.starts_with("new/")).count();
+            assert_eq!((left.len(), written), (18, 6), "{name}: {left:?}");
+        }
+    }
+}

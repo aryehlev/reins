@@ -26,7 +26,7 @@ use reins_core::store::{
 };
 use reins_core::tool::{FnTool, Reconciliation, ScriptedTool, Tool, ToolCall, ToolOutput};
 use reins_core::wire::{MessageKind, Tap};
-use reins_core::workspace::{Diff, OpenWorkspace, Workspace, WorkspaceProvider};
+use reins_core::workspace::{Diff, MemoryWorkspaces, OpenWorkspace, Workspace, WorkspaceProvider};
 use reins_protocol::capability::{Capability, CapabilitySet};
 use reins_protocol::common::{BaseHashes, EffectClasses, RunStatus, ToolSpec, WorkspaceKind};
 use reins_protocol::controller::{Action, ControllerEvent};
@@ -67,6 +67,8 @@ struct Switches {
     cancel_on_acquire: AtomicBool,
     /// The next commit that gives the lease up says so, and waits until it is let go.
     held: Mutex<Option<Arc<Held>>>,
+    /// The next run is created, and the answer waits until it is let go.
+    created: Mutex<Option<Arc<Held>>>,
     loads: AtomicUsize,
     heads: AtomicUsize,
 }
@@ -109,7 +111,13 @@ impl Switched {
 impl Store for Switched {
     async fn create(&self, commit: Commit) -> Result<u64, StoreError> {
         self.up()?;
-        self.inner.create(commit).await
+        let created = self.inner.create(commit).await;
+        let held = self.switches.created.lock().unwrap().take();
+        if let Some(held) = held {
+            held.reached.notify_one();
+            held.go.notified().await;
+        }
+        created
     }
 
     async fn load(&self, run: &RunId) -> Result<Option<StoredRun>, StoreError> {
@@ -912,6 +920,145 @@ async fn a_process_that_restarts_starts_new_runs_without_a_conflict() {
         .unwrap_err();
     assert_eq!(code(&taken), "conflict");
     assert_eq!(taken.data_member("reason"), Some(&json!("run_exists")));
+}
+
+/// Workspaces whose opens wait until the test lets each go, some of which then fail.
+#[derive(Default)]
+struct GatedOpens {
+    inner: MemoryWorkspaces,
+    entered: AtomicUsize,
+    failing: AtomicUsize,
+    release: Notify,
+}
+
+#[async_trait]
+impl WorkspaceProvider for GatedOpens {
+    async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        self.release.notified().await;
+        let failing = |left: usize| left.checked_sub(1);
+        if self
+            .failing
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, failing)
+            .is_ok()
+        {
+            return Err(ErrorObject::new(ErrorCode::Internal, "the disk is full"));
+        }
+        self.inner.open(request).await
+    }
+}
+
+/// A host sends `start` again with the same run ID while the first is still at work (its answer
+/// was slow). The second does not touch what the first is opening: it waits, and is told
+/// `run_exists`; when the first fails, it starts the run. Other runs are not held up.
+#[tokio::test]
+async fn a_start_repeated_while_the_first_is_at_work_waits_for_its_outcome() {
+    for first_fails in [false, true] {
+        let harness = Harness::new();
+        let gated = Arc::new(GatedOpens {
+            failing: AtomicUsize::new(usize::from(first_fails)),
+            ..GatedOpens::default()
+        });
+        let engine = Arc::new(
+            harness
+                .builder()
+                .workspaces(gated.clone() as Arc<dyn WorkspaceProvider>)
+                .controller("c", controller(FnController::new(finish_at_once)))
+                .build()
+                .unwrap(),
+        );
+        let start = |run: &str, workspace| {
+            let params = start_params(run, json!({}), workspace, minimal());
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.start(params).await })
+        };
+        let seen = |count: usize| {
+            let gated = gated.clone();
+            async move {
+                while gated.entered.load(Ordering::SeqCst) < count {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        };
+        let files = || Some(shout_workspace(&all_grants()));
+        let first = start("twice", files());
+        seen(1).await;
+        let second = start("twice", files());
+        // Whoever asks for the run meanwhile waits as well, rather than recovering it.
+        let resumed = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.resume(&run_id("twice")).await }
+        });
+        start("another", None).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(gated.entered.load(Ordering::SeqCst), 1);
+        assert!(!second.is_finished());
+
+        gated.release.notify_one();
+        let first = first.await.unwrap();
+        if first_fails {
+            assert!(first.unwrap_err().to_string().contains("the disk is full"));
+            seen(2).await;
+            gated.release.notify_one();
+            assert_eq!(second.await.unwrap().unwrap().run, run_id("twice"));
+            let _ = resumed.await.unwrap();
+        } else {
+            first.unwrap();
+            let taken = second.await.unwrap().unwrap_err();
+            assert_eq!(code(&taken), "conflict");
+            assert_eq!(taken.data_member("reason"), Some(&json!("run_exists")));
+            assert_eq!(gated.entered.load(Ordering::SeqCst), 1);
+        }
+        let result = ended(&engine, &run_id("twice")).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        harness.check.assert_clean();
+    }
+}
+
+/// A run is in the store a moment before it is active in the engine that starts it. A host
+/// operation or a recovery that comes in that moment waits for the start: the lease it would take
+/// is this engine's own, so nothing else keeps it from making the run active a second time.
+#[tokio::test]
+async fn a_run_being_started_is_not_recovered_by_its_own_engine() {
+    let harness = Harness::new();
+    let (store, switches) = Switched::new(harness.store.clone());
+    let engine = Arc::new(
+        harness
+            .builder()
+            .store(store as Arc<dyn Store>)
+            .controller("c", controller(FnController::new(finish_at_once)))
+            .build()
+            .unwrap(),
+    );
+    let held = Arc::new(Held::default());
+    *switches.created.lock().unwrap() = Some(held.clone());
+    let starting = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            let params = start_params("early", json!({}), None, minimal());
+            engine.start(params).await
+        }
+    });
+    held.reached.notified().await;
+    let run = run_id("early");
+    let resuming = tokio::spawn({
+        let (engine, run) = (engine.clone(), run.clone());
+        async move { engine.resume(&run).await }
+    });
+    let recovering = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.recover_all().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(all_events(&engine, &run).await.len(), 1);
+    held.go.notify_one();
+    starting.await.unwrap().unwrap();
+    resuming.await.unwrap().unwrap();
+    recovering.await.unwrap().unwrap();
+    assert_eq!(ended(&engine, &run).await.status, RunStatus::Completed);
+    let log = types(&all_events(&engine, &run).await);
+    assert!(!log.contains(&"run.resumed".to_owned()), "{log:?}");
+    harness.check.assert_clean();
 }
 
 // ---------------------------------------------------------------------------------------------

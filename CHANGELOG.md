@@ -919,6 +919,21 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     now reads and drops the rest of a refused request's body for at most 2 s
     (`http_hardening.rs::a_refused_body_is_read_until_the_client_closes`,
     `::a_refused_body_that_was_read_does_not_delay_the_stop`).
+  - `reins-core` and `reins-tools`: the workspace of a run could be opened twice at once, and each opening began by
+    deleting what the other had built. Asking for the `result` of a child run at the moment it was started could
+    therefore fail the child, or put the original files back over its first changes. A child that was never driven
+    is now read without opening its workspace
+    (`children.rs::nobody_but_its_driver_opens_the_workspace_of_a_waiting_child`), and an opening that puts content
+    in place holds a lock, in one process and between several
+    (`across_runs.rs::opens_of_one_workspace_at_once_share_its_content`).
+  - `reins-core`: a `start` repeated while the first was still at work opened the same extensions and workspace
+    again; it now waits and is told `run_exists`
+    (`resilience.rs::a_start_repeated_while_the_first_is_at_work_waits_for_its_outcome`). A `resume`, a `signal` or a
+    recovery that arrived between the moment a run was stored and the moment it was active could make it active a
+    second time in the same engine (`::a_run_being_started_is_not_recovered_by_its_own_engine`).
+  - `reins-runtime` over HTTP: when the client closed its connection, the operation it had asked for was dropped
+    halfway. A slow `start` then left its workers running without a run. Operations now run to their end, as they
+    do over pipes (`http.rs::a_start_whose_client_disconnects_is_finished`).
   - `reins-core`: a lease renewal that waited while its run finished or began to wait for a person could take the
     lease back. Another engine then could not resume the run until that lease ran out
     (`resilience.rs::a_renewal_does_not_take_back_a_lease_that_was_given_up`).

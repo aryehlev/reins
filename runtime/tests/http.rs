@@ -1444,3 +1444,39 @@ async fn a_start_the_settings_do_not_allow_is_denied_naming_the_settings_as_its_
     assert_eq!(result.status, 404, "{:?}", result.json());
     server.stop().await;
 }
+
+/// A client that gives up on a slow `start` (its own time limit, a lost network) and closes the
+/// connection leaves nothing half done: the operation runs to its end, as it does over pipes, so
+/// the run exists, a repeated `start` is told so, and no worker is left without a run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_whose_client_disconnects_is_finished() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("notes.txt"), "keep\n").unwrap();
+    let server = Server::with(json!({}), json!({"state_dir": state.path()})).await;
+    server.announce(worker_provides()).await;
+    let mut params = remote_run("slow", true);
+    params["config"]["grants"] = json!(["net", "fs.read"]);
+    params["task"]["workspace"] =
+        json!({"kind": "disposable", "root": root.path(), "grants": ["fs.read"]});
+
+    // The copy of the workspace waits for the lock that one open of a workspace holds at a time.
+    let opening = state.path().join("workspaces/runs/slow/opening");
+    std::fs::create_dir_all(&opening).unwrap();
+    let held = std::fs::File::create(opening.join("ws_1")).unwrap();
+    held.lock().unwrap();
+    let impatient = server.post("/v1/runs", params.clone());
+    let answered = tokio::time::timeout(Duration::from_millis(500), impatient).await;
+    assert!(answered.is_err(), "the start did not wait for the lock");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.get("/v1/runs/slow/result").await.status, 404);
+    held.unlock().unwrap();
+
+    let again = server.post("/v1/runs", params).await;
+    assert_eq!((again.status, again.code()), (409, "conflict".into()));
+    assert_eq!(again.data()["reason"], "run_exists");
+    let lease = decide(&server, json!({"type": "finish", "output": "done"})).await;
+    assert_eq!(lease["request"]["run"], "slow", "{lease}");
+    assert_eq!(server.settle("slow").await["status"], "completed");
+    server.stop().await;
+}

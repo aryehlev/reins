@@ -73,7 +73,7 @@ use serde_json::{json, Map, Value};
 use crate::error;
 use crate::exec::{Command, Executor};
 use crate::filter::{self, EntryKind, Rules, TEMP_PREFIX};
-use crate::fsutil::{self, FileLock};
+use crate::fsutil::{self, FileLock, LockKind};
 use crate::objects::{self, digest_of_hex, FailAfter, Item, Kind, Manifest, Objects};
 use crate::path::{self, Access};
 pub use crate::retention::GcReport;
@@ -1371,6 +1371,39 @@ impl Shared {
             .join(fsutil::encode_name(id.as_str()))
     }
 
+    /// Take the lock under which workspace `id` of `run` gets its content, waiting while another
+    /// open of it (in this process or another) holds it. An open that puts content in place first
+    /// clears what an interrupted one left, so two at once would delete each other's work. The
+    /// lock file is beside the workspaces, not in the directory that is cleared, and stays:
+    /// deleting it would let one open hold the old file and another a new one.
+    fn lock_opening(&self, run: &RunId, id: &WorkspaceId) -> io::Result<FileLock> {
+        let dir = self.run_dir(run).join("opening");
+        fsutil::create_dirs(&dir)?;
+        let file = dir.join(fsutil::encode_name(id.as_str()));
+        fsutil::lock_file(&file, LockKind::Exclusive, fsutil::LOCK_WAIT)
+    }
+
+    /// [`lock_opening`](Self::lock_opening) from async code. The lock is shared with the blocking
+    /// parts of the open: they run to their end when the open is given up, and hold it until then.
+    async fn opening(
+        self: &Arc<Self>,
+        run: &RunId,
+        id: &WorkspaceId,
+    ) -> Result<Arc<FileLock>, ErrorObject> {
+        let (shared, run, id) = (self.clone(), run.clone(), id.clone());
+        tokio::task::spawn_blocking(move || shared.lock_opening(&run, &id))
+            .await
+            .map_err(|error| errors::internal(format!("opening a workspace failed: {error}")))?
+            .map(Arc::new)
+            .map_err(io_error("locking a workspace"))
+    }
+
+    /// Keep `workspace` as the open one of its key, unless another open kept one meanwhile:
+    /// then that one, so that everyone in this process shares it.
+    fn keep(&self, key: (String, String), workspace: Arc<DirWorkspace>) -> Arc<DirWorkspace> {
+        lock(&self.open).entry(key).or_insert(workspace).clone()
+    }
+
     fn rules(&self, options: &WorkspaceOptions) -> Rules {
         let mut rules = options.rules.clone();
         rules.exclude_dirs = vec![self.state.clone()];
@@ -1457,12 +1490,14 @@ impl Shared {
         .unwrap_or_default()
     }
 
-    /// Make `dst` a disposable copy of `src` (canonical): git data first, then the content.
+    /// Make `dst` a disposable copy of `src` (canonical): git data first, then the content, under
+    /// the lock `opening` of the workspace.
     async fn copy(
         &self,
         src: &Path,
         dst: &Path,
         options: &WorkspaceOptions,
+        opening: &Arc<FileLock>,
     ) -> Result<bool, ErrorObject> {
         fsutil::remove_tree(dst).map_err(io_error("clearing a workspace"))?;
         let parent = dst
@@ -1498,12 +1533,14 @@ impl Shared {
         let (source, target) = (src.to_path_buf(), dst.to_path_buf());
         let rules = self.rules(options);
         let include_ignored = options.copy_ignored;
-        tokio::task::spawn_blocking(move || copy_tree(&source, &target, &rules, include_ignored))
-            .await
-            .map_err(|error| errors::internal(format!("copying the workspace failed: {error}")))?
-            .map_err(|reason| {
-                errors::internal(format!("copying the workspace failed: {reason}"))
-            })?;
+        let opening = opening.clone();
+        tokio::task::spawn_blocking(move || {
+            let _opening = opening;
+            copy_tree(&source, &target, &rules, include_ignored)
+        })
+        .await
+        .map_err(|error| errors::internal(format!("copying the workspace failed: {error}")))?
+        .map_err(|reason| errors::internal(format!("copying the workspace failed: {reason}")))?;
         if cloned {
             let target = path::for_programs(dst);
             let target = target.to_string_lossy();
@@ -1807,14 +1844,7 @@ impl DirWorkspaces {
             // The run has the workspace already: it opens with its own current content (also
             // when it was opened from a source).
             match self.shared.read_meta(&request.run, &request.id)? {
-                Some(meta) => {
-                    let opened =
-                        DirWorkspace::from_meta(&self.shared, &request.run, &request.id, &meta)?;
-                    if let Opened::Dir(workspace) = &opened {
-                        lock(&self.shared.open).insert(key, workspace.clone());
-                    }
-                    return Ok(opened);
-                }
+                Some(meta) => return self.open_stored(&request, &meta),
                 None if request.source.is_some() => {}
                 None => {
                     return Err(error::config(format!(
@@ -1825,7 +1855,7 @@ impl DirWorkspaces {
             }
         }
         if let Some(source) = &request.source {
-            return self.open_source(&request, source).await.map(Opened::Dir);
+            return self.open_source(&request, source).await;
         }
         if request.parent.is_some() {
             return Err(error::config(
@@ -1871,6 +1901,7 @@ impl DirWorkspaces {
             }
         }
         let grants = spec.grants.clone().unwrap_or_default();
+        let opening = self.shared.opening(&request.run, &request.id).await?;
         lock(&self.shared.open).remove(&key);
         let dir = self.shared.workspace_dir(&request.run, &request.id);
         fsutil::remove_tree(&dir).map_err(io_error("clearing a workspace"))?;
@@ -1879,7 +1910,7 @@ impl DirWorkspaces {
             WorkspaceKind::Local => (root.clone(), None, root.join(".git").is_dir()),
             _ => {
                 let tree = dir.join("tree");
-                let cloned = self.shared.copy(&root, &tree, &options).await?;
+                let cloned = self.shared.copy(&root, &tree, &options, &opening).await?;
                 let tree = fs::canonicalize(&tree).map_err(io_error("opening the copy"))?;
                 (tree, Some(root.clone()), cloned)
             }
@@ -1902,20 +1933,33 @@ impl DirWorkspaces {
             },
         )
         .await?;
-        lock(&self.shared.open).insert(key, workspace.clone());
-        Ok(Opened::Dir(workspace))
+        Ok(Opened::Dir(self.shared.keep(key, workspace)))
+    }
+
+    /// Open a workspace whose metadata is stored, with its own current content.
+    fn open_stored(&self, request: &OpenWorkspace, meta: &Value) -> Result<Opened, ErrorObject> {
+        let opened = DirWorkspace::from_meta(&self.shared, &request.run, &request.id, meta)?;
+        Ok(match opened {
+            Opened::Dir(workspace) => {
+                let key = (request.run.to_string(), request.id.to_string());
+                Opened::Dir(self.shared.keep(key, workspace))
+            }
+            discarded => discarded,
+        })
     }
 
     /// Open workspace `request.id` of `request.run` from `source` (the run does not have it
     /// yet): the opener's partition key and use marker of the revision first, so that garbage
     /// collection keeps the objects; then the content, materialized into a temporary directory
-    /// renamed into place; the metadata last. The source run's directory is only read, and the
-    /// root of a `local` source is never read.
+    /// renamed into place; the metadata last. From the content to the metadata the open holds the
+    /// workspace's lock, and one that waited for it finds the workspace there and opens it with its
+    /// current content. The source run's directory is only read, and the root of a `local` source
+    /// is never read.
     async fn open_source(
         &self,
         request: &OpenWorkspace,
         source: &RevisionSource,
-    ) -> Result<Arc<DirWorkspace>, ErrorObject> {
+    ) -> Result<Opened, ErrorObject> {
         let shared = self.shared.clone();
         let (run, id, origin, spec) = (
             request.run.clone(),
@@ -1923,7 +1967,7 @@ impl DirWorkspaces {
             source.clone(),
             request.spec.clone(),
         );
-        let materialized =
+        let placed =
             tokio::task::spawn_blocking(move || materialize(&shared, &run, &id, &origin, &spec))
                 .await
                 .map_err(|error| {
@@ -1931,6 +1975,10 @@ impl DirWorkspaces {
                         "opening a workspace from a revision failed: {error}"
                     ))
                 })??;
+        let materialized = match placed {
+            Placed::Here(materialized) => materialized,
+            Placed::Before(meta) => return self.open_stored(request, &meta),
+        };
         let key = (request.run.to_string(), request.id.to_string());
         lock(&self.shared.open).remove(&key);
         let workspace = DirWorkspace::create(
@@ -1951,8 +1999,8 @@ impl DirWorkspaces {
             },
         )
         .await?;
-        lock(&self.shared.open).insert(key, workspace.clone());
-        Ok(workspace)
+        drop(materialized.opening);
+        Ok(Opened::Dir(self.shared.keep(key, workspace)))
     }
 
     /// Discard workspace `id` of `run` (see [`WorkspaceProvider::discard`]): its metadata is
@@ -2037,8 +2085,18 @@ fn gone(id: &WorkspaceId) -> ErrorObject {
     .with_data("workspace", id.as_str())
 }
 
+/// What [`materialize`] found.
+enum Placed {
+    /// The content is in place; the metadata is still to be written.
+    Here(Materialized),
+    /// Another open finished first: the metadata it wrote.
+    Before(Value),
+}
+
 /// What [`materialize`] leaves for the metadata of a workspace opened from a revision.
 struct Materialized {
+    /// Held until the metadata is written.
+    opening: FileLock,
     root_key: String,
     tree: PathBuf,
     options: WorkspaceOptions,
@@ -2052,7 +2110,7 @@ fn materialize(
     id: &WorkspaceId,
     source: &RevisionSource,
     spec: &WorkspaceSpec,
-) -> Result<Materialized, ErrorObject> {
+) -> Result<Placed, ErrorObject> {
     let missing = || {
         ErrorObject::new(
             ErrorCode::NotFound,
@@ -2121,6 +2179,12 @@ fn materialize(
             .save(&manifest)
             .map_err(failed("recording the use of a revision"))?;
         drop(store);
+        let opening = shared
+            .lock_opening(run, id)
+            .map_err(failed("locking a workspace"))?;
+        if let Some(meta) = shared.read_meta(run, id)? {
+            return Ok(Placed::Before(meta));
+        }
         let dir = shared.workspace_dir(run, id);
         fsutil::create_dirs(&dir).map_err(failed("creating the state directory"))?;
         // What an interrupted open left: temporary trees, and a tree without metadata.
@@ -2169,11 +2233,12 @@ fn materialize(
                 options.rules.keep.push(path.clone());
             }
         }
-        Ok(Materialized {
+        Ok(Placed::Here(Materialized {
+            opening,
             root_key,
             tree,
             options,
-        })
+        }))
     }
 }
 
@@ -2790,12 +2855,15 @@ impl Workspace for DirWorkspace {
         self.alive()?;
         let (revision, _) = blocking(self.core.clone(), |core| core.scan()).await?;
         let shared = &self.shared;
+        let opening = shared.opening(&self.run, &id).await?;
         lock(&shared.open).remove(&(self.run.to_string(), id.to_string()));
         let dir = shared.workspace_dir(&self.run, &id);
         fsutil::remove_tree(&dir).map_err(io_error("clearing a workspace"))?;
         fsutil::create_dirs(&dir).map_err(io_error("creating the state directory"))?;
         let tree = dir.join("tree");
-        let cloned = shared.copy(&self.core.root, &tree, &self.options).await?;
+        let cloned = shared
+            .copy(&self.core.root, &tree, &self.options, &opening)
+            .await?;
         let tree = fs::canonicalize(&tree).map_err(io_error("opening the copy"))?;
         let workspace = DirWorkspace::create(
             shared,
@@ -2815,8 +2883,7 @@ impl Workspace for DirWorkspace {
             },
         )
         .await?;
-        lock(&shared.open).insert((self.run.to_string(), id.to_string()), workspace.clone());
-        Ok(workspace)
+        Ok(shared.keep((self.run.to_string(), id.to_string()), workspace))
     }
 }
 
