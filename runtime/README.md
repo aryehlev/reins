@@ -266,7 +266,7 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `http.lease_ms` | integer > 0 | `30000` | `expires_in_ms` of every lease. The protocol asks for at least 10000; smaller values are for tests. |
 | `http.heartbeat_ms` | 1 to 15000 | `15000` | How long an event stream may be silent before a `: keep-alive` comment. |
 | `http.limits.connections` | integer > 0 | `256` | Open connections; one more is closed at once. |
-| `http.limits.requests_in_flight` | integer > 0 | `1024` | Requests being answered (an event stream counts only while it is set up); one more is `internal`, `data.reason` `too_many_requests`, `Retry-After: 1`. |
+| `http.limits.requests_in_flight` | integer > 0 | `1024` | Requests being answered (an event stream counts only while it is set up), and host operations at work whose client left; one more is `internal`, `data.reason` `too_many_requests`, `Retry-After: 1`. |
 | `http.limits.waits_per_principal` | integer ≥ 16 | `16` | Waiting `events`, `result` and `lease` of one principal; one more is answered at once with `Retry-After: 1`. |
 | `http.limits.streams_per_principal` | integer ≥ 16 | `16` | Event streams of one principal; one more gets `retry: 5000` and `Retry-After: 5` only. |
 | `http.limits.leases_per_principal`, `leases_total` | integers > 0 | `256`, `4096` | Active leases; beyond them `lease` answers 204 with `Retry-After: 1`. |
@@ -557,7 +557,9 @@ per run and worker. An entry of kind `remote` starts no process and gets nothing
   inherited working directory is hidden starts in `/`.
 * **Stopping.** The runtime closes the worker's standard input, waits `workers.stop_ms`, then kills it (and its
   group). Requests in flight end with `internal`. At shutdown the runtime also waits for workers whose run was
-  closing at that moment, and for the rest of each worker's standard error.
+  closing at that moment, and for the rest of each worker's standard error. A process nobody waits for any more is
+  killed at once: one that has not answered `hello` when its `start` or the call it was restarted for ends. The
+  `artifact` and `put_artifact` requests at work end with their worker.
 
 ## MCP servers
 
@@ -814,7 +816,9 @@ names: no run exists without them.
   requests but never reads, or a stream reader that stopped: neither keeps a connection).
 * **Shutdown** (SIGTERM, SIGINT, the end of the pipe in mixed mode, the future of `serve_http_until`): the
   listener closes, waiting `lease`s, long polls and event streams end at once, connections get 5 s to finish
-  their answers and are then closed, and the engine shuts down as on the pipe. The address file is removed.
+  their answers and are then closed, and the engine shuts down as on the pipe. A host operation runs to its end
+  although its client left, and so does the leasing of a request to a worker that left; at a shutdown they get what
+  is left of the same 5 s and are then aborted. The address file is removed.
 * **Recovery.** With `recover`, an HTTP-only process recovers the store's non-final runs at start; in mixed mode
   after the pipe host's `hello`, as before. A run whose controller or policy the pipe host served cannot be
   recovered over HTTP (`internal`, as section 10.3 says for a missing provider), and its host tools and models
@@ -983,7 +987,10 @@ its environment: it holds only what the requests carry.
   every worker that is left; ends the requests still in flight to the host (they are told to stop with `cancel`);
   writes what is still queued (for at most 5 s); removes the temporary state directory. Runs stay in the store as
   they were. With `http`, the endpoint stops first (see [The HTTP endpoint](#the-http-endpoint-section-11)); in
-  HTTP-only mode the end of input does not apply, and the pipe is not read.
+  HTTP-only mode the end of input does not apply, and the pipe is not read. When `serve` has returned, no operation,
+  lease, recovery or sweep is at work any more; the tasks of the runs that were active are aborted and may hold the
+  store for a moment longer. A program that drops the future of `serve` instead ends the same things, but nothing
+  waits for them, and the leases of active runs lapse on their own.
 * **Recovery on a new connection** (the `recover` setting, `resume`, or another operation that recovers a run
   that is not active here, such as `resolve`) is served by the *new* connection: a run whose controller is the host's is recovered only when
   this host provides the same controller name and negotiated every capability the run uses (the run keeps its
@@ -1057,6 +1064,7 @@ writes to a host, and every message the test worker receives, is validated again
 | `tests/final_reads.rs` | `events` on a completed, failed or cancelled run returns at once whatever its `wait_ms`, at, beyond and before the last event; a run that is not final still waits. |
 | `tests/conformance/` | The Rust runner of `conformance/` (see its README); `mutants_are_caught` (scenarios fail against deliberately broken runtimes: an output relay that drops the end of a subscription, mangles text, forgets signals, misreports an unsupported version or a denial, loses an event of the log, forgets the `run_info` of a `decide`, or shows an observer the arguments of a tool call; the same scenarios pass through the unchanged relay); unit tests of the runner (a `hold` reply waits for its `release` or a cancellation; a lease step that fails with a transport failure is sent again after a growing pause; `{gobin}` builds every Go main package into one directory; a scenario whose workers run programs that do not exist fails, naming them as `{repo}/...` or `{gobin}/...`). For revision 1.4 the runner sends, after `hello`, the `provide` that carries what `hello` may not (controller `capabilities`, model `features`, context builders, observers), plays the `provide` step, serves `context:` and `observer:` invocations and a tool's `puts` (`put_artifact` on a pipe, the lease step `artifact_put` over HTTP), and over HTTP announces in two steps when it serves policies or what needs `provide`; `files` (every scenario and results file satisfies its schema, broken ones do not; every committed result carries the digest of the scenario file as it is now; `conformance/tools/matrix.py` is deterministic, the committed `MATRIX.md` is what it generates, an outdated matrix or a stale result exits 1 and malformed inputs exit 2, and `raw` scenarios are counted apart from the packages' results). |
 | `tests/lifecycle.rs` | End of input and connection faults leave runs recoverable; workers stopped; `serve_until`; on Windows `workers_die_when_the_runtime_is_killed` (its worker runs under `python`, as Windows installs Python), the twin of the Linux test in `adversarial_process.rs`. |
+| `tests/shutdown.rs` | What is left when a runtime has stopped, with a store whose calls a test holds: a host operation that hangs, its client waiting or gone, does not hold up the shutdown, one that can finish is finished, and no run is created afterwards; an operation whose client left keeps its place in `requests_in_flight`; no lease is watched or marked, no recovery, sweep or `put_artifact` of a worker goes on, also when the endpoint cannot listen or the future of `serve` is dropped; the output to a host that does not read is closed; a worker in its handshake ends with the `start` or the call that waits for it. |
 | `tests/containment.rs` | Linux (skipped without user namespaces, unless `REINS_REQUIRE_SANDBOX=1` makes that a failure), with the binary as the resident launcher: a worker whose tools declare `sandbox` is started at `process`, answers `hello`, is started again in the sandbox and remembered (the next run starts it there at once; a worker without such a tool never is); it starts there from a runtime whose working directory is below the home directory; a worker whose program the sandbox hides fails with that reason and is not remembered, and a remembered worker that no longer starts in the sandbox is asked again; a worker that answers `hello` differently in the sandbox fails `start`; a sandboxed worker writes its own run's workspace copies and local root, and neither another run's copies nor the rest of the state directory, and reaches no socket under `/run` or `XDG_RUNTIME_DIR`; `workers.limits` reach workers and MCP servers (`open_files` read from `/proc/<pid>/limits`); limits without a launcher are refused at setup; a worker that fails `start` (a changed `hello`), and a run whose start fails after its workers started, leave no run directory behind. |
 | `tests/replay.rs` | The four recorded exchanges of `protocol/fixtures/exchanges`, replayed with a host-served controller: every `decide` request equals the recording. |
 | `tests/builtins.rs` | A built-in controller with a replay provider, built-in tools in a disposable workspace of the state directory, the coding controllers; `exec.run` gets `tools.limits` through the launcher. |

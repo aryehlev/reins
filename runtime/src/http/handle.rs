@@ -26,6 +26,7 @@ use reins_protocol::schema::{self, Definition};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::auth::Principal;
 use super::{sse, Body, Received, Shared};
@@ -245,7 +246,7 @@ async fn examine(
         Ok(principal) => principal,
         Err(reason) => return Ok(unauthorized(reason)),
     };
-    let Ok(_permit) = shared.inflight.clone().try_acquire_owned() else {
+    let Ok(permit) = shared.inflight.clone().try_acquire_owned() else {
         let limit = shared.settings.limits.requests_in_flight;
         return Ok(error_response(
             ErrorObject::new(
@@ -323,7 +324,10 @@ async fn examine(
         return Ok(error_response(error));
     }
     let response = match operation.role {
-        Role::Host => host(shared, &principal, operation, &parts.headers, params, body).await,
+        Role::Host => {
+            let headers = &parts.headers;
+            host(shared, &principal, operation, headers, params, body, permit).await
+        }
         Role::Worker => worker(shared, &principal, operation, params, body).await,
     };
     Ok(response.unwrap_or_else(|error| error_response(strip_params(error))))
@@ -650,7 +654,8 @@ fn identity(response: &mut ResolveResponse) -> &mut Option<String> {
     }
 }
 
-/// Steps 7 and 8 of a host operation.
+/// Steps 7 and 8 of a host operation, which keeps `permit`, its place among the requests in
+/// flight, for as long as it is at work.
 async fn host(
     shared: &Arc<Shared>,
     principal: &Principal,
@@ -658,6 +663,7 @@ async fn host(
     headers: &HeaderMap,
     mut params: Map<String, Value>,
     body: ParsedBody,
+    permit: OwnedSemaphorePermit,
 ) -> Result<Response<Body>, ErrorObject> {
     // The body is checked against its own definition first (a member that belongs in the path
     // is unknown there), then the params it forms with the path and the query.
@@ -734,23 +740,33 @@ async fn host(
         "artifact" => HostOp::Artifact(read::<ArtifactParams>(definition, params)?),
         other => unreachable!("{other} is not a host operation"),
     };
-    let value = finish(shared.clone(), op, origin).await?;
+    let value = finish(shared, permit, op, origin).await?;
     Ok(json_response(StatusCode::OK, &value))
 }
 
 /// Run a host operation to its end, whether or not its client still waits: hyper drops the
 /// future of a request whose connection closed, and an operation dropped halfway would leave
 /// what it had begun (the opened workers of a run that never starts, a run that is resumed and
-/// that nobody drives). Over pipes an operation is a task of its own as well.
-async fn finish(shared: Arc<Shared>, op: HostOp, origin: Origin) -> Result<Value, ErrorObject> {
-    let operation = tokio::spawn(async move { shared.ops.perform(op, origin).await });
-    match operation.await {
-        Ok(outcome) => outcome,
-        Err(error) => Err(ErrorObject::new(
+/// that nobody drives). Over pipes an operation is a task of its own as well. Its place among the
+/// requests in flight is free again when it ended, just before its outcome is answered.
+async fn finish(
+    shared: &Shared,
+    permit: OwnedSemaphorePermit,
+    op: HostOp,
+    origin: Origin,
+) -> Result<Value, ErrorObject> {
+    let ops = shared.ops.clone();
+    let operation = shared.tasks.run(async move {
+        let outcome = ops.perform(op, origin).await;
+        drop(permit);
+        outcome
+    });
+    operation.await.unwrap_or_else(|_| {
+        Err(ErrorObject::new(
             ErrorCode::Internal,
-            format!("the operation did not finish: {error}"),
-        )),
-    }
+            "the operation did not finish",
+        ))
+    })
 }
 
 /// Take a place to wait for `principal`, or wait for nothing (`Retry-After`).

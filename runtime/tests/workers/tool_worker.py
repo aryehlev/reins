@@ -27,6 +27,10 @@ object per line with its process ID, and answers (protocol sections 3 and 7):
 The worker lists the capabilities in the variable WORKER_CAPABILITIES, separated by commas (none
 when it is not set). A `cancel` notification is logged and not answered.
 
+With the variable WORKER_GATE set to a port of 127.0.0.1, each process of the worker connects to
+it when it reads `hello`, answers once it read a byte from it, and keeps the connection until it
+ends, so that a test knows when a process starts and when it is gone.
+
 With the variable WORKER_HOLD set, the worker never answers a `decide` and also provides the
 controllers `hold` and `hold_signal` (revision 1.4). When its capabilities name `provide`, or
 when WORKER_HOLD is `always` (a worker that breaks the schema), `hold_signal` declares the
@@ -157,6 +161,7 @@ if "artifacts" in CAPABILITIES or os.environ.get("WORKER_ASK_ANYWAY"):
     TOOLS += [tool("save"), tool("peek"), tool("flood")]
     PROVIDES["models"].append({"name": "look"})
     PROVIDES["controllers"].append({"name": "reader"})
+GATE = os.environ.get("WORKER_GATE")
 HOLD = os.environ.get("WORKER_HOLD")
 if HOLD is not None:
     signalling = {"name": "hold_signal"}
@@ -429,6 +434,7 @@ def decide(request):
 def main():
     if SANDBOX is not None:
         log({"started": True, "sandboxed": sandboxed()})
+    gate = None
     while True:
         if PENDING:
             message = PENDING.pop(0)
@@ -440,6 +446,9 @@ def main():
         log(message)
         op = message.get("op")
         if op == "hello":
+            if GATE is not None:
+                gate = socket.create_connection(("127.0.0.1", int(GATE)))
+                gate.recv(1)
             result = {
                 "protocol": 1,
                 "worker": {"name": "runtime-test-worker", "version": "0.0.1"},

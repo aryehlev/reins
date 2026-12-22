@@ -705,6 +705,13 @@ impl Server {
         panic!("the run {run} did not settle");
     }
 
+    /// Drop the future that serves, which is never told to stop.
+    pub async fn abandon(&self) {
+        let task = self.task.lock().unwrap().take().expect("it serves");
+        task.abort();
+        let _ = task.await;
+    }
+
     /// Stop the server (as SIGTERM would) and wait until it stopped.
     pub async fn stop(&self) {
         if let Some(stop) = self.stop.lock().unwrap().take() {

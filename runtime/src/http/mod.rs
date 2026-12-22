@@ -12,9 +12,9 @@
 //! section, and the queue of each event stream. See the crate README for the numbers.
 //!
 //! Shutting down stops accepting connections, answers every waiting request at once, closes
-//! every event stream, lets the requests in flight finish for a moment, and closes what is
-//! left. Nothing of a run is recorded by it: runs stay in the store as they were, and a client
-//! repeats what it did not see answered (section 10.3).
+//! every event stream, lets the requests in flight finish for a moment, those whose clients left
+//! included, and ends what is left. Nothing of a run is recorded by it: runs stay in the store as
+//! they were, and a client repeats what it did not see answered (section 10.3).
 
 mod auth;
 mod handle;
@@ -38,11 +38,13 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::lease::Remote;
 use crate::log::Log;
 use crate::ops::Ops;
 use crate::settings::HttpSettings;
+use crate::tasks::{self, Tasks};
 
 pub(crate) use auth::Principals;
 
@@ -155,6 +157,8 @@ pub(crate) struct Shared {
     log: Log,
     inflight: Arc<Semaphore>,
     counts: Mutex<Counts>,
+    /// The host operations at work, which outlive their connections.
+    tasks: Tasks,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -269,6 +273,7 @@ impl Endpoint {
             settings,
             log,
             counts: Mutex::new(Counts::default()),
+            tasks: Tasks::default(),
             shutdown,
         });
         let task = tokio::spawn(accept(listener, shared));
@@ -338,12 +343,12 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
     }
     drop(listener);
     // Every connection is told to finish its current request and close; what is still open
-    // after the drain time is closed.
-    let drained = async { while tasks.join_next().await.is_some() {} };
-    if tokio::time::timeout(DRAIN, drained).await.is_err() {
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-    }
+    // after the drain time is closed. The operations whose clients left get what is left of the
+    // same time: the engine's shutdown waits for one that holds its run.
+    let deadline = Instant::now() + DRAIN;
+    tasks::end(&mut tasks, deadline).await;
+    shared.tasks.end(deadline).await;
+    shared.remote.end(deadline).await;
 }
 
 /// A connection whose writes wait at most `stall` for the client to take bytes. hyper bounds

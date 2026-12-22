@@ -64,6 +64,7 @@ use tokio::time::Instant;
 use crate::log::Log;
 use crate::peer::{payload, Outcome};
 use crate::remote::{examine_reply, Channel, Request, Resend};
+use crate::tasks::Tasks;
 use crate::worker::{runtime_info, supported};
 
 /// How many ended leases are remembered at most, as a multiple of `leases_total`. Beyond it the
@@ -540,6 +541,10 @@ pub(crate) struct Remote {
     stop: Notify,
     /// Notified whenever a restored lease changes, for the reconciliations waiting for one.
     restored_changed: Notify,
+    /// The requests that are being taken from their queues and leased.
+    taking: Tasks,
+    /// The leases that are watched until they may be forgotten.
+    watching: Tasks,
 }
 
 fn lease_expired(reason: LeaseExpiredReason, lease: &str) -> ErrorObject {
@@ -713,6 +718,8 @@ impl Remote {
             stopping: AtomicBool::new(false),
             stop: Notify::new(),
             restored_changed: Notify::new(),
+            taking: Tasks::default(),
+            watching: Tasks::default(),
         })
     }
 
@@ -770,6 +777,14 @@ impl Remote {
         for notify in notifies {
             notify.notify_waiters();
         }
+    }
+
+    /// The process has stopped serving: the requests that are being leased get until `deadline`,
+    /// and then no lease is watched any more. What a lease had left of its time is lost with the
+    /// process, unless it is durable.
+    pub(crate) async fn end(&self, deadline: Instant) {
+        self.taking.end(deadline).await;
+        self.watching.end(Instant::now()).await;
     }
 
     /// The step `announce`. `announcement` passed the schema `WorkerAnnouncement`.
@@ -967,7 +982,8 @@ impl Remote {
             }
             restored += 1;
             let remote = self.clone();
-            tokio::spawn(async move { remote.watch_restored(mark.lease_sha256).await });
+            self.watching
+                .spawn(async move { remote.watch_restored(mark.lease_sha256).await });
         }
         if restored > 0 {
             self.log.say(format_args!(
@@ -1301,11 +1317,12 @@ impl Remote {
             let taking = {
                 let remote = self.clone();
                 let (worker, principal) = (worker.to_owned(), principal.to_owned());
-                tokio::spawn(async move { remote.take(&worker, &principal).await })
+                self.taking
+                    .run(async move { remote.take(&worker, &principal).await })
             };
-            let taken = taking.await.map_err(|error| {
-                ErrorObject::new(ErrorCode::Internal, format!("leasing failed: {error}"))
-            })?;
+            let taken = taking
+                .await
+                .map_err(|_| ErrorObject::new(ErrorCode::Internal, "leasing failed"))?;
             if let Some(leased) = taken? {
                 return Ok(leased);
             }
@@ -1479,7 +1496,8 @@ impl Remote {
             drop(state);
             let remote = self.clone();
             let watched = lease.clone();
-            tokio::spawn(async move { remote.watch(watched).await });
+            self.watching
+                .spawn(async move { remote.watch(watched).await });
             return Ok(Some(Leased::Granted(json!({
                 "lease": lease,
                 "expires_in_ms": self.settings.lease_ms,

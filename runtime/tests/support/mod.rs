@@ -368,6 +368,13 @@ impl Host {
         self.finished().await;
     }
 
+    /// Drop the future that serves this connection, whose input stays open.
+    pub async fn abandon(&self) {
+        let serving = self.serving.lock().unwrap().take().expect("it serves");
+        serving.abort();
+        let _ = serving.await;
+    }
+
     /// Wait for the runtime to stop and for its output to end.
     pub async fn finished(&self) {
         let serving = self.serving.lock().unwrap().take();

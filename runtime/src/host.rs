@@ -51,13 +51,14 @@ use reins_protocol::schema::Definition;
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Value};
 use tokio::sync::{Notify, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::log::Log;
 use crate::ops::{with_origin, HostOp, Ops, Origin};
 use crate::peer::{put_artifact, Outbox};
 use crate::resolver::{HostKind, HostLink, HostServed};
 use crate::settings::HostSettings;
+use crate::tasks::Tasks;
 use crate::worker::{runtime_info, supported};
 
 /// The most host requests one connection serves at once; more are refused at once.
@@ -116,7 +117,7 @@ pub(crate) struct Connection {
     log: Log,
     subscriptions: Mutex<HashMap<String, Arc<Gate>>>,
     closed: Mutex<Closed>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Tasks,
     /// The ids of the host's requests that are not answered yet.
     inflight: Mutex<HashSet<String>>,
     /// Places for replies to `events` and `artifact` ([`LARGE_REPLIES`]).
@@ -161,7 +162,7 @@ impl Connection {
             log,
             subscriptions: Mutex::new(HashMap::new()),
             closed: Mutex::new(Closed::default()),
-            tasks: Mutex::new(Vec::new()),
+            tasks: Tasks::default(),
             inflight: Mutex::new(HashSet::new()),
             large: Arc::new(Semaphore::new(LARGE_REPLIES)),
         })
@@ -169,21 +170,18 @@ impl Connection {
 
     /// Run `task` as part of this connection: it is aborted when the connection closes.
     fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
-        let mut tasks = lock(&self.tasks);
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(tokio::spawn(task));
+        self.tasks.spawn(task);
+    }
+
+    /// Abort every task of the connection without waiting for it: each holds the connection.
+    pub(crate) fn abort(&self) {
+        self.tasks.abort();
     }
 
     /// Abort every task of the connection and wait until they are gone. Afterwards the
     /// connection holds the only reference to the engine it was given.
     pub(crate) async fn close(&self) {
-        let tasks: Vec<JoinHandle<()>> = lock(&self.tasks).drain(..).collect();
-        for task in &tasks {
-            task.abort();
-        }
-        for task in tasks {
-            let _ = task.await;
-        }
+        self.tasks.end(Instant::now()).await;
         for gate in lock(&self.subscriptions).values() {
             *lock(&gate.open) = false;
         }

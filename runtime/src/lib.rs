@@ -41,6 +41,7 @@ mod resolver;
 mod retention;
 pub mod settings;
 mod supervise;
+mod tasks;
 mod worker;
 
 use std::future::Future;
@@ -54,6 +55,8 @@ use reins_protocol::codec::LineBuffer;
 use reins_protocol::{ErrorCode, ErrorObject};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 pub use crate::settings::{
     ArtifactSettings, ContextSettings, ControllerSettings, HostSettings, HttpSettings, Invocation,
@@ -227,6 +230,9 @@ where
 ///
 /// Runs that were active stay in the store in the state they had; nothing in flight is recorded
 /// as failed by the shutdown itself, a connection fault included.
+///
+/// Dropping the future ends what the runtime started as well, but nothing waits for it, and the
+/// leases of active runs lapse on their own.
 pub async fn serve_until<R, W, F>(
     mut reader: R,
     writer: W,
@@ -243,8 +249,9 @@ where
     let finish = Arc::new(Notify::new());
     let process = Process::start(options, outbox.clone()).await?;
     let log = process.log;
-    let writing = tokio::spawn(write(writer, queue, broken.clone(), finish.clone()));
-    let connection = Connection::new(
+    let mut writing = JoinSet::new();
+    writing.spawn(write(writer, queue, broken.clone(), finish.clone()));
+    let connection = Served(Connection::new(
         process.ops.clone(),
         outbox.clone(),
         process.host.clone(),
@@ -252,7 +259,7 @@ where
         process.remote.enabled(),
         process.host_limits,
         log,
-    );
+    ));
 
     let mut buffer = LineBuffer::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -302,7 +309,7 @@ where
         };
         buffer.push(&chunk[..count]);
         while let Some(line) = buffer.next_line() {
-            if let Err(error) = connection.line(line) {
+            if let Err(error) = connection.0.line(line) {
                 fault = Some(error);
                 break 'reading;
             }
@@ -312,7 +319,7 @@ where
     // Teardown: the HTTP endpoint and the connection's tasks, then the engine (it releases the
     // leases and closes the runs' extensions), then whatever workers are left, then the writer.
     process.stop_endpoint().await;
-    connection.close().await;
+    connection.0.close().await;
     drop(connection);
     let host = process.host.clone();
     process.stop_engine().await;
@@ -326,7 +333,11 @@ where
         )),
     }
     finish.notify_one();
-    if tokio::time::timeout(DRAIN_TIMEOUT, writing).await.is_err() {
+    if tokio::time::timeout(DRAIN_TIMEOUT, writing.join_next())
+        .await
+        .is_err()
+    {
+        writing.shutdown().await;
         log.say(format_args!(
             "the host did not read the remaining output within {} s",
             DRAIN_TIMEOUT.as_secs()
@@ -334,6 +345,16 @@ where
     }
     log.say(format_args!("stopped"));
     Ok(())
+}
+
+/// The host connection of a [`serve_until`]. When that future is dropped instead of completed, the
+/// tasks of the connection are aborted, or they would keep it, and the engine with its runs.
+struct Served(Arc<Connection>);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Serve the HTTP endpoint of the settings (`http`, which must be set) until `shutdown`
@@ -357,15 +378,13 @@ where
     drop(queue);
     let process = Process::start(options, outbox).await?;
     let log = process.log;
-    // The recovery and its retries end with the process: the task is aborted before the engine
-    // shuts down.
-    let recovery = process
-        .recover
-        .then(|| tokio::spawn(process.ops.recover(log)));
-    shutdown.await;
-    if let Some(recovery) = recovery {
-        recovery.abort();
+    // The recovery and its retries end with the process: before the engine shuts down.
+    let mut recovery = JoinSet::new();
+    if process.recover {
+        recovery.spawn(process.ops.recover(log));
     }
+    shutdown.await;
+    recovery.shutdown().await;
     log.say(format_args!("shutting down on request"));
     process.stop_endpoint().await;
     let host = process.host.clone();
@@ -382,8 +401,8 @@ where
 struct Process {
     log: Log,
     recover: bool,
-    /// The retention sweeper, while `retention` asks for one.
-    sweeper: Option<tokio::task::JoinHandle<()>>,
+    /// The retention sweeper, when `retention` asks for one.
+    sweeper: JoinSet<()>,
     state: StateDir,
     host: Arc<HostLink>,
     resolver: Arc<Resolver>,
@@ -481,8 +500,9 @@ impl Process {
             .build()
             .map_err(|error| RuntimeError::Setup(error.object().message.clone()))?;
         // Retention: the sweeper starts with the process and is stopped before its engine.
-        let sweeper = settings.retention.enabled().then(|| {
-            tokio::spawn(
+        let mut sweeper = JoinSet::new();
+        if settings.retention.enabled() {
+            sweeper.spawn(
                 retention::Sweeper::new(
                     settings.retention,
                     store.clone(),
@@ -492,8 +512,8 @@ impl Process {
                     log,
                 )
                 .run(),
-            )
-        });
+            );
+        }
         let ops = Arc::new(Ops::new(Arc::new(engine), store, remote.clone(), clock));
         let mut process = Self {
             log,
@@ -514,18 +534,20 @@ impl Process {
             // revision 1.4), and before any run is recovered.
             process.remote.restore().await;
             let listener = match options.http_listener.as_ref().and_then(HttpListener::take) {
-                Some(listener) => listener,
-                None => http::bind(&http).map_err(RuntimeError::Setup)?,
+                Some(listener) => Ok(listener),
+                None => http::bind(&http),
             };
             let address_file = http.address_file.clone();
-            let endpoint = Endpoint::start(
-                listener,
-                http,
-                principals,
-                process.ops.clone(),
-                process.remote.clone(),
-                log,
-            );
+            let endpoint = listener.and_then(|listener| {
+                Endpoint::start(
+                    listener,
+                    http,
+                    principals,
+                    process.ops.clone(),
+                    process.remote.clone(),
+                    log,
+                )
+            });
             let endpoint = match endpoint {
                 Ok(endpoint) => endpoint,
                 Err(error) => {
@@ -575,10 +597,9 @@ impl Process {
     /// Shut the engine down, then stop the workers that are left and remove the temporary
     /// state directory.
     async fn stop_engine(mut self) {
-        if let Some(sweeper) = self.sweeper.take() {
-            sweeper.abort();
-            let _ = sweeper.await;
-        }
+        self.sweeper.shutdown().await;
+        // What the endpoint left of it, or all of it when the endpoint never served.
+        self.remote.end(Instant::now()).await;
         self.ops.engine().shutdown().await;
         self.resolver.stop_all().await;
         drop(self.ops);

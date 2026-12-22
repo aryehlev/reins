@@ -76,13 +76,14 @@ use reins_tools::launch::{Limits, Sandbox};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::log::Log;
 use crate::peer::{payload, put_artifact, read_artifact, Outbox, Outcome, Peer};
 use crate::remote::{Channel, Request, Resend};
 use crate::settings::WorkerSettings;
+use crate::tasks::Tasks;
 
 /// The longest line of a worker's standard error that is logged whole.
 pub(crate) const STDERR_LINE_BYTES: usize = 8 * 1024;
@@ -573,6 +574,15 @@ impl Connection {
     }
 }
 
+/// A connection nobody holds any more ends its process, which its tasks would keep alive: a call
+/// that is dropped while it restarts the worker, for one, drops the connection it waited for.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.close_input.notify_one();
+        self.kill.notify_one();
+    }
+}
+
 /// Log a worker's standard error line by line until it ends. Every byte is read, so the worker
 /// never blocks on a full pipe; bytes that are not UTF-8 are replaced, and a line longer than
 /// [`STDERR_LINE_BYTES`] is cut there.
@@ -669,8 +679,11 @@ async fn read(
     log: Log,
 ) {
     let mut guard = GroupGuard(child.id());
-    supervise(child, stdout, peer, outbox, kill, log).await;
+    let requests = Tasks::default();
+    supervise(child, stdout, peer, outbox, &requests, kill, log).await;
     guard.0 = None;
+    // Nobody is left to take the answers.
+    requests.end(tokio::time::Instant::now()).await;
     if let Some(stderr) = stderr {
         let _ = tokio::time::timeout(STDERR_FLUSH, stderr).await;
     }
@@ -681,6 +694,7 @@ async fn supervise(
     mut stdout: ChildStdout,
     peer: Arc<Peer>,
     outbox: Outbox,
+    requests: &Tasks,
     kill: Arc<Notify>,
     log: Log,
 ) {
@@ -717,7 +731,7 @@ async fn supervise(
                             killed = true;
                             break 'reading;
                         };
-                        artifact_request(&peer, &outbox, frame, place);
+                        artifact_request(&peer, &outbox, requests, frame, place);
                     }
                     MessageClass::Notification => {}
                 },
@@ -737,7 +751,7 @@ async fn supervise(
                             killed = true;
                             break 'reading;
                         };
-                        tokio::spawn(answer(
+                        requests.spawn(answer(
                             outbox.clone(),
                             codec::encode(&ErrorReply::new(id, rejection.error)).ok(),
                             place,
@@ -811,15 +825,21 @@ async fn answer(outbox: Outbox, line: Option<String>, place: OwnedSemaphorePermi
 /// up before the next line is read, so a request the worker sends before the reply to that call
 /// always finds it; the store work runs in a task of its own and its reply is written when it is
 /// done.
-fn artifact_request(peer: &Arc<Peer>, outbox: &Outbox, frame: Frame, place: OwnedSemaphorePermit) {
+fn artifact_request(
+    peer: &Arc<Peer>,
+    outbox: &Outbox,
+    requests: &Tasks,
+    frame: Frame,
+    place: OwnedSemaphorePermit,
+) {
     let Some(id) = frame.id().cloned() else {
         return;
     };
     let outbox = outbox.clone();
-    let work = match start_artifact_request(peer, frame) {
+    let work = match start_artifact_request(peer, requests, frame) {
         Ok(work) => work,
         Err(error) => {
-            tokio::spawn(answer(
+            requests.spawn(answer(
                 outbox,
                 codec::encode(&ErrorReply::new(id, error)).ok(),
                 place,
@@ -827,10 +847,13 @@ fn artifact_request(peer: &Arc<Peer>, outbox: &Outbox, frame: Frame, place: Owne
             return;
         }
     };
-    tokio::spawn(async move {
-        let answered = work
-            .await
-            .unwrap_or_else(|error| Err(ErrorObject::new(ErrorCode::Internal, error.to_string())));
+    requests.spawn(async move {
+        let answered = work.await.unwrap_or_else(|_| {
+            Err(ErrorObject::new(
+                ErrorCode::Internal,
+                "the request did not finish",
+            ))
+        });
         let line = match answered {
             Ok(result) => codec::encode(&serde_json::json!({"v": 1, "id": id, "result": result})),
             Err(error) => codec::encode(&ErrorReply::new(id, error)),
@@ -843,8 +866,9 @@ fn artifact_request(peer: &Arc<Peer>, outbox: &Outbox, frame: Frame, place: Owne
 /// names, and start its store work.
 fn start_artifact_request(
     peer: &Arc<Peer>,
+    requests: &Tasks,
     frame: Frame,
-) -> Result<JoinHandle<Result<Value, ErrorObject>>, ErrorObject> {
+) -> Result<oneshot::Receiver<Result<Value, ErrorObject>>, ErrorObject> {
     let op = frame.op().unwrap_or_default().to_owned();
     let what = format!("the request `{op}`");
     let definition = if op == "artifact" {
@@ -864,16 +888,13 @@ fn start_artifact_request(
         let params: WorkerArtifactParams = serde_json::from_value(params)
             .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
         let handle = peer.artifact_handle(&params.invoke, &what)?;
-        Ok(tokio::spawn(async move {
-            read_artifact(&handle, &params).await
-        }))
+        Ok(requests.run(async move { read_artifact(&handle, &params).await }))
     } else {
         let params: PutArtifactParams = serde_json::from_value(params)
             .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
         let handle = peer.artifact_handle(&params.invoke, &what)?;
-        Ok(tokio::spawn(async move {
-            put_artifact(&handle, &params.invoke, &params.artifact()).await
-        }))
+        Ok(requests
+            .run(async move { put_artifact(&handle, &params.invoke, &params.artifact()).await }))
     }
 }
 
