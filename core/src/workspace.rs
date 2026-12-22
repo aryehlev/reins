@@ -37,6 +37,7 @@ use sha2::{Digest as _, Sha256};
 use crate::diff::{self, Files};
 use crate::error::errors;
 use crate::hash;
+use crate::time::BoxFuture;
 
 /// The implementation-defined workspace kind of [`MemoryWorkspace`].
 pub const MEMORY_KIND: &str = "x_memory";
@@ -249,6 +250,10 @@ impl std::fmt::Debug for dyn Workspace {
     }
 }
 
+/// Asks whether a fork may still be made ([`Workspace::fork_confirmed`]); its error is that of the
+/// fork, which is then not made.
+pub type ConfirmFork = Arc<dyn Fn() -> BoxFuture<Result<(), ErrorObject>> + Send + Sync>;
+
 /// A workspace a run's tools operate on.
 #[async_trait]
 pub trait Workspace: Send + Sync {
@@ -380,6 +385,19 @@ pub trait Workspace: Send + Sync {
     /// A new workspace with identifier `id` that starts from the current revision. Concurrent
     /// edits never share a working directory.
     async fn fork(&self, id: WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject>;
+
+    /// [`fork`](Self::fork) for a caller that can lose the right to make it, as an engine does
+    /// that is stopped for longer than its lease lasts: `confirm` is asked before anything is
+    /// made. A workspace that is shared between processes, and whose fork replaces what it finds
+    /// under `id`, asks again right before it does, when nobody else can place anything there.
+    async fn fork_confirmed(
+        &self,
+        id: WorkspaceId,
+        confirm: &ConfirmFork,
+    ) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        confirm().await?;
+        self.fork(id).await
+    }
 
     /// The concrete workspace, for tools written for one implementation that need more than
     /// this trait (`as_any()?.downcast_ref::<MyWorkspace>()`). `None` (the default) means the

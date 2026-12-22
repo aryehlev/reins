@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -28,7 +29,7 @@ use crate::artifacts::Artifacts;
 use crate::call::{CancelToken, ProgressSink};
 use crate::error::errors;
 use crate::time::BoxFuture;
-use crate::workspace::{Workspace, WorkspaceProvider};
+use crate::workspace::{ConfirmFork, Workspace, WorkspaceProvider};
 
 /// One invocation of a tool. The engine creates it; tests create one with
 /// [`ToolCall::for_test`] and set the members they need.
@@ -266,7 +267,11 @@ pub trait Tool: Send + Sync {
         None
     }
 
-    /// Determine whether an interrupted call took effect. Asked only for tools that are not
+    /// Determine whether an interrupted call took effect. The engine asks once the future of
+    /// `invoke` has ended or was dropped, and executes the call again after `not_applied`: a tool
+    /// whose work goes on without that future (on a blocking thread, in another process, at a
+    /// server) answers `not_applied` only when the effect cannot happen any more, and `unknown`
+    /// while it still can. Asked only for tools that are not
     /// idempotent: after a restart, and also when [`invoke`](Tool::invoke) reports
     /// `unknown_outcome` (revision 1.4), at once and within what is left of the call's deadline.
     /// During the call, `not_applied` ends the call retryably instead of executing it again, and
@@ -304,11 +309,10 @@ pub struct Forks {
     sources: Arc<HashMap<WorkspaceId, Arc<dyn Workspace>>>,
     allocate: Arc<dyn Fn() -> WorkspaceId + Send + Sync>,
     created: Arc<Mutex<Vec<Forked>>>,
-    confirm: Option<Arc<dyn Fn() -> Confirmed + Send + Sync>>,
+    /// Set when the outcome of the call is decided.
+    closed: Arc<AtomicBool>,
+    confirm: Option<ConfirmFork>,
 }
-
-/// Whether a fork may be made now: the future of [`Forks::confirmed_by`].
-pub(crate) type Confirmed = BoxFuture<Result<(), ErrorObject>>;
 
 impl Forks {
     /// A registry over the run's workspaces; `allocate` returns fresh workspace identifiers.
@@ -320,21 +324,19 @@ impl Forks {
             sources: Arc::new(sources),
             allocate,
             created: Arc::new(Mutex::new(Vec::new())),
+            closed: Arc::default(),
             confirm: None,
         }
     }
 
     /// Ask `confirm` before each fork; its error is that of the fork, which is then not made.
-    pub(crate) fn confirmed_by(
-        mut self,
-        confirm: Arc<dyn Fn() -> Confirmed + Send + Sync>,
-    ) -> Self {
+    pub(crate) fn confirmed_by(mut self, confirm: ConfirmFork) -> Self {
         self.confirm = Some(confirm);
         self
     }
 
     /// Fork the workspace `from` at its current revision. In an engine this fails, and makes
-    /// nothing, once another engine has the run.
+    /// nothing, once another engine has the run or the call has ended.
     pub async fn fork(&self, from: &WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject> {
         let source = self.sources.get(from).cloned().or_else(|| {
             self.created()
@@ -344,10 +346,9 @@ impl Forks {
         });
         let source =
             source.ok_or_else(|| errors::not_found("workspace", "workspace", from.as_str()))?;
-        if let Some(confirm) = &self.confirm {
-            confirm().await?;
-        }
-        let workspace = source.fork((self.allocate)()).await?;
+        let workspace = source
+            .fork_confirmed((self.allocate)(), &self.confirmation())
+            .await?;
         self.created
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -356,6 +357,32 @@ impl Forks {
                 parent: from.clone(),
             });
         Ok(workspace)
+    }
+
+    /// What a fork asks before it makes something.
+    fn confirmation(&self) -> ConfirmFork {
+        let (closed, confirm) = (self.closed.clone(), self.confirm.clone());
+        Arc::new(move || {
+            let (closed, confirm) = (closed.clone(), confirm.clone());
+            Box::pin(async move {
+                if let Some(confirm) = confirm {
+                    confirm().await?;
+                }
+                // Looked at last: the confirmation may have waited, and the call ended meanwhile.
+                if closed.load(Ordering::SeqCst) {
+                    return Err(errors::internal(
+                        "the call has ended: it forks no workspace",
+                    ));
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// The call is over: no further fork is made. A later call of the run allocates the same
+    /// identifier, and a fork replaces what it finds under it.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
     }
 
     /// The workspaces created so far.

@@ -258,6 +258,8 @@ pub(crate) struct Launch {
     /// The sandbox the worker runs in when its tools declare `sandbox`; `None` when this
     /// machine does not provide the level.
     pub sandbox: Option<Sandbox>,
+    /// The directory of the run's workspace copies, which that sandbox makes writable.
+    pub run_dir: Option<PathBuf>,
     /// The memo of workers that declare a `sandbox` tool.
     pub memo: Option<Arc<SandboxMemo>>,
 }
@@ -325,6 +327,7 @@ impl Launch {
             launcher: None,
             limits: Limits::default(),
             sandbox: None,
+            run_dir: None,
             memo: None,
         })
     }
@@ -335,6 +338,8 @@ impl Launch {
         self.launcher = containment.launcher.clone();
         self.limits = containment.limits;
         self.sandbox = sandbox.filter(|_| self.launcher.is_some());
+        let workspaces = containment.workspaces.as_ref();
+        self.run_dir = workspaces.map(|workspaces| workspaces.run_dir(&self.run));
         self.memo = Some(containment.memo.clone());
         self
     }
@@ -446,8 +451,27 @@ fn child_job(child: &Child, label: &str, log: Log) -> Option<reins_sys::job::Kil
     }
 }
 
+/// Which directory a sandboxed worker of `launch` sees as that of its run. The sandbox binds the
+/// directory itself, before the run's first workspace is opened. When another process that shares
+/// the state directory starts the same run and fails, it removes the directory it finds: the
+/// next one of that name is not in the sandbox.
+#[cfg(unix)]
+fn run_dir_now(launch: &Launch) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let found = std::fs::metadata(launch.run_dir.as_ref()?).ok()?;
+    Some((found.dev(), found.ino()))
+}
+
+/// There is no sandbox here.
+#[cfg(not(unix))]
+fn run_dir_now(_launch: &Launch) -> Option<(u64, u64)> {
+    None
+}
+
 /// One process and its connection.
 struct Connection {
+    /// The directory of the run in its sandbox, when it has one ([`run_dir_now`]).
+    bound: Option<(u64, u64)>,
     peer: Arc<Peer>,
     close_input: Arc<Notify>,
     kill: Arc<Notify>,
@@ -459,6 +483,7 @@ impl Connection {
     /// Start the process: through the launcher when there is one, in the sandbox when
     /// `sandboxed`.
     fn start(launch: &Launch, sandboxed: bool, log: Log) -> Result<Self, String> {
+        let bound = sandboxed.then(|| run_dir_now(launch)).flatten();
         let mut command = match &launch.launcher {
             Some(launcher) => {
                 // The launcher reports a program it cannot execute only by exiting; refuse
@@ -554,6 +579,7 @@ impl Connection {
         };
         let reader = tokio::spawn(reading);
         Ok(Self {
+            bound,
             peer,
             close_input,
             kill,
@@ -1108,15 +1134,26 @@ impl WorkerHandle {
                 format!("{} was stopped", self.launch.label()),
             ));
         }
+        let mut replaced = false;
         if let Some(connection) = &state.connection {
             if !connection.peer.is_gone() {
-                return Ok(connection.clone());
+                let now = connection.bound.and_then(|_| run_dir_now(&self.launch));
+                replaced = now.is_some() && now != connection.bound;
+                if !replaced {
+                    return Ok(connection.clone());
+                }
             }
         }
         if let Some(old) = state.connection.take() {
             old.kill.notify_one();
         }
-        if state.restarts >= self.settings.max_restarts {
+        if replaced {
+            // Not a failure of the worker: it does not count as a restart.
+            self.log.say(format_args!(
+                "{}: the directory of its run was replaced; it is started again to see the new one",
+                self.launch.label()
+            ));
+        } else if state.restarts >= self.settings.max_restarts {
             return Err(ErrorObject::new(
                 ErrorCode::Internal,
                 format!(
@@ -1125,14 +1162,15 @@ impl WorkerHandle {
                     state.restarts
                 ),
             ));
+        } else {
+            state.restarts += 1;
+            self.log.say(format_args!(
+                "restarting {} (restart {} of at most {})",
+                self.launch.label(),
+                state.restarts,
+                self.settings.max_restarts
+            ));
         }
-        state.restarts += 1;
-        self.log.say(format_args!(
-            "restarting {} (restart {} of at most {})",
-            self.launch.label(),
-            state.restarts,
-            self.settings.max_restarts
-        ));
         let connection = Connection::start(&self.launch, self.sandboxed, self.log)
             .map_err(|reason| ErrorObject::new(ErrorCode::Internal, reason))?;
         if self.launch.handshake {

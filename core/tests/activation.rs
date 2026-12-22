@@ -1,6 +1,6 @@
 //! How a run becomes active in an engine, and what is left when it does not (specification
 //! sections 8.3, 10.3 and 10.11): one run started by two engines over the same workspaces, failed
-//! starts, runs that are slow to open or that fail to for a passing reason, a lease that is
+//! starts, panics, runs that are slow to open or that fail to for a passing reason, a lease that is
 //! renewed or lost meanwhile, a call that is still ending when its run is recovered, a signal to a
 //! child that is being admitted, and a shutdown in the middle of all that.
 
@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reins_core::call::{CancelToken, ProgressSink};
 use reins_core::controller::{Controller, DecideCall, Decision, FnController};
-use reins_core::engine::{Engine, EngineBuilder};
+use reins_core::engine::{ChildSettings, Engine, EngineBuilder};
 use reins_core::extensions::{Extensions, RunInfo};
 use reins_core::store::{
     ArtifactRecord, Commit, EffectRecord, Lease, MemoryStore, RunHead, Store, StoreError, StoredRun,
@@ -80,6 +80,11 @@ impl Gate {
         let place = self.arrive();
         let mut passing = self.passing.subscribe();
         passing.wait_for(|passing| *passing >= place).await.unwrap();
+    }
+
+    /// How many came here.
+    fn count(&self) -> usize {
+        *self.reached.borrow()
     }
 
     async fn reached(&self) {
@@ -154,6 +159,8 @@ struct View {
     creates: Gates,
     /// Commits of these runs wait here, holding the lock of the run in their engine.
     commits: Gates,
+    /// The leases of these runs are not taken back before their gate opens.
+    releases: Gates,
 }
 
 impl View {
@@ -164,6 +171,7 @@ impl View {
             creation: Mutex::default(),
             creates: Gates::default(),
             commits: Gates::default(),
+            releases: Gates::default(),
         })
     }
 
@@ -258,6 +266,9 @@ impl Store for View {
 
     async fn release(&self, run: &RunId, owner: &str) -> Result<(), StoreError> {
         self.up()?;
+        self.releases.pass(run).await;
+        // Like any store on a disk or behind a network, it does not answer at the first poll.
+        tokio::task::yield_now().await;
         self.inner.release(run, owner).await
     }
 
@@ -288,6 +299,8 @@ struct Shared {
     patience: Duration,
     opens: Gates,
     failures: Arc<Mutex<HashMap<String, VecDeque<ErrorObject>>>>,
+    /// The workspaces of this run have a defect: opening one panics.
+    broken: Option<&'static str>,
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -299,6 +312,7 @@ impl Shared {
             patience: Duration::from_secs(30),
             opens: Gates::default(),
             failures: Arc::default(),
+            broken: None,
             log: Arc::default(),
         }
     }
@@ -332,6 +346,7 @@ impl Shared {
 impl WorkspaceProvider for Shared {
     async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
         self.note(if request.reopen { "reopen" } else { "open" }, &request.run);
+        assert_ne!(Some(request.run.as_str()), self.broken, "a defect");
         self.opens.pass(&request.run).await;
         let failure = {
             let mut failures = self.failures.lock().unwrap();
@@ -368,7 +383,11 @@ impl WorkspaceProvider for Shared {
 struct Workers {
     opens: Gates,
     failures: Arc<Mutex<HashMap<String, VecDeque<ErrorObject>>>>,
+    /// The workers of this run have a defect: opening them panics.
+    broken: Option<&'static str>,
     open: Arc<Mutex<Vec<String>>>,
+    /// Runs that were closed although they were not open.
+    unasked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Workers {
@@ -377,10 +396,16 @@ impl Workers {
         failures.entry(run.to_owned()).or_default().push_back(error);
     }
 
-    /// Wait until nothing is open any more: a close runs on a task of its own.
+    fn is_open(&self, run: &RunId) -> bool {
+        let open = self.open.lock().unwrap();
+        open.iter().any(|open| open == run.as_str())
+    }
+
+    /// Wait until nothing is open any more, each closed once: a close runs on a task of its own.
     async fn closed(&self) {
         for _ in 0..1_000 {
             if self.open.lock().unwrap().is_empty() {
+                assert!(self.unasked.lock().unwrap().is_empty());
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -393,6 +418,7 @@ impl Workers {
 impl Extensions for Workers {
     async fn open(&self, run: RunInfo<'_>) -> Result<(), ErrorObject> {
         self.opens.pass(run.run).await;
+        assert_ne!(Some(run.run.as_str()), self.broken, "a defect");
         let failure = {
             let mut failures = self.failures.lock().unwrap();
             let next = failures.get_mut(run.run.as_str());
@@ -407,8 +433,10 @@ impl Extensions for Workers {
 
     async fn close(&self, run: &RunId) {
         let mut open = self.open.lock().unwrap();
-        let index = open.iter().position(|open| open == run.as_str());
-        open.remove(index.expect("a close follows an open"));
+        match open.iter().position(|open| open == run.as_str()) {
+            Some(index) => drop(open.remove(index)),
+            None => self.unasked.lock().unwrap().push(run.to_string()),
+        }
     }
 }
 
@@ -928,6 +956,66 @@ async fn a_child_that_cannot_be_opened_for_a_moment_is_tried_again() {
 // ---------------------------------------------------------------------------------------------
 // The lease of a run that is slow to open
 
+/// A child that cannot be opened for a while is left alone between the tries: it does not take the
+/// only place at every tick, and its workers are not started at every tick.
+#[tokio::test]
+async fn a_child_that_keeps_failing_does_not_keep_the_others_waiting() {
+    let harness = Harness::new();
+    let workspaces = Shared::over(&harness);
+    for _ in 0..10_000 {
+        workspaces.fail("p/0/a", passing("locked"));
+    }
+    let engine = family(&harness, &Thinker::default())
+        .workspaces(Arc::new(workspaces.clone()))
+        .children(ChildSettings::default().with_engine_active(1))
+        .build()
+        .unwrap();
+    start_family(&engine, "p", "parent", 2).await;
+    until("the other child is driven", async || {
+        let child = engine.result(&run_id("p/0/b"), None).await;
+        child.is_ok_and(|child| child.status == RunStatus::Completed)
+    })
+    .await;
+    let log = workspaces.log();
+    let tries = log.iter().filter(|line| line.contains("p/0/a")).count();
+    assert!((1..50).contains(&tries), "{tries}");
+    shut_down(&engine).await;
+}
+
+/// A child that is cancelled while it is opened is let go at the next renewal of its lease: its
+/// place is free for others, its workers are closed, and nobody holds a lease on it.
+#[tokio::test]
+async fn a_child_cancelled_while_it_is_opened_is_let_go() {
+    let harness = Harness::new();
+    let workspaces = Shared::over(&harness);
+    let workers = Workers::default();
+    let slow = workspaces.opens.at("p/0/b");
+    let engine = family(&harness, &Thinker::default())
+        .workspaces(Arc::new(workspaces.clone()))
+        .extensions(Arc::new(workers.clone()))
+        .children(ChildSettings::default().with_engine_active(1))
+        .build()
+        .unwrap();
+    let parent = start_family(&engine, "p", "parent", 2).await;
+    slow.reached().await;
+    engine.cancel(&parent, None).await.unwrap();
+    let child = run_id("p/0/b");
+    until("the child is cancelled", async || {
+        engine.result(&child, None).await.unwrap().status == RunStatus::Cancelled
+    })
+    .await;
+    assert!(workers.is_open(&child));
+    until("the child is let go", async || {
+        harness.clock.advance(1_000);
+        !workers.is_open(&child) && lease(&harness, &child).await.is_none()
+    })
+    .await;
+    let other = start_family(&engine, "q", "parent", 1).await;
+    assert_eq!(ended(&engine, &other).await.status, RunStatus::Completed);
+    workers.closed().await;
+    harness.check.assert_clean();
+}
+
 /// Opening a run may take longer than its lease lasts: the lease is renewed meanwhile.
 #[tokio::test]
 async fn the_lease_is_renewed_while_the_run_is_opened() {
@@ -1127,6 +1215,90 @@ async fn a_tool_that_keeps_its_call_does_not_keep_the_engine() {
     assert_eq!(refused.unwrap_err().code, ErrorCode::Internal);
 }
 
+/// Calls the tool `late` until it returns the identifier of a fork, waits, and finishes with it.
+#[derive(Clone)]
+struct Again(Gate);
+
+#[async_trait]
+impl Controller for Again {
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet::all()
+    }
+
+    async fn decide(&self, call: DecideCall) -> Result<Decision, ErrorObject> {
+        match &call.event {
+            ControllerEvent::Tool {
+                result: Ok(output), ..
+            } if output.value != Value::Null => {
+                self.0.pass().await;
+                decided(json!({"type": "finish", "output": output.value}))
+            }
+            _ => decided(json!({"type": "tool", "name": "late", "args": {}})),
+        }
+    }
+}
+
+/// The calls of a run allocate the same identifier for their first fork until one of them has
+/// recorded it. A call that is over makes none, whether it passed its deadline and is winding
+/// down or returned and left its forks to somebody: it would replace that of a later call.
+#[tokio::test]
+async fn a_call_that_is_over_makes_no_fork() {
+    for returns in [false, true] {
+        let harness = Harness::new();
+        let begun = Gate::new();
+        let kept: Arc<Mutex<Option<ToolCall>>> = Arc::default();
+        let declaration = spec(json!({"name": "late", "description": "Forks.",
+            "input_schema": {"type": "object"}, "effects": ["fs.read"], "idempotent": true}));
+        let late = FnTool::new(declaration, {
+            let (begun, kept) = (begun.clone(), kept.clone());
+            move |call: ToolCall, _progress, _cancel| {
+                let (begun, kept) = (begun.clone(), kept.clone());
+                async move {
+                    if begun.arrive() == 1 {
+                        *kept.lock().unwrap() = Some(call);
+                        if !returns {
+                            std::future::pending::<()>().await;
+                        }
+                        return Ok(ToolOutput::new(Value::Null));
+                    }
+                    let from = call.workspace.unwrap().id().clone();
+                    let fork = call.forks.unwrap().fork(&from).await?;
+                    fork.write("shout.py", Some(b"mine\n".to_vec())).await?;
+                    Ok(ToolOutput::new(json!(fork.id())))
+                }
+            }
+        });
+        let forked = Gate::new();
+        let engine = harness
+            .builder()
+            .controller("caller", controller(Again(forked.clone())))
+            .tool(tool(late))
+            .build()
+            .unwrap();
+        let mut config = call_config("late");
+        config.deadlines = serde_json::from_value(json!({"tool_ms": 1_000})).unwrap();
+        let workspace = Some(shout_workspace(&all_grants()));
+        let params = start_params("r", json!({}), workspace, config);
+        let run = engine.start(params).await.unwrap().run;
+        begun.reached().await;
+        if !returns {
+            harness.clock.advance(2_000);
+        }
+        forked.reached().await;
+        let call = kept.lock().unwrap().take().unwrap();
+        let from = call.workspace.unwrap().id().clone();
+        let refused = call.forks.unwrap().fork(&from).await.map(|_| ());
+        assert_eq!(refused.unwrap_err().code, ErrorCode::Internal);
+        forked.open();
+        let output = ended(&engine, &run).await.output;
+        assert_eq!(output, Some(json!("ws_2")), "{returns}");
+        let fork = harness.workspaces.get(&run, &"ws_2".parse().unwrap());
+        let content = fork.unwrap().read("shout.py").await.unwrap();
+        assert_eq!(content.as_deref(), Some(&b"mine\n"[..]), "{returns}");
+        harness.check.assert_clean();
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Calls that are still ending
 
@@ -1138,6 +1310,8 @@ struct Pay {
     /// The thread waits, so that not even an abort ends the call.
     blocking: bool,
     running: Arc<AtomicUsize>,
+    /// Calls that ended without paying.
+    aborted: Arc<AtomicUsize>,
     paid: Arc<AtomicUsize>,
     asked: Arc<AtomicUsize>,
 }
@@ -1148,6 +1322,7 @@ impl Pay {
             gate: Gate::new(),
             blocking,
             running: Arc::default(),
+            aborted: Arc::default(),
             paid: Arc::default(),
             asked: Arc::default(),
         }
@@ -1161,6 +1336,10 @@ impl Pay {
         self.asked.load(Ordering::SeqCst)
     }
 
+    fn aborted(&self) -> usize {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
     /// Whether a call goes on. One that was told to stop has a second of real time: on a machine
     /// that stands still for longer, it is aborted before the test lets it pay.
     fn is_running(&self) -> bool {
@@ -1169,18 +1348,17 @@ impl Pay {
 }
 
 /// Counts a call until it returns or is aborted.
-struct Running(Arc<AtomicUsize>);
-
-impl Running {
-    fn new(running: &Arc<AtomicUsize>) -> Self {
-        running.fetch_add(1, Ordering::SeqCst);
-        Self(running.clone())
-    }
+struct Running {
+    running: Arc<AtomicUsize>,
+    aborted: Arc<AtomicUsize>,
+    paid: bool,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let aborted = usize::from(!self.paid);
+        self.aborted.fetch_add(aborted, Ordering::SeqCst);
+        self.running.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1199,7 +1377,12 @@ impl Tool for Pay {
         _progress: ProgressSink,
         _cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject> {
-        let _running = Running::new(&self.running);
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let mut running = Running {
+            running: self.running.clone(),
+            aborted: self.aborted.clone(),
+            paid: false,
+        };
         if self.blocking {
             let place = self.gate.arrive();
             tokio::task::block_in_place(|| {
@@ -1211,6 +1394,7 @@ impl Tool for Pay {
             self.gate.pass().await;
         }
         self.paid.fetch_add(1, Ordering::SeqCst);
+        running.paid = true;
         Ok(ToolOutput::new(json!("paid")))
     }
 
@@ -1224,9 +1408,19 @@ impl Tool for Pay {
 }
 
 fn paying(harness: &Harness, store: Arc<dyn Store>, pay: &Pay) -> Arc<Engine> {
+    paying_in(harness, store, pay, harness.workspaces.clone())
+}
+
+fn paying_in(
+    harness: &Harness,
+    store: Arc<dyn Store>,
+    pay: &Pay,
+    workspaces: Arc<dyn WorkspaceProvider>,
+) -> Arc<Engine> {
     let engine = harness
         .builder()
         .store(store)
+        .workspaces(workspaces)
         .controller("caller", controller(caller("pay")))
         .tool(tool(pay.clone()))
         .build();
@@ -1263,16 +1457,66 @@ async fn a_call_that_is_still_ending_is_not_repeated() {
     wait_for_events(&engine, &run, |events| count(events, "run.resumed") == 1).await;
     tokio::time::sleep(MOMENT).await;
     let asked = pay.asked();
-    let aborted = !pay.is_running();
-    assert!(asked == 0 || aborted);
     pay.gate.open();
     let result = ended(&engine, &run).await;
+    if pay.aborted() > 0 {
+        // The machine stood still for longer than the call had to end: this run tells nothing.
+        return;
+    }
+    assert_eq!(asked, 0);
     assert_eq!(result.output, Some(json!("paid")), "{result:?}");
     assert_eq!((pay.asked(), pay.paid()), (1, 1));
     let events = all_events(&engine, &run).await;
-    let calls = count(&events, "tool.started");
-    assert!(calls == 1 || aborted, "{:?}", types(&events));
+    assert_eq!(count(&events, "tool.started"), 1, "{:?}", types(&events));
     harness.check.assert_clean();
+}
+
+/// The recovery of a run whose call is still ending is given up, because the engine shuts down or
+/// because it fails for a moment: the run is given up only when the call has ended, so that the
+/// next engine does not find that nothing was paid while the call goes on.
+#[tokio::test]
+async fn a_recovery_that_is_given_up_keeps_the_run_while_its_call_is_ending() {
+    for shuts_down in [true, false] {
+        let harness = Harness::new();
+        let view = View::of(&harness);
+        let workspaces = Shared::over(&harness);
+        let pay = Pay::new(false);
+        let provider = Arc::new(workspaces.clone());
+        let engine = paying_in(&harness, view.clone(), &pay, provider);
+        let run = start_paying(&engine, &pay).await;
+        let reopening = workspaces.opens.at("pays");
+        interrupt(&engine, &view, &run).await;
+        reopening.reached().await;
+        let stopping = match shuts_down {
+            true => Some(tokio::spawn({
+                let engine = engine.clone();
+                async move { shut_down(&engine).await }
+            })),
+            false => {
+                for _ in 0..1_000 {
+                    workspaces.fail("pays", passing("locked for a moment"));
+                }
+                reopening.open();
+                None
+            }
+        };
+        let other = paying(&harness, Arc::new(harness.store.clone()), &pay);
+        until("the other engine has the run", async || {
+            other.resume(&run).await.is_ok()
+        })
+        .await;
+        // The call had a second to end, and was aborted.
+        assert_eq!(pay.aborted(), 1, "{shuts_down}");
+        pay.gate.open();
+        let result = ended(&other, &run).await;
+        assert_eq!(result.output, Some(json!("paid")), "{result:?}");
+        assert_eq!(pay.paid(), 1, "{shuts_down}");
+        if let Some(stopping) = stopping {
+            stopping.await.unwrap();
+        }
+        shut_down(&engine).await;
+        harness.check.assert_clean();
+    }
 }
 
 /// A call that goes on although it was aborted leaves its outcome unknown: the tool is not asked,
@@ -1290,6 +1534,61 @@ async fn a_call_that_does_not_end_has_an_unknown_outcome() {
     assert_eq!(output["code"], "unknown_outcome", "{output}");
     assert_eq!((pay.asked(), pay.paid()), (0, 0));
     harness.check.assert_clean();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Panics
+
+/// Whatever panics while a run is opened, its workers or its workspaces, nothing of the run stays
+/// open, and nothing is closed that was not open. A child is failed: it would be opened again at
+/// every tick, and its parent would wait for it.
+#[tokio::test]
+async fn a_panic_while_a_run_is_opened_leaves_nothing_open() {
+    for in_workers in [true, false] {
+        let harness = Harness::new();
+        let thinker = Thinker::default();
+        let build = |broken: Option<&'static str>| {
+            let workers = Workers {
+                broken: broken.filter(|_| in_workers),
+                ..Workers::default()
+            };
+            let workspaces = Shared {
+                broken: broken.filter(|_| !in_workers),
+                ..Shared::over(&harness)
+            };
+            let engine = family(&harness, &thinker)
+                .workspaces(Arc::new(workspaces))
+                .extensions(Arc::new(workers.clone()));
+            (Arc::new(engine.build().unwrap()), workers)
+        };
+
+        let (engine, workers) = build(Some("p/0/b"));
+        let parent = start_family(&engine, "p", "parent", 2).await;
+        assert_eq!(ended(&engine, &parent).await.status, RunStatus::Completed);
+        let child = engine.result(&run_id("p/0/b"), None).await.unwrap();
+        assert_eq!(child.status, RunStatus::Failed, "{child:?}");
+        assert_eq!(child.error.unwrap().code, ErrorCode::Internal);
+        workers.closed().await;
+
+        let (engine, workers) = build(Some("never"));
+        let starting = tokio::spawn(async move {
+            start_family(&engine, "never", "thinker", 1).await;
+        });
+        assert!(starting.await.unwrap_err().is_panic());
+        workers.closed().await;
+
+        let decision = thinker.gates.at("r");
+        let (first, _) = build(None);
+        let run = start_family(&first, "r", "thinker", 1).await;
+        decision.reached().await;
+        shut_down(&first).await;
+        let (engine, workers) = build(Some("r"));
+        let error = engine.resume(&run).await.unwrap_err();
+        assert_eq!(code(&error), "internal", "{error}");
+        assert_eq!(lease(&harness, &run).await, None);
+        workers.closed().await;
+        harness.check.assert_clean();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1677,6 +1976,7 @@ async fn a_shutdown_drops_the_start_that_waits_for_the_store() {
         .unwrap()
         .unwrap_err();
     assert!(error.to_string().contains("shut down"), "{error}");
+    workers.closed().await;
     gate.open();
     tokio::time::sleep(MOMENT).await;
     assert!(harness.store.runs().await.unwrap().is_empty());
@@ -1814,5 +2114,81 @@ async fn a_host_operation_that_meets_the_shutdown_gives_the_lease_up() {
     third.await.unwrap().unwrap_err();
     stopping.await.unwrap();
     assert_eq!(lease(&harness, &run).await, None);
+    harness.check.assert_clean();
+}
+
+/// The store takes no lease back any more. The shutdown asks it once, not once for each run, and
+/// ends all the same.
+#[tokio::test]
+async fn a_shutdown_does_not_wait_for_a_store_that_takes_no_lease_back() {
+    let harness = Harness::new();
+    let view = View::of(&harness);
+    let thinker = Thinker::default();
+    let engine = family(&harness, &thinker).store(view.clone()).build();
+    let engine = engine.unwrap();
+    let runs = ["r1", "r2", "r3"];
+    for run in runs {
+        let decision = thinker.gates.at(run);
+        start_family(&engine, run, "thinker", 1).await;
+        decision.reached().await;
+    }
+    let releases = runs.map(|run| view.releases.at(run));
+    shut_down(&engine).await;
+    let asked: usize = releases.iter().map(Gate::count).sum();
+    assert_eq!(asked, 1);
+    harness.check.assert_clean();
+}
+
+/// A call that cannot be ended keeps the lease of its own run only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_shutdown_gives_up_the_other_leases_beside_a_call_that_does_not_end() {
+    let harness = Harness::new();
+    let pay = Pay::new(true);
+    let _opened = pay.gate.open_at_the_end();
+    let thinker = Thinker::default();
+    let engine = family(&harness, &thinker)
+        .store(View::of(&harness))
+        .controller("caller", controller(caller("pay")))
+        .tool(tool(pay.clone()))
+        .build()
+        .unwrap();
+    let blocked = start_paying(&engine, &pay).await;
+    let mut others = Vec::new();
+    for index in 0..8 {
+        let name = format!("r{index}");
+        let decision = thinker.gates.at(&name);
+        others.push(start_family(&engine, &name, "thinker", 1).await);
+        decision.reached().await;
+    }
+    shut_down(&engine).await;
+    assert!(lease(&harness, &blocked).await.is_some());
+    for run in &others {
+        assert_eq!(lease(&harness, run).await, None, "{run}");
+    }
+    harness.check.assert_clean();
+}
+
+/// Whoever still holds the engine after its shutdown cannot change a run with it: another one may
+/// have the run by then.
+#[tokio::test]
+async fn an_engine_that_was_shut_down_changes_no_run() {
+    let harness = Harness::new();
+    let thinker = Thinker::default();
+    let decision = thinker.gates.at("r");
+    let engine = family(&harness, &thinker).build().unwrap();
+    let run = start_family(&engine, "r", "thinker", 1).await;
+    decision.reached().await;
+    shut_down(&engine).await;
+    let before = harness.store.head(&run).await.unwrap();
+    let refused = [
+        engine.cancel(&run, None).await.map(|_| ()),
+        engine.resume(&run).await.map(|_| ()),
+        engine.signal(&run, json!("hi")).await.map(|_| ()),
+    ];
+    for refused in refused {
+        let error = refused.unwrap_err();
+        assert!(error.to_string().contains("shut down"), "{error}");
+    }
+    assert_eq!(harness.store.head(&run).await.unwrap(), before);
     harness.check.assert_clean();
 }

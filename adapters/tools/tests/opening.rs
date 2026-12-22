@@ -1,6 +1,7 @@
 //! Who may put the content of a workspace in place, and what is left when that fails: claims of
-//! a run's identifier, the lock of a workspace that is being opened, opens that fail, and the
-//! directories of runs whose identifiers differ only in case.
+//! a run's identifier, the lock of a workspace that is being opened, opens that fail or are given
+//! up, forks of a process that lost the run, and the directories of runs whose identifiers differ
+//! only in case.
 //!
 //! Another process is another provider over the same state directory: a lock is held by an open
 //! file, so two providers exclude each other as two processes do.
@@ -8,16 +9,26 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use reins_core::workspace::{OpenWorkspace, RevisionSource, Workspace, WorkspaceProvider};
+use reins_core::controller::{DecideCall, Decision, FnController};
+use reins_core::engine::Engine;
+use reins_core::store::MemoryStore;
+use reins_core::time::{Clock, ManualClock};
+use reins_core::tool::{FnTool, ToolCall, ToolOutput};
+use reins_core::workspace::{
+    ConfirmFork, OpenWorkspace, RevisionSource, Workspace, WorkspaceProvider,
+};
+use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{EffectClass, WorkspaceKind};
 use reins_protocol::ident::{RevisionId, RunId, WorkspaceId};
 use reins_protocol::{ErrorCode, ErrorObject};
 use reins_tools::objects::FailAfter;
 use reins_tools::workspace::PlatformRules;
 use reins_tools::DirWorkspaces;
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
@@ -122,6 +133,72 @@ fn names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Where a thread of a provider waits until the test lets it go on, or the test ends.
+#[derive(Clone, Default)]
+struct Stop {
+    /// Whether a thread is to wait, waits, and may go on.
+    state: Arc<(Mutex<(bool, bool, bool)>, Condvar)>,
+}
+
+impl Stop {
+    /// Stop the next thread that comes by.
+    fn arm(&self) {
+        self.state.0.lock().unwrap().0 = true;
+    }
+
+    fn pass(&self) {
+        let (state, changed) = &*self.state;
+        let mut state = state.lock().unwrap();
+        if std::mem::take(&mut state.0) {
+            state.1 = true;
+            while !state.2 {
+                state = changed.wait(state).unwrap();
+            }
+        }
+    }
+
+    async fn reached(&self) {
+        until("a thread comes by", || self.state.0.lock().unwrap().1).await;
+    }
+
+    fn release(&self) -> impl Drop {
+        struct Released(Stop);
+        impl Drop for Released {
+            fn drop(&mut self) {
+                self.0.go_on();
+            }
+        }
+        Released(self.clone())
+    }
+
+    fn go_on(&self) {
+        self.state.0.lock().unwrap().2 = true;
+        self.state.1.notify_all();
+    }
+
+    /// Writes that wait here when they are those of a snapshot (`object`).
+    fn hook(&self) -> FailAfter {
+        let (hook, stop) = (FailAfter::counting(), self.clone());
+        hook.observe(move |_, point| {
+            if point == "object" {
+                stop.pass();
+            }
+        });
+        hook
+    }
+}
+
+/// Wait until `condition` holds.
+async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    let waiting = async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waited = timeout(PATIENCE, waiting).await;
+    waited.unwrap_or_else(|_| panic!("it did not happen: {what}"));
 }
 
 async fn text(workspace: &dyn Workspace, path: &str) -> Option<String> {
@@ -443,6 +520,207 @@ async fn an_open_that_fails_leaves_nothing_behind() {
             provider.open(source()).await.unwrap();
         }
     }
+}
+
+/// A first open that nobody waits for any more keeps no content: perhaps nobody ever opens the
+/// workspace again, and a use marker would keep the whole snapshot from every collection. Only the
+/// run's directory with the lock file stays, for whoever does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_open_that_is_given_up_keeps_no_content() {
+    let fixture = Fixture::new();
+    let stop = Stop::default();
+    let _released = stop.release();
+    let provider = fixture.failing(&stop.hook());
+    provider.collect_garbage().unwrap();
+    assert!(provider.collect_garbage_if_pending().unwrap().is_none());
+    stop.arm();
+    let opening = tokio::spawn({
+        let (provider, request) = (provider.clone(), fixture.request("run_1", "ws_1"));
+        async move { provider.open(request).await.map(drop) }
+    });
+    stop.reached().await;
+    opening.abort();
+    assert!(opening.await.unwrap_err().is_cancelled());
+    stop.go_on();
+    let run_dir = fixture.state.join("runs/run_1");
+    until("what was placed is removed", || {
+        names(&run_dir) == ["opening"]
+    })
+    .await;
+    until("a collection is due", || {
+        // Until the lock is given back, right after the content went.
+        let report = provider.collect_garbage_if_pending().unwrap();
+        report.is_some_and(|report| report.manifests == 1 && report.objects > 0)
+    })
+    .await;
+    let workspace = provider.open(fixture.request("run_1", "ws_1"));
+    assert_eq!(
+        text(&*workspace.await.unwrap(), "a.txt").await.unwrap(),
+        "one\n"
+    );
+}
+
+/// The run of an open that nobody waits for is released, and started again while the open is still
+/// at work: the end of it leaves the new workspace alone. (On Windows such a run cannot be
+/// released yet: a directory with an open file does not move.)
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_that_is_given_up_leaves_what_follows_its_run_alone() {
+    let fixture = Fixture::new();
+    let stop = Stop::default();
+    let _released = stop.release();
+    let hook = stop.hook();
+    let provider = fixture.failing(&hook);
+    stop.arm();
+    let opening = tokio::spawn({
+        let (provider, request) = (provider.clone(), fixture.request("run_1", "ws_1"));
+        async move { provider.open(request).await.map(drop) }
+    });
+    stop.reached().await;
+    opening.abort();
+    assert!(opening.await.unwrap_err().is_cancelled());
+    assert!(provider.release_run(&run("run_1")).await.unwrap());
+    let next = fixture.provider();
+    let workspace = next.open(fixture.request("run_1", "ws_1")).await.unwrap();
+    let mine = Some(b"mine\n".to_vec());
+    workspace.write("mine.txt", mine).await.unwrap();
+    // The hook, and with it the provider's state, goes with the last holder of the open.
+    drop(provider);
+    let held = Arc::downgrade(&stop.state);
+    drop((hook, _released));
+    stop.go_on();
+    drop(stop);
+    until("the first open ended", || held.strong_count() == 0).await;
+    assert_eq!(text(&*workspace, "mine.txt").await.unwrap(), "mine\n");
+}
+
+// ----------------------------------------------------------------------------------------
+// Forks of a process that lost the run
+// ----------------------------------------------------------------------------------------
+
+/// A fork takes a snapshot first, which may take long. Whether it may still be made is asked again
+/// after that, right before what is there is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_asks_again_before_it_replaces_what_it_finds() {
+    let fixture = Fixture::new();
+    let stop = Stop::default();
+    let _released = stop.release();
+    let (old, new) = (fixture.failing(&stop.hook()), fixture.provider());
+    let source = old.open(fixture.request("run_1", "ws_1")).await.unwrap();
+    let tree = PathBuf::from(source.root().unwrap());
+    fs::write(tree.join("late.txt"), "late\n").unwrap();
+    let lost = Arc::new(AtomicBool::new(false));
+    let confirm: ConfirmFork = {
+        let lost = lost.clone();
+        Arc::new(move || {
+            let lost = lost.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match lost {
+                    true => Err(ErrorObject::new(ErrorCode::Conflict, "another one has it")),
+                    false => Ok(()),
+                }
+            })
+        })
+    };
+    stop.arm();
+    let late = tokio::spawn({
+        let source = source.clone();
+        async move { source.fork_confirmed(ws("ws_2"), &confirm).await.map(drop) }
+    });
+    stop.reached().await;
+
+    let reopened = new.open(fixture.reopening("run_1", "ws_1")).await.unwrap();
+    let fork = reopened.fork(ws("ws_2")).await.unwrap();
+    let work = Some(b"work\n".to_vec());
+    fork.write("work.txt", work).await.unwrap();
+    lost.store(true, Ordering::SeqCst);
+    stop.go_on();
+    let refused = late.await.unwrap().unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+    assert_eq!(text(&*fork, "work.txt").await.unwrap(), "work\n");
+}
+
+/// The same with two engines: the first one is stopped in the snapshot of a fork, for longer than
+/// its lease lasts, and the second one makes the call again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_engine_that_is_stopped_in_a_fork_leaves_that_of_the_next_one_alone() {
+    let fixture = Fixture::new();
+    let store = Arc::new(MemoryStore::new());
+    let stop = Stop::default();
+    let _released = stop.release();
+    // Writes something, forks, and says in the fork who made it.
+    let engine = |provider: DirWorkspaces, clock: Arc<ManualClock>, who: &'static str| {
+        let stop = stop.clone();
+        let declaration = serde_json::from_value(json!({
+            "name": "fork", "description": "Forks.", "idempotent": true,
+            "input_schema": {"type": "object"}, "effects": ["fs.read", "fs.write"]
+        }));
+        let tool = FnTool::new(declaration.unwrap(), move |call: ToolCall, _, _| {
+            let stop = stop.clone();
+            async move {
+                let source = call.workspace.unwrap();
+                let note = Path::new(&source.root().unwrap()).join("note.txt");
+                fs::write(note, who).unwrap();
+                if who == "first" {
+                    stop.arm();
+                }
+                let fork = call.forks.unwrap().fork(source.id()).await?;
+                fork.write("who.txt", Some(who.into())).await?;
+                Ok(ToolOutput::new(json!(who)))
+            }
+        });
+        let controller = FnController::new(|call: DecideCall| {
+            let called = call.state.contains_key("called");
+            let action = match called {
+                false => json!({"type": "tool", "name": "fork", "args": {}}),
+                true => json!({"type": "finish", "output": "done"}),
+            };
+            let state = json!({"called": true}).as_object().unwrap().clone();
+            Ok(Decision::new(
+                state,
+                serde_json::from_value(action).unwrap(),
+            ))
+        });
+        // It looks at the store so rarely that only the fork itself can find out.
+        let engine = Engine::builder()
+            .store(store.clone())
+            .workspaces(Arc::new(provider))
+            .controller(
+                "c",
+                Arc::new(controller.with_capabilities(CapabilitySet::all())),
+            )
+            .tool(Arc::new(tool))
+            .watch_ms(3_600_000)
+            .clock(clock);
+        engine.build().unwrap()
+    };
+    let clock = Arc::new(ManualClock::at_example_time());
+    let later = Arc::new(ManualClock::new(clock.now_ms() + 3_600_000));
+    let first = engine(fixture.failing(&stop.hook()), clock, "first");
+    let params = json!({
+        "run": "run_1",
+        "task": {"input": {}, "workspace": {"kind": "disposable", "root": fixture.root,
+                                           "grants": ["fs.read", "fs.write"]}},
+        "config": {"version": 1, "controller": {"kind": "builtin", "name": "c"}, "tools": ["fork"],
+                   "policy": {"default": "allow"}, "grants": ["fs.read", "fs.write"]}
+    });
+    let started = first.start(serde_json::from_value(params).unwrap()).await;
+    let run = started.unwrap().run;
+    stop.reached().await;
+
+    let second = engine(fixture.provider(), later, "second");
+    second.resume(&run).await.unwrap();
+    let result = second.result(&run, Some(30_000)).await.unwrap();
+    assert_eq!(result.output, Some(json!("done")), "{result:?}");
+    let who = fixture
+        .state
+        .join("runs/run_1/workspaces/ws_2/tree/who.txt");
+    assert_eq!(fs::read_to_string(&who).unwrap(), "second");
+    stop.go_on();
+    // The first engine ends when nothing of the call is at work any more.
+    first.shutdown().await;
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!(fs::read_to_string(&who).unwrap(), "second");
 }
 
 // ----------------------------------------------------------------------------------------

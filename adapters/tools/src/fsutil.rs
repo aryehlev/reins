@@ -729,6 +729,20 @@ fn is_at(file: &File, path: &Path) -> io::Result<bool> {
     }
 }
 
+impl FileLock {
+    /// Whether the locked file is still the one at `path`. Windows neither removes nor moves a
+    /// file, or a directory with a file, that is open without sharing.
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let _ = path;
+            true
+        }
+        #[cfg(not(windows))]
+        is_at(&self.file, path).unwrap_or(false)
+    }
+}
+
 /// Take `kind` on the lock file `path`, waiting at most `wait` while it is held.
 pub(crate) fn lock_file(path: &Path, kind: LockKind, wait: Duration) -> io::Result<FileLock> {
     poll_lock(|| try_lock_file(path, kind), wait, std::thread::sleep)

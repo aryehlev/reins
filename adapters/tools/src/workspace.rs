@@ -66,8 +66,8 @@ use async_trait::async_trait;
 use reins_core::call::CancelToken;
 use reins_core::error::errors;
 use reins_core::workspace::{
-    in_prefix, listing_prefix, Diff, DiscardedWorkspace, EntryInfo, Listing, OpenWorkspace,
-    RevisionSource, RunClaim, TreeKind, Workspace, WorkspaceProvider,
+    in_prefix, listing_prefix, ConfirmFork, Diff, DiscardedWorkspace, EntryInfo, Listing,
+    OpenWorkspace, RevisionSource, RunClaim, TreeKind, Workspace, WorkspaceProvider,
 };
 use reins_protocol::common::{BaseHashes, EffectClasses, WorkspaceKind, WorkspaceSpec};
 use reins_protocol::ident::{Digest, RevisionId, RunId, WorkspaceId};
@@ -1420,7 +1420,8 @@ impl Shared {
             run: run.clone(),
             id: id.clone(),
             unfinished: AtomicBool::new(false),
-            _lock: lock,
+            first: AtomicBool::new(false),
+            lock,
         }))
     }
 
@@ -1659,7 +1660,9 @@ struct Opening {
     id: WorkspaceId,
     /// Whether the workspace's directory holds content of this open that is not a workspace yet.
     unfinished: AtomicBool,
-    _lock: FileLock,
+    /// Whether this puts the first workspace of a run in place, which nobody has stored.
+    first: AtomicBool,
+    lock: FileLock,
 }
 
 impl Opening {
@@ -1686,8 +1689,26 @@ impl Opening {
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        if *self.unfinished.get_mut() && self.shared.before("undo").is_ok() {
-            let _ = fsutil::remove_tree(&self.shared.workspace_dir(&self.run, &self.id));
+        let run_dir = self.shared.run_dir(&self.run);
+        let file = run_dir
+            .join("opening")
+            .join(fsutil::encode_name(self.id.as_str()));
+        // When the run was released meanwhile, what was placed went with it, and so did the lock
+        // file: what is there now belongs to another open.
+        if !*self.unfinished.get_mut() || !self.lock.is_at(&file) {
+            return;
+        }
+        if self.shared.before("undo").is_err() {
+            return;
+        }
+        let _ = fsutil::remove_tree(&self.shared.workspace_dir(&self.run, &self.id));
+        // Perhaps nobody ever comes back to the run. Its use markers would keep the content of
+        // the snapshot for good, so they go as well. The directory itself stays: the sandbox of a
+        // worker that another start of the run opened may show it.
+        if *self.first.get_mut() && fs::remove_dir(run_dir.join("workspaces")).is_ok() {
+            let _ = fsutil::remove_tree(&run_dir.join("revisions"));
+            let _ = fs::remove_file(run_dir.join(ROOT_FILE));
+            self.shared.garbage.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -2071,6 +2092,7 @@ impl DirWorkspaces {
             }
         }
         let opening = self.shared.opening(&request.run, &request.id).await?;
+        opening.first.store(true, Ordering::SeqCst);
         let placed = async {
             let dir = opening.clear()?;
             let (working, origin, git) = match spec.kind {
@@ -3051,10 +3073,23 @@ impl Workspace for DirWorkspace {
     }
 
     async fn fork(&self, id: WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        let confirm: ConfirmFork = Arc::new(|| Box::pin(async { Ok(()) }));
+        self.fork_confirmed(id, &confirm).await
+    }
+
+    async fn fork_confirmed(
+        &self,
+        id: WorkspaceId,
+        confirm: &ConfirmFork,
+    ) -> Result<Arc<dyn Workspace>, ErrorObject> {
         self.alive()?;
+        confirm().await?;
         let (revision, _) = blocking(self.core.clone(), |core| core.scan()).await?;
         let shared = &self.shared;
         let opening = shared.opening(&self.run, &id).await?;
+        // Under the lock, and after the scan, which may take long: from here on no other owner of
+        // the run finishes a fork of this name, so the one that is cleared is not in use.
+        confirm().await?;
         let placed = async {
             let tree = opening.clear()?.join("tree");
             let cloned = shared

@@ -11,7 +11,12 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use reins_core::workspace::{OpenWorkspace, WorkspaceProvider};
+use reins_protocol::common::{EffectClass, WorkspaceKind};
+use reins_protocol::ident::{RunId, WorkspaceId};
 use reins_runtime::{RuntimeOptions, Settings};
+use reins_tools::objects::FailAfter;
+use reins_tools::DirWorkspaces;
 use serde_json::{json, Value};
 use support::*;
 
@@ -586,6 +591,94 @@ async fn a_run_whose_start_fails_after_its_workers_started_leaves_no_directory()
     host.close().await;
     host.assert_clean();
     assert!(runs.join("r2").is_dir(), "the run's copies stay");
+}
+
+/// The start of a run whose sandboxed worker does not answer `hello`, given up because the host
+/// ended its input, leaves no directory of the run behind either.
+#[tokio::test]
+async fn a_start_that_is_given_up_while_its_worker_starts_leaves_no_directory() {
+    if !sandbox_available() {
+        return;
+    }
+    let scratch = scratch();
+    let hello = "        if op == \"hello\":\n";
+    assert_eq!(WORKER.matches(hello).count(), 1);
+    let silent =
+        format!("        if op == \"hello\" and sandboxed():\n            continue\n{hello}");
+    std::fs::write(&scratch.program, WORKER.replace(hello, &silent)).unwrap();
+    let host = runtime(&scratch, json!({}));
+    host.hello(json!({"controllers": [{"name": "driver"}]}))
+        .await;
+    let params = driven(&scratch, "r1", worker(&scratch, "declare"), &["where"]);
+    let start = json!({"v": 1, "id": "s1", "op": "start", "params": params});
+    host.send(&start).await;
+    started_in_the_sandbox(&scratch).await;
+    let run_dir = scratch.state.join("workspaces").join("runs").join("r1");
+    assert!(run_dir.is_dir(), "the sandbox binds it");
+    host.close().await;
+    gone_eventually(&run_dir).await;
+    host.assert_clean();
+}
+
+/// Wait until the worker runs in the sandbox, after its first start outside of it.
+async fn started_in_the_sandbox(scratch: &Scratch) {
+    for _ in 0..400 {
+        if starts(&scratch.log) == [false, true] {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the worker started: {:?}", starts(&scratch.log));
+}
+
+/// Two processes that share a state directory start the same run at the same time, each with a
+/// sandboxed worker of its own that sees the run's directory. The first one fails and takes the
+/// directory away. The worker of the second one, whose start goes on, is started again and
+/// writes the new one, also when it may not be restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandboxed_worker_sees_the_directory_of_its_run_after_another_start_failed() {
+    if !sandbox_available() {
+        return;
+    }
+    let scratch = scratch_in_sight();
+    let state = scratch.state.join("workspaces");
+    let run_dir = state.join("runs").join("r1");
+    let failing = DirWorkspaces::builder(&state).fail_after(FailAfter::once(0));
+    let other = failing.build().unwrap();
+    let run = RunId::new("r1").unwrap();
+    let claim = other.claim(&run).await.unwrap();
+
+    let host = runtime(&scratch, json!({"workers": {"max_restarts": 0}}));
+    host.hello(json!({"controllers": [{"name": "driver"}]}))
+        .await;
+    let params = driven(&scratch, "r1", worker(&scratch, "declare"), &["boxed"]);
+    let start = tokio::spawn({
+        let host = host.clone();
+        async move { host.ok("start", params).await }
+    });
+    started_in_the_sandbox(&scratch).await;
+    let grants = vec![EffectClass::FsRead, EffectClass::FsWrite];
+    let spec = DirWorkspaces::spec(WorkspaceKind::Local, &scratch.root, grants);
+    let request = OpenWorkspace::new(run, WorkspaceId::new("ws_1").unwrap(), spec);
+    assert!(other.open(request).await.is_err());
+    assert!(!run_dir.exists(), "the failed start takes it away");
+    drop(claim);
+    start.await.unwrap();
+
+    let own = run_dir.join("probe.txt").to_str().unwrap().to_owned();
+    let decide = host.next_request().await;
+    let decide = call_with(&host, &decide, "boxed", json!({"write": [own]})).await;
+    let value = &decide["event"]["value"];
+    assert_eq!(value["written"][&own], true, "{decide}");
+    assert_eq!(value["sandboxed"], true, "{decide}");
+    assert_eq!(starts(&scratch.log), [false, true, true]);
+    // It is not started again as long as the directory is the same.
+    let decide = call_with(&host, &decide, "boxed", json!({"write": [own]})).await;
+    assert_eq!(decide["event"]["value"]["written"][&own], true, "{decide}");
+    assert_eq!(starts(&scratch.log), [false, true, true]);
+    finish(&host, &decide, "r1").await;
+    host.close().await;
+    host.assert_clean();
 }
 
 #[tokio::test]

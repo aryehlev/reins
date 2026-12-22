@@ -9,11 +9,14 @@
 //!
 //! * the same owner with a later expiry: the owner is alive and renewing, so the run is left to it;
 //! * another owner: another process took the run, so it is left to that process;
-//! * otherwise (no lease, or the same lease, now expired): `resume`, once.
+//! * otherwise (no lease, or the same lease, now expired): `resume`.
 //!
 //! A run that fails with a retryable error (its workspace is locked by a process that hangs, say, or
 //! the store does not answer) is tried again with growing pauses, for [`AGAIN_FOR_MS`] at most;
-//! nobody else would. A run that fails for good stays in the store as it is, and the log says why.
+//! nobody else would. So is one whose lease is gone already when it is to be noted: its owner gave
+//! it up during the first pass, as the old runtime of a rolling restart does. A run that fails for
+//! good stays in the store as it is, and the log says why. Each run has pauses of its own, so that
+//! none holds up another.
 //!
 //! The work is bounded by the runs that were active at startup, in one task that stops with the
 //! process.
@@ -21,11 +24,14 @@
 //! The same lease read gives `conflict` `run_owned` its `data.retry_after_ms` (section 8.9):
 //! [`owned_hint`].
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use reins_core::engine::DEFAULT_WATCH_MS;
-use reins_core::store::{Lease, Store};
+use reins_core::store::{Lease, Store, StoreError};
 use reins_core::time::Clock;
 use reins_core::Engine;
 use reins_protocol::ident::RunId;
@@ -44,156 +50,178 @@ const AGAIN_FIRST_MS: u64 = 1_000;
 const AGAIN_MAX_MS: u64 = 60_000;
 const AGAIN_FOR_MS: u64 = 600_000;
 
-/// Recover the runs of the store at startup, then retry, once each, the runs another process
-/// held, when their leases lapse, and those that failed for a passing reason. Returns when every
-/// retry is done.
+/// Recover the runs of the store at startup, then try those again that another process held, when
+/// their leases lapse, and those that failed for a passing reason. Returns when that is done.
 pub(crate) async fn recover(
     engine: Arc<Engine>,
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     log: Log,
 ) {
-    let outcomes = match engine.recover_each().await {
-        Ok(outcomes) => outcomes,
-        Err(error) => {
-            log.say(format_args!(
+    let mut pauses = Pauses::default();
+    let outcomes = loop {
+        match engine.recover_each().await {
+            Ok(outcomes) => break outcomes,
+            Err(error) => log.say(format_args!(
                 "recovering the runs of the store failed: {}",
                 error.object().message
-            ));
+            )),
+        }
+        if !pauses.next().await {
             return;
         }
     };
-    let mut resumed = Vec::new();
-    let mut passing = Vec::new();
+    let mut recovered = 0;
+    let mut waiting: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
     for (run, outcome) in outcomes {
         match outcome {
-            Ok(true) => resumed.push(run),
+            Ok(true) => recovered += 1,
             Ok(false) => {}
-            // Held by another process: see below.
-            Err(error) if error.object().code == ErrorCode::Conflict => {}
-            Err(error) => passing.extend(failed(&log, run, error.object())),
-        }
-    }
-    log.say(format_args!(
-        "recovered {} run(s) from the store",
-        resumed.len()
-    ));
-    let deferred = held_elsewhere(&engine, store.as_ref(), &resumed).await;
-    if !deferred.is_empty() {
-        log.say(format_args!(
-            "{} run(s) are held by another process; retrying when their leases lapse",
-            deferred.len()
-        ));
-    }
-    let lapsing = resume_lapsed(&engine, store.as_ref(), clock.as_ref(), &log, deferred);
-    let ((), passing) = tokio::join!(resume_again(&engine, &log, passing), lapsing);
-    resume_again(&engine, &log, passing).await;
-}
-
-/// Log why `run` was not recovered, and return it when that may pass.
-fn failed(log: &Log, run: RunId, error: &ErrorObject) -> Option<RunId> {
-    log.say(format_args!(
-        "recovering the run {run} failed: {}",
-        error.message
-    ));
-    error.is_retryable().then_some(run)
-}
-
-/// Resume `runs`, which failed for a reason that may pass, with growing pauses, until each is
-/// recovered or fails for good, or it took too long.
-async fn resume_again(engine: &Engine, log: &Log, mut runs: Vec<RunId>) {
-    let (mut pause, mut waited) = (AGAIN_FIRST_MS, 0);
-    while !runs.is_empty() && waited < AGAIN_FOR_MS {
-        tokio::time::sleep(Duration::from_millis(pause)).await;
-        waited += pause;
-        pause = (pause * 2).min(AGAIN_MAX_MS);
-        let mut passing = Vec::new();
-        for run in runs {
-            match engine.resume(&run).await {
-                Ok(_) => log.say(format_args!("recovered the run {run} at another try")),
-                Err(error) => passing.extend(failed(log, run, error.object())),
+            Err(error) => {
+                let later = Later {
+                    engine: &engine,
+                    store: store.as_ref(),
+                    clock: clock.as_ref(),
+                    log: &log,
+                    run,
+                };
+                waiting.push(Box::pin(later.recover(error.into_object())));
             }
         }
-        runs = passing;
+    }
+    log.say(format_args!("recovered {recovered} run(s) from the store"));
+    // On this task, which knows where the recovery came from (see `with_origin`). Each run has
+    // pauses of its own: one that stays locked holds up no other.
+    std::future::poll_fn(|context| {
+        waiting.retain_mut(|run| run.as_mut().poll(context).is_pending());
+        match waiting.is_empty() {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    })
+    .await;
+}
+
+/// The pauses between the tries: see [`AGAIN_FOR_MS`].
+struct Pauses {
+    next_ms: u64,
+    waited_ms: u64,
+}
+
+impl Default for Pauses {
+    fn default() -> Self {
+        Self {
+            next_ms: AGAIN_FIRST_MS,
+            waited_ms: 0,
+        }
     }
 }
 
-/// Resume the runs another process held once their leases lapsed, unless that process renews them
-/// or another one took them. Returns those that failed for a reason that may pass.
-async fn resume_lapsed(
-    engine: &Engine,
-    store: &dyn Store,
-    clock: &dyn Clock,
-    log: &Log,
-    deferred: Vec<(RunId, Lease)>,
-) -> Vec<RunId> {
-    let mut passing = Vec::new();
-    for (run, lease) in deferred {
-        clock
+impl Pauses {
+    /// Wait for the next try; false when it took too long already.
+    async fn next(&mut self) -> bool {
+        if self.waited_ms >= AGAIN_FOR_MS {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(self.next_ms)).await;
+        self.waited_ms += self.next_ms;
+        self.next_ms = (self.next_ms * 2).min(AGAIN_MAX_MS);
+        true
+    }
+}
+
+/// A run that the first pass did not recover.
+struct Later<'a> {
+    engine: &'a Engine,
+    store: &'a dyn Store,
+    clock: &'a dyn Clock,
+    log: &'a Log,
+    run: RunId,
+}
+
+impl Later<'_> {
+    /// Try the run again, which failed with `error`, until it is recovered, ended, fails for good,
+    /// is driven by another process, or it took too long.
+    async fn recover(self, mut error: ErrorObject) {
+        let (log, run) = (self.log, &self.run);
+        let mut pauses = Pauses::default();
+        let mut waited_for = None;
+        loop {
+            let owned = error.code == ErrorCode::Conflict;
+            if !owned {
+                log.say(format_args!(
+                    "recovering the run {run} failed: {}",
+                    error.message
+                ));
+                if !error.is_retryable() {
+                    return;
+                }
+            }
+            // The holder may have given the run up since: then it is tried like any other. So is
+            // one whose lease was waited for and is honoured all the same, by a store whose clock
+            // differs, say.
+            match self.holder().await {
+                Ok(Some(lease)) if owned && waited_for.as_ref() != Some(&lease) => {
+                    log.say(format_args!(
+                        "the run {run} is held by another process; retrying when its lease lapses"
+                    ));
+                    if !self.lapsed(&lease).await {
+                        return;
+                    }
+                    waited_for = Some(lease);
+                }
+                _ => {
+                    if !pauses.next().await {
+                        log.say(format_args!("the run {run} is not tried again"));
+                        return;
+                    }
+                }
+            }
+            match self.engine.resume(run).await {
+                Ok(snapshot) => {
+                    if !snapshot.status.is_final() {
+                        log.say(format_args!("recovered the run {run} at another try"));
+                    }
+                    return;
+                }
+                Err(next) => error = next.into_object(),
+            }
+        }
+    }
+
+    /// The lease another process has on the run.
+    async fn holder(&self) -> Result<Option<Lease>, StoreError> {
+        let head = self.store.head(&self.run).await?;
+        Ok(head
+            .and_then(|head| head.lease)
+            .filter(|lease| lease.owner != self.engine.owner()))
+    }
+
+    /// Wait until `lease` lapses, and return whether the run is to be tried then: not when its
+    /// owner renews it, nor when another process took the run. A store that does not answer says
+    /// neither.
+    async fn lapsed(&self, lease: &Lease) -> bool {
+        let (log, run) = (self.log, &self.run);
+        self.clock
             .sleep_until(lease.expires_at_ms.saturating_add(RETRY_MARGIN_MS))
             .await;
-        match store.head(&run).await {
-            Ok(Some(head)) if !head.status.is_some_and(|status| status.is_final()) => {
-                if let Some(current) = &head.lease {
-                    if current.owner == engine.owner() {
-                        continue;
-                    }
-                    if current.owner != lease.owner {
-                        log.say(format_args!(
-                            "the run {run} was taken over by another process"
-                        ));
-                        continue;
-                    }
-                    if current.expires_at_ms > lease.expires_at_ms {
-                        log.say(format_args!(
-                            "the process that owns the run {run} is renewing its lease; \
-                             the run is left to it"
-                        ));
-                        continue;
-                    }
-                }
+        match self.holder().await {
+            Ok(Some(current)) if current.owner != lease.owner => {
+                log.say(format_args!(
+                    "the run {run} was taken over by another process"
+                ));
+                false
             }
-            // Ended, deleted or unreadable meanwhile: nothing to recover.
-            _ => continue,
-        }
-        match engine.resume(&run).await {
-            Ok(_) => log.say(format_args!(
-                "recovered the run {run} after its lease lapsed"
-            )),
-            Err(error) => passing.extend(failed(log, run, error.object())),
+            Ok(Some(current)) if current.expires_at_ms > lease.expires_at_ms => {
+                log.say(format_args!(
+                    "the process that owns the run {run} is renewing its lease; \
+                     the run is left to it"
+                ));
+                false
+            }
+            _ => true,
         }
     }
-    passing
-}
-
-/// The active runs of the store that `recover_all` did not resume because another owner holds
-/// their lease, each with that lease, in the order their leases lapse.
-async fn held_elsewhere(
-    engine: &Engine,
-    store: &dyn Store,
-    resumed: &[RunId],
-) -> Vec<(RunId, Lease)> {
-    let Ok(active) = store.active_runs().await else {
-        return Vec::new();
-    };
-    let mut held = Vec::new();
-    for run in active {
-        if resumed.contains(&run) {
-            continue;
-        }
-        if let Ok(Some(head)) = store.head(&run).await {
-            if head.status.is_some_and(|status| status.is_final()) {
-                continue;
-            }
-            if let Some(lease) = head.lease {
-                if lease.owner != engine.owner() {
-                    held.push((run, lease));
-                }
-            }
-        }
-    }
-    held.sort_by_key(|(_, lease)| lease.expires_at_ms);
-    held
 }
 
 /// `error` with `data.retry_after_ms` when it is `conflict` `run_owned` and the store shows
@@ -227,107 +255,357 @@ pub(crate) async fn owned_hint(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use async_trait::async_trait;
     use reins_core::controller::{DecideCall, Decision, FnController};
-    use reins_core::store::MemoryStore;
+    use reins_core::store::{
+        ArtifactRecord, Commit, EffectRecord, MemoryStore, RunHead, StoredRun,
+    };
     use reins_core::time::ManualClock;
     use reins_core::workspace::{MemoryWorkspaces, OpenWorkspace, Workspace, WorkspaceProvider};
+    use reins_protocol::ident::EffectId;
     use serde_json::json;
 
     use super::*;
 
-    /// Workspaces that cannot be opened the first times.
+    /// Who had the runs before.
+    const OLD: &str = "engine_old";
+
+    /// A store that fails for a moment, or whose runs change hands at a bad one.
+    struct Shaky {
+        inner: MemoryStore,
+        clock: Arc<ManualClock>,
+        /// The next listing of the active runs fails.
+        listing_fails: AtomicBool,
+        /// The first read of a run after this time fails.
+        head_fails_after_ms: Mutex<Option<u64>>,
+        /// The old owner gives its run up right after somebody else asked for it.
+        gives_up: AtomicBool,
+        /// How often the store still says that a run is owned, whatever its lease.
+        refusals: AtomicUsize,
+        /// How often it was asked for a lease.
+        asked: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Store for Shaky {
+        async fn create(&self, commit: Commit) -> Result<u64, StoreError> {
+            self.inner.create(commit).await
+        }
+        async fn load(&self, run: &RunId) -> Result<Option<StoredRun>, StoreError> {
+            self.inner.load(run).await
+        }
+        async fn head(&self, run: &RunId) -> Result<Option<RunHead>, StoreError> {
+            {
+                let mut fails = self.head_fails_after_ms.lock().unwrap();
+                if fails.is_some_and(|after| self.clock.now_ms() > after) {
+                    *fails = None;
+                    return Err(StoreError::Unavailable("for a moment".into()));
+                }
+            }
+            self.inner.head(run).await
+        }
+        async fn commit(&self, commit: Commit) -> Result<u64, StoreError> {
+            self.inner.commit(commit).await
+        }
+        async fn events(
+            &self,
+            run: &RunId,
+            after: u64,
+            limit: usize,
+        ) -> Result<Vec<Value>, StoreError> {
+            self.inner.events(run, after, limit).await
+        }
+        async fn effect(
+            &self,
+            run: &RunId,
+            effect: &EffectId,
+        ) -> Result<Option<EffectRecord>, StoreError> {
+            self.inner.effect(run, effect).await
+        }
+        async fn artifact(
+            &self,
+            run: &RunId,
+            reference: &str,
+        ) -> Result<Option<ArtifactRecord>, StoreError> {
+            self.inner.artifact(run, reference).await
+        }
+        async fn put_artifact(
+            &self,
+            run: &RunId,
+            artifact: ArtifactRecord,
+        ) -> Result<(), StoreError> {
+            self.inner.put_artifact(run, artifact).await
+        }
+        async fn acquire(
+            &self,
+            run: &RunId,
+            owner: &str,
+            now_ms: u64,
+            until_ms: u64,
+        ) -> Result<u64, StoreError> {
+            if owner != OLD {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let refusals = self.refusals.load(Ordering::SeqCst);
+                if refusals > 0 {
+                    self.refusals.store(refusals - 1, Ordering::SeqCst);
+                    return Err(StoreError::Owned);
+                }
+            }
+            let taken = self.inner.acquire(run, owner, now_ms, until_ms).await;
+            if taken.is_err() && self.gives_up.swap(false, Ordering::SeqCst) {
+                self.inner.release(run, OLD).await?;
+            }
+            taken
+        }
+        async fn release(&self, run: &RunId, owner: &str) -> Result<(), StoreError> {
+            self.inner.release(run, owner).await
+        }
+        async fn runs(&self) -> Result<Vec<RunId>, StoreError> {
+            self.inner.runs().await
+        }
+        async fn active_runs(&self) -> Result<Vec<RunId>, StoreError> {
+            if self.listing_fails.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("for a moment".into()));
+            }
+            self.inner.active_runs().await
+        }
+    }
+
+    /// Workspaces of which those of a run cannot be opened the first times.
+    #[derive(Default)]
     struct Locked {
-        inner: Arc<MemoryWorkspaces>,
-        failures: usize,
-        retryable: bool,
-        opens: AtomicUsize,
+        inner: MemoryWorkspaces,
+        /// How often the workspace of a run is locked.
+        failures: Mutex<HashMap<String, usize>>,
+        /// Whether that may pass.
+        for_good: bool,
+        /// Which run was opened, and when.
+        opens: Mutex<Vec<(String, tokio::time::Instant)>>,
     }
 
     #[async_trait]
     impl WorkspaceProvider for Locked {
         async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
-            if self.opens.fetch_add(1, Ordering::SeqCst) < self.failures {
-                let error = ErrorObject::new(ErrorCode::Internal, "the workspace is locked");
-                return Err(error.with_retryable(self.retryable));
+            let run = request.run.to_string();
+            let now = tokio::time::Instant::now();
+            self.opens.lock().unwrap().push((run.clone(), now));
+            {
+                let mut failures = self.failures.lock().unwrap();
+                if let Some(left) = failures.get_mut(&run).filter(|left| **left > 0) {
+                    *left -= 1;
+                    let error = ErrorObject::new(ErrorCode::Internal, "the workspace is locked");
+                    return Err(error.with_retryable(!self.for_good));
+                }
             }
             self.inner.open(request).await
         }
     }
 
-    /// Recover a run whose workspace cannot be opened the first times, and return how often that
-    /// was tried and whether the run went on.
-    async fn recovered(failures: usize, retryable: bool) -> (usize, bool) {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let clock = Arc::new(ManualClock::at_example_time());
-        let inner = Arc::new(MemoryWorkspaces::new());
-        let engine = |workspaces: Arc<dyn WorkspaceProvider>, answers: bool| {
+    /// Runs that an engine left in a store, and what another one needs to recover them.
+    struct Left {
+        clock: Arc<ManualClock>,
+        store: Arc<Shaky>,
+        workspaces: Arc<Locked>,
+    }
+
+    impl Left {
+        async fn new(runs: &[&str], workspaces: Locked) -> Self {
+            let clock = Arc::new(ManualClock::at_example_time());
+            let store = Arc::new(Shaky {
+                inner: MemoryStore::new(),
+                clock: clock.clone(),
+                listing_fails: AtomicBool::new(false),
+                head_fails_after_ms: Mutex::new(None),
+                gives_up: AtomicBool::new(false),
+                refusals: AtomicUsize::new(0),
+                asked: AtomicUsize::new(0),
+            });
+            let failures = std::mem::take(&mut *workspaces.failures.lock().unwrap());
+            let left = Self {
+                clock,
+                store,
+                workspaces: Arc::new(workspaces),
+            };
+            let first = left.engine(json!({"type": "input", "prompt": "?"}));
+            for run in runs {
+                let workspace = MemoryWorkspaces::spec(&[("a.txt", "one\n")], Default::default());
+                let params = json!({
+                    "run": run,
+                    "task": {"input": {}, "workspace": workspace},
+                    "config": {"version": 1, "controller": {"kind": "builtin", "name": "ctl"}},
+                });
+                let params = serde_json::from_value(params).unwrap();
+                first.start(params).await.unwrap();
+            }
+            first.shutdown().await;
+            left.workspaces.opens.lock().unwrap().clear();
+            *left.workspaces.failures.lock().unwrap() = failures;
+            left
+        }
+
+        fn engine(&self, action: Value) -> Arc<Engine> {
             let controller = FnController::new(move |_call: DecideCall| {
-                let action = match answers {
-                    true => json!({"type": "finish", "output": "done"}),
-                    false => json!({"type": "input", "prompt": "?"}),
-                };
                 Ok(Decision::new(
                     serde_json::Map::new(),
-                    serde_json::from_value(action).unwrap(),
+                    serde_json::from_value(action.clone()).unwrap(),
                 ))
             });
             let builder = Engine::builder()
-                .store(store.clone())
-                .clock(clock.clone())
-                .workspaces(workspaces)
+                .store(self.store.clone())
+                .clock(self.clock.clone())
+                .workspaces(self.workspaces.clone())
                 .controller("ctl", Arc::new(controller));
             Arc::new(builder.build().unwrap())
-        };
-        let first = engine(inner.clone(), false);
-        let workspace = MemoryWorkspaces::spec(&[("a.txt", "one\n")], Default::default());
-        let params = json!({
-            "run": "r1",
-            "task": {"input": {}, "workspace": workspace},
-            "config": {"version": 1, "controller": {"kind": "builtin", "name": "ctl"}},
-        });
-        first
-            .start(serde_json::from_value(params).unwrap())
-            .await
-            .unwrap();
-        first.shutdown().await;
+        }
 
-        let locked = Arc::new(Locked {
-            inner,
-            failures,
-            retryable,
-            opens: AtomicUsize::new(0),
-        });
-        let second = engine(locked.clone(), true);
-        recover(second.clone(), store, clock, Log::off()).await;
-        let run: RunId = "r1".parse().unwrap();
-        let events = second.events(&run, 0, None, None).await.unwrap().events;
-        let resumed = events
+        /// The old owner has `run` for `lease_ms` more.
+        async fn owned(&self, run: &str, lease_ms: u64) {
+            let now = self.clock.now_ms();
+            let run = run.parse().unwrap();
+            let taken = self.store.inner.acquire(&run, OLD, now, now + lease_ms);
+            taken.await.unwrap();
+        }
+
+        /// Recover the runs, and return those that went on. The clock of the leases goes with
+        /// that of the pauses.
+        async fn recover(&self) -> Vec<String> {
+            let engine = self.engine(json!({"type": "finish", "output": "done"}));
+            let clock = self.clock.clone();
+            let ticking = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    clock.advance(100);
+                }
+            });
+            let recovery = recover(
+                engine.clone(),
+                self.store.clone(),
+                self.clock.clone(),
+                Log::off(),
+            );
+            let done = tokio::time::timeout(Duration::from_secs(1_000), recovery).await;
+            ticking.abort();
+            done.expect("the recovery ends");
+            let mut resumed = Vec::new();
+            for run in self.store.runs().await.unwrap() {
+                let events = engine.events(&run, 0, None, None).await.unwrap().events;
+                let mut types = events
+                    .iter()
+                    .map(|event| serde_json::to_value(event).unwrap()["type"].clone());
+                if types.any(|kind| kind == "run.resumed") {
+                    resumed.push(run.to_string());
+                }
+            }
+            resumed
+        }
+
+        /// When `run` was opened.
+        fn opens(&self, run: &str) -> Vec<tokio::time::Instant> {
+            let opens = self.workspaces.opens.lock().unwrap();
+            let mine = opens.iter().filter(|(opened, _)| opened == run);
+            mine.map(|(_, at)| *at).collect()
+        }
+    }
+
+    fn locked(failures: &[(&str, usize)]) -> Locked {
+        let failures = failures
             .iter()
-            .any(|event| serde_json::to_value(event).unwrap()["type"] == "run.resumed");
-        (locked.opens.load(Ordering::SeqCst), resumed)
+            .map(|(run, times)| ((*run).to_owned(), *times));
+        Locked {
+            failures: Mutex::new(failures.collect()),
+            ..Locked::default()
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_run_that_fails_for_a_passing_reason_is_tried_again() {
-        assert_eq!(recovered(0, true).await, (1, true));
-        assert_eq!(recovered(3, true).await, (4, true));
+        for failures in [0, 3] {
+            let left = Left::new(&["r1"], locked(&[("r1", failures)])).await;
+            assert_eq!(left.recover().await, ["r1"]);
+            assert_eq!(left.opens("r1").len(), failures + 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_run_that_fails_for_good_is_not_tried_again() {
-        assert_eq!(recovered(1, false).await, (1, false));
+        let workspaces = Locked {
+            for_good: true,
+            ..locked(&[("r1", 1)])
+        };
+        let left = Left::new(&["r1"], workspaces).await;
+        assert!(left.recover().await.is_empty());
+        assert_eq!(left.opens("r1").len(), 1);
     }
 
     /// 1 s, 2 s, 4 s, ... up to 32 s, then nine times 60 s: ten minutes.
     #[tokio::test(start_paused = true)]
     async fn the_tries_end() {
-        let begun = tokio::time::Instant::now();
-        assert_eq!(recovered(usize::MAX, true).await, (16, false));
-        let took = begun.elapsed();
+        let left = Left::new(&["r1"], locked(&[("r1", usize::MAX)])).await;
+        assert!(left.recover().await.is_empty());
+        let opens = left.opens("r1");
+        assert_eq!(opens.len(), 16);
+        let took = *opens.last().unwrap() - opens[0];
         let expected = Duration::from_millis(AGAIN_FOR_MS);
         assert!(took >= expected && took < 2 * expected, "{took:?}");
+    }
+
+    /// The old runtime of a rolling restart ends while the new one makes its first pass: it gives
+    /// its run up after the new one found it owned.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_given_up_during_the_first_pass_is_recovered() {
+        let left = Left::new(&["r1"], locked(&[])).await;
+        left.owned("r1", 3_600_000).await;
+        left.store.gives_up.store(true, Ordering::SeqCst);
+        assert_eq!(left.recover().await, ["r1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_fails_for_a_moment_does_not_end_the_recovery() {
+        let left = Left::new(&["r1"], locked(&[])).await;
+        left.store.listing_fails.store(true, Ordering::SeqCst);
+        assert_eq!(left.recover().await, ["r1"]);
+        assert!(!left.store.listing_fails.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_fails_for_a_moment_does_not_lose_a_run_whose_lease_lapsed() {
+        let left = Left::new(&["r1"], locked(&[])).await;
+        left.owned("r1", 5_000).await;
+        let lapsed = left.clock.now_ms() + 5_000;
+        *left.store.head_fails_after_ms.lock().unwrap() = Some(lapsed);
+        assert_eq!(left.recover().await, ["r1"]);
+        assert_eq!(*left.store.head_fails_after_ms.lock().unwrap(), None);
+    }
+
+    /// A run whose lease lapsed and that is locked for a moment is tried again soon, also while
+    /// another run, which failed in the first pass, stays locked.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_does_not_wait_for_the_tries_of_the_others() {
+        let workspaces = locked(&[("stuck", usize::MAX), ("r1", 1)]);
+        let left = Left::new(&["stuck", "r1"], workspaces).await;
+        left.owned("r1", 5_000).await;
+        assert_eq!(left.recover().await, ["r1"]);
+        let opens = left.opens("r1");
+        assert_eq!(opens.len(), 2);
+        let pause = opens[1] - opens[0];
+        assert!(pause < Duration::from_secs(5), "{pause:?}");
+    }
+
+    /// A lease that lapsed here and not in the store, whose clock may differ, is not asked for
+    /// again and again.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_honours_a_lease_for_longer_is_asked_with_pauses() {
+        let left = Left::new(&["r1"], locked(&[])).await;
+        left.owned("r1", 5_000).await;
+        left.store.refusals.store(6, Ordering::SeqCst);
+        let begun = tokio::time::Instant::now();
+        assert_eq!(left.recover().await, ["r1"]);
+        assert_eq!(left.store.refusals.load(Ordering::SeqCst), 0);
+        let took = begun.elapsed();
+        assert!(took > Duration::from_secs(5 + 1 + 2 + 4 + 8), "{took:?}");
     }
 }

@@ -128,6 +128,7 @@ impl Store for Gated {
         self.inner.acquire(run, owner, now_ms, until_ms).await
     }
     async fn release(&self, run: &RunId, owner: &str) -> Result<(), StoreError> {
+        self.pass("release").await;
         self.inner.release(run, owner).await
     }
     async fn runs(&self) -> Result<Vec<RunId>, StoreError> {
@@ -623,4 +624,19 @@ async fn the_output_of_a_host_that_does_not_read_is_closed() {
         .expect("the runtime stops")
         .unwrap();
     assert_eq!(Arc::strong_count(&held), 1, "the output is still open");
+}
+
+/// A store that does not take a lease back keeps the runtime up for a bounded time only: the lease
+/// runs out by itself.
+#[tokio::test]
+async fn a_store_that_takes_no_lease_back_does_not_keep_the_runtime_up() {
+    let store = Gated::new();
+    let server = serve_with(&store, json!({}), json!({})).await;
+    leased_run(&server, "r1").await;
+    store.hold("release");
+    tokio::time::timeout(WAIT, server.stop())
+        .await
+        .expect("the runtime stops");
+    store.waited(1).await;
+    assert_unused(&store, &["r1"]).await;
 }

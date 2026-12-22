@@ -779,6 +779,12 @@ struct Place {
 impl Place {
     /// The place of `run`; `None` when the child has one already or no place is free.
     fn take(inner: &Arc<Inner>, run: &RunId) -> Option<Self> {
+        let rests = super::lock(&inner.resting)
+            .get(run)
+            .is_some_and(|(until, _)| *until > tokio::time::Instant::now());
+        if rests {
+            return None;
+        }
         let mut activating = super::lock(&inner.activating);
         let active = super::lock(&inner.runs)
             .values()
@@ -1315,8 +1321,27 @@ impl Inner {
             self.spawn(async move {
                 // An error leaves the child to a later tick (or to another engine).
                 let activation = Activation::Supervisor;
-                let _ = place.inner.activate(&place.run, activation).await;
+                let activated = place.inner.activate(&place.run, activation).await;
+                let again = matches!(&activated, Err(error) if super::passing(error));
+                place.inner.rest(&place.run, again);
             });
+        }
+    }
+
+    /// After an activation of the child `run`: leave it alone for a while when it is to be tried
+    /// `again`, longer after each failure, so that it neither takes the place of others nor starts
+    /// its workers at every tick.
+    fn rest(&self, run: &RunId, again: bool) {
+        let max = std::time::Duration::from_millis(super::RECOVER_MAX_MS);
+        let now = tokio::time::Instant::now();
+        let mut resting = super::lock(&self.resting);
+        let pause = resting.remove(run).map(|(_, pause)| pause);
+        // One that nobody tried again (it ended, or another engine has it) is forgotten.
+        resting.retain(|_, (until, _)| *until + max > now);
+        if again {
+            let first = std::time::Duration::from_millis(super::RECOVER_FIRST_MS);
+            let pause = pause.unwrap_or(first);
+            resting.insert(run.clone(), (now + pause, (pause * 2).min(max)));
         }
     }
 

@@ -1633,7 +1633,7 @@ impl Inner {
                         Some((inner, active)) => inner.confirm(&active).await,
                         None => Err(super::shut_down()),
                     }
-                }) as crate::tool::Confirmed
+                }) as crate::time::BoxFuture<_>
             })
         };
         let forks = Forks::new(sources, allocate).confirmed_by(confirm);
@@ -1698,6 +1698,8 @@ impl Inner {
         let outcome = self.race(invoking, deadline.at_ms, &token).await;
         sink.close();
         drop(artifacts);
+        // The next call allocates the same identifiers.
+        forks.close();
         if !matches!(outcome, Raced::Done(_)) {
             token.cancel();
         }

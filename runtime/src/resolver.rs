@@ -346,29 +346,38 @@ pub(crate) struct Resolver {
 /// An `open` in progress, counted in [`Resolver::opening`] from its start until it is dropped.
 struct Opening<'a> {
     resolver: &'a Resolver,
-    run: String,
+    run: &'a RunId,
+    /// Whether the run was opened. Otherwise (it failed, or nobody waits for it any more) what the
+    /// start of a sandboxed worker created for it is not needed.
+    opened: bool,
 }
 
 impl<'a> Opening<'a> {
-    fn start(resolver: &'a Resolver, run: &RunId) -> Self {
+    fn start(resolver: &'a Resolver, run: &'a RunId) -> Self {
         *lock_ignoring_poison(&resolver.opening)
             .entry(run.as_str().to_owned())
             .or_insert(0) += 1;
         Self {
             resolver,
-            run: run.as_str().to_owned(),
+            run,
+            opened: false,
         }
     }
 }
 
 impl Drop for Opening<'_> {
     fn drop(&mut self) {
-        let mut opening = lock_ignoring_poison(&self.resolver.opening);
-        if let Some(count) = opening.get_mut(&self.run) {
-            *count -= 1;
-            if *count == 0 {
-                opening.remove(&self.run);
+        {
+            let mut opening = lock_ignoring_poison(&self.resolver.opening);
+            if let Some(count) = opening.get_mut(self.run.as_str()) {
+                *count -= 1;
+                if *count == 0 {
+                    opening.remove(self.run.as_str());
+                }
             }
+        }
+        if !self.opened {
+            self.resolver.remove_empty_run_dir(self.run);
         }
     }
 }
@@ -971,14 +980,9 @@ impl Resolver {
 #[async_trait]
 impl Extensions for Resolver {
     async fn open(&self, info: RunInfo<'_>) -> Result<(), ErrorObject> {
-        let opened = {
-            let _opening = Opening::start(self, info.run);
-            self.open_run(info).await
-        };
-        if opened.is_err() {
-            // Whatever the start of a sandboxed worker created for the run is not needed.
-            self.remove_empty_run_dir(info.run);
-        }
+        let mut opening = Opening::start(self, info.run);
+        let opened = self.open_run(info).await;
+        opening.opened = opened.is_ok();
         opened
     }
 
