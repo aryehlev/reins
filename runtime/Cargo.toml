@@ -65,6 +65,8 @@ rustix = { version = "1", features = ["process"] }
 [dev-dependencies]
 # State directories and scratch files of the tests.
 tempfile = "3.10"
+# Tests of pauses that take minutes run with the time of tokio stopped.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

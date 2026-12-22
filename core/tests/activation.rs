@@ -150,6 +150,8 @@ struct View {
     inner: MemoryStore,
     down: AtomicBool,
     creation: Mutex<Option<Creation>>,
+    /// Creations of these runs wait here, before the store has them.
+    creates: Gates,
     /// Commits of these runs wait here, holding the lock of the run in their engine.
     commits: Gates,
 }
@@ -160,6 +162,7 @@ impl View {
             inner: harness.store.clone(),
             down: AtomicBool::new(false),
             creation: Mutex::default(),
+            creates: Gates::default(),
             commits: Gates::default(),
         })
     }
@@ -180,6 +183,7 @@ impl View {
 impl Store for View {
     async fn create(&self, commit: Commit) -> Result<u64, StoreError> {
         self.up()?;
+        self.creates.pass(&commit.run).await;
         let lost = || StoreError::Unavailable("the answer was lost".into());
         let creation = self.creation.lock().unwrap().take();
         match creation {
@@ -732,6 +736,70 @@ async fn a_start_with_an_unknown_outcome_keeps_the_workspace() {
     starting.await.unwrap().unwrap_err();
     view.set_down(false);
     assert_eq!(workspaces.log().last().unwrap(), "open lost, claimed");
+    workers.closed().await;
+    harness.check.assert_clean();
+}
+
+/// The host stops waiting while the workers or the workspace of its run are being opened: what is
+/// open is given back, no run is created, and the same start succeeds afterwards.
+#[tokio::test]
+async fn a_start_nobody_waits_for_gives_back_what_it_opened() {
+    for held in ["workers", "workspace"] {
+        let harness = Harness::new();
+        let workspaces = Shared::over(&harness);
+        let workers = Workers::default();
+        let gates = match held {
+            "workers" => &workers.opens,
+            _ => &workspaces.opens,
+        };
+        let gate = gates.at("r");
+        let engine = patching(&harness, &workspaces, &workers).build().unwrap();
+        let engine = Arc::new(engine);
+        let starting = tokio::spawn({
+            let engine = engine.clone();
+            async move { start_patching(&engine, "r").await }
+        });
+        gate.reached().await;
+        starting.abort();
+        assert!(starting.await.unwrap_err().is_cancelled());
+        workers.closed().await;
+        assert!(harness.store.runs().await.unwrap().is_empty(), "{held}");
+        gate.open();
+        let run = start_patching(&engine, "r").await.unwrap();
+        assert_eq!(ended(&engine, &run).await.status, RunStatus::Completed);
+        assert_eq!(workspaces.log().last().unwrap(), "open r, claimed");
+        harness.check.assert_clean();
+    }
+}
+
+/// The host stops waiting while its run is being created: nobody could tell whether it exists, so
+/// it does, and it goes on like any other.
+#[tokio::test]
+async fn a_start_nobody_waits_for_finishes_the_creation_it_began() {
+    let harness = Harness::new();
+    let workspaces = Shared::over(&harness);
+    let workers = Workers::default();
+    let view = View::of(&harness);
+    let gate = view.creates.at("r");
+    let engine = patching(&harness, &workspaces, &workers)
+        .store(view.clone())
+        .build();
+    let engine = Arc::new(engine.unwrap());
+    let starting = tokio::spawn({
+        let engine = engine.clone();
+        async move { start_patching(&engine, "r").await }
+    });
+    gate.reached().await;
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+    gate.open();
+    let run = run_id("r");
+    until("the run is created", async || {
+        harness.store.head(&run).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(ended(&engine, &run).await.status, RunStatus::Completed);
+    assert_eq!(workspaces.log(), ["open r, claimed"]);
     workers.closed().await;
     harness.check.assert_clean();
 }
@@ -1405,8 +1473,118 @@ async fn a_resume_nobody_waits_for_gives_the_run_back() {
     }
 }
 
+/// Why a run was not recovered is known to whoever asked, and one that failed for a passing reason
+/// can be tried again.
+#[tokio::test]
+async fn a_recovery_says_why_a_run_is_not_active() {
+    let harness = Harness::new();
+    let thinker = Thinker::default();
+    let first = family(&harness, &thinker).build().unwrap();
+    for run in ["locked", "broken", "fine"] {
+        let gate = thinker.gates.at(run);
+        start_family(&first, run, "thinker", 1).await;
+        gate.reached().await;
+    }
+    shut_down(&first).await;
+
+    let workspaces = Shared::over(&harness);
+    workspaces.fail("locked", passing("the workspace is locked"));
+    workspaces.fail("broken", ErrorObject::new(ErrorCode::Internal, "no root"));
+    let engine = family(&harness, &Thinker::default())
+        .workspaces(Arc::new(workspaces))
+        .build()
+        .unwrap();
+    let outcomes: HashMap<String, _> = engine
+        .recover_each()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(run, outcome)| (run.to_string(), outcome))
+        .collect();
+    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+    assert!(matches!(outcomes["fine"], Ok(true)), "{outcomes:?}");
+    for (run, retryable) in [("locked", true), ("broken", false)] {
+        let error = outcomes[run].as_ref().unwrap_err();
+        assert_eq!(error.object().is_retryable(), retryable, "{run}: {error}");
+        assert_eq!(lease(&harness, &run_id(run)).await, None, "{run}");
+    }
+    let locked = engine.resume(&run_id("locked")).await.unwrap().run;
+    assert_eq!(ended(&engine, &locked).await.status, RunStatus::Completed);
+    harness.check.assert_clean();
+}
+
 // ---------------------------------------------------------------------------------------------
 // What a shutdown finds
+
+/// A run that was being started: the host is told, everything that was open is given back, and no
+/// run is created.
+#[tokio::test]
+async fn a_shutdown_gives_up_the_start_it_meets() {
+    for held in ["workers", "workspace"] {
+        let harness = Harness::new();
+        let workspaces = Shared::over(&harness);
+        let workers = Workers::default();
+        let gates = match held {
+            "workers" => &workers.opens,
+            _ => &workspaces.opens,
+        };
+        let gate = gates.at("r");
+        let engine = patching(&harness, &workspaces, &workers).build().unwrap();
+        let engine = Arc::new(engine);
+        let starting = tokio::spawn({
+            let engine = engine.clone();
+            async move { start_patching(&engine, "r").await }
+        });
+        gate.reached().await;
+        shut_down(&engine).await;
+        let error = starting.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("shut down"), "{held}: {error}");
+        workers.closed().await;
+        gate.open();
+        assert!(harness.store.runs().await.unwrap().is_empty(), "{held}");
+        harness.check.assert_clean();
+    }
+}
+
+/// A run that was being created: `shutdown` waits until the store has answered. The run is left
+/// in the store without a lease, the host is told so, and another engine resumes it at once.
+#[tokio::test]
+async fn a_shutdown_leaves_the_run_that_was_being_created_to_be_resumed() {
+    let harness = Harness::new();
+    let workspaces = Shared::over(&harness);
+    let workers = Workers::default();
+    let view = View::of(&harness);
+    let gate = view.creates.at("r");
+    let engine = patching(&harness, &workspaces, &workers)
+        .store(view.clone())
+        .build();
+    let engine = Arc::new(engine.unwrap());
+    let starting = tokio::spawn({
+        let engine = engine.clone();
+        async move { start_patching(&engine, "r").await }
+    });
+    gate.reached().await;
+    let stopping = tokio::spawn({
+        let engine = engine.clone();
+        async move { shut_down(&engine).await }
+    });
+    tokio::time::sleep(MOMENT).await;
+    assert!(!stopping.is_finished(), "the run may be created any time");
+    gate.open();
+    stopping.await.unwrap();
+    let run = run_id("r");
+    assert_eq!(lease(&harness, &run).await, None);
+    let error = starting.await.unwrap().unwrap_err();
+    assert_eq!(code(&error), "internal", "{error}");
+    assert!(error.to_string().contains("left to be resumed"), "{error}");
+    workers.closed().await;
+    let other = patching(&harness, &workspaces, &Workers::default())
+        .build()
+        .unwrap();
+    other.resume(&run).await.unwrap();
+    assert_eq!(ended(&other, &run).await.status, RunStatus::Completed);
+    harness.check.assert_clean();
+}
 
 /// A child that was being activated: its lease is given up and its extensions are closed, whatever
 /// it waited for.
@@ -1471,6 +1649,81 @@ async fn a_shutdown_gives_up_the_run_a_host_resumes() {
     let error = resuming.await.unwrap().unwrap_err();
     assert!(error.to_string().contains("shut down"), "{error}");
     workers.closed().await;
+    harness.check.assert_clean();
+}
+
+/// A store that does not answer does not keep the engine from shutting down: the start that waits
+/// for it is dropped there, so nothing of the engine creates the run afterwards.
+#[tokio::test]
+async fn a_shutdown_drops_the_start_that_waits_for_the_store() {
+    let harness = Harness::new();
+    let workspaces = Shared::over(&harness);
+    let workers = Workers::default();
+    let view = View::of(&harness);
+    let gate = view.creates.at("r");
+    let engine = patching(&harness, &workspaces, &workers)
+        .store(view.clone())
+        .build();
+    let engine = Arc::new(engine.unwrap());
+    let starting = tokio::spawn({
+        let engine = engine.clone();
+        async move { start_patching(&engine, "r").await }
+    });
+    gate.reached().await;
+    shut_down(&engine).await;
+    let given_up = tokio::time::timeout(Duration::from_secs(20), starting).await;
+    let error = given_up
+        .expect("the start is dropped")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("shut down"), "{error}");
+    gate.open();
+    tokio::time::sleep(MOMENT).await;
+    assert!(harness.store.runs().await.unwrap().is_empty());
+    harness.check.assert_clean();
+}
+
+/// A host that awaits `shutdown` while it has an operation at work that it does not poll meanwhile
+/// (the other branch of a `select!`, say): the shutdown does not wait for it for ever, whether it
+/// opens a run or holds one that is active.
+#[tokio::test]
+async fn a_shutdown_does_not_wait_for_an_operation_nobody_polls() {
+    let harness = Harness::new();
+    let view = View::of(&harness);
+    let workspaces = Shared::over(&harness);
+    let gate = workspaces.opens.at("r");
+    let commits = view.commits.at("asked");
+    let engine = family(&harness, &Thinker::default())
+        .store(view.clone())
+        .workspaces(Arc::new(workspaces.clone()))
+        .build();
+    let engine = engine.unwrap();
+    commits.let_one_pass();
+    let asked = start_family(&engine, "asked", "asker", 1).await;
+    until("the run asks", async || {
+        engine.result(&asked, None).await.unwrap().status == RunStatus::AwaitingInput
+    })
+    .await;
+    let request = engine.pending(&asked).await.unwrap()[0].id().clone();
+    let answer = ResolveResponse::Input(InputResponse::new(json!("yes")));
+    let mut resolving = std::pin::pin!(engine.resolve(&asked, &request, answer));
+    let workspace = Some(shout_workspace(&all_grants()));
+    let params = start_params("r", json!({}), workspace, family_config("thinker", 1));
+    let mut starting = std::pin::pin!(engine.start(params));
+    tokio::select! {
+        biased;
+        _ = &mut resolving => panic!("its commit is held"),
+        _ = &mut starting => panic!("its workspace is held"),
+        _ = async { tokio::join!(commits.reached_by(2), gate.reached()) } => {}
+    }
+    shut_down(&engine).await;
+    // Polled again, both see that the engine has shut down.
+    commits.open();
+    gate.open();
+    let error = starting.await.unwrap_err();
+    assert!(error.to_string().contains("shut down"), "{error}");
+    assert_eq!(harness.store.runs().await.unwrap(), [asked.clone()]);
+    let _ = resolving.await;
     harness.check.assert_clean();
 }
 

@@ -1222,10 +1222,11 @@ impl Extensions for Resolver {
             if runs.get(run.as_str()).is_some_and(VecDeque::is_empty) {
                 runs.remove(run.as_str());
             }
+            // Listed as closing before it is out of the other list: `stop_all` finds it in one.
+            self.closing().extend(opened.clone());
             opened
         };
         if let Some(opened) = opened {
-            self.closing().push(opened.clone());
             opened.finish().await;
             self.closing()
                 .retain(|closing| !Arc::ptr_eq(closing, &opened));

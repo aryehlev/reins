@@ -1006,8 +1006,10 @@ its environment: it holds only what the requests carry.
   at once, without waiting for its lease. Where the owner's state cannot be known (another store, or the owner
   locks gone), the lease is honoured until it expires: with `recover`, the runtime notes each run held elsewhere at
   startup, waits until its lease lapses (plus the engine's watch interval), reads the run again and recovers it
-  once, unless the owner renewed its lease meanwhile or another process took the run. The work is bounded by the
-  runs active at startup, one retry each, in one task that ends with the process.
+  once, unless the owner renewed its lease meanwhile or another process took the run. A run that fails for a
+  passing reason (a retryable error: its workspace is locked by a process that hangs, say) is tried again with
+  growing pauses, for ten minutes; one that fails for good stays in the store as it is, and the log says why. The
+  work is bounded by the runs active at startup, in one task that ends with the process.
 * **Run directories.** The directory of a run's workspace copies (`<state_dir>/workspaces/runs/<run>`, made before
   its workers start where the sandbox works, so that a sandboxed worker can write there) does not outlive a start that failed: when opening
   the run fails after it was made (a worker whose `hello` fails or changes in the sandbox, an MCP server that does

@@ -924,7 +924,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     therefore fail the child, or put the original files back over its first changes. A child that was never driven
     is now read without opening its workspace
     (`children.rs::nobody_but_its_driver_opens_the_workspace_of_a_waiting_child`), and an opening that puts content
-    in place holds a lock, in one process and between several
+    in place holds a lock, in one process and between several that share the state directory
     (`across_runs.rs::opens_of_one_workspace_at_once_share_its_content`).
   - `reins-core`: a `start` repeated while the first was still at work opened the same extensions and workspace
     again; it now waits and is told `run_exists`
@@ -977,6 +977,73 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   - The script controllers of every language quoted names in messages as Rust's `Debug` does, which depends on the
     toolchain's Unicode version. One rule now holds in all four: printable ASCII as it is, except that `"` and `\`
     get a backslash; NUL, tab, carriage return and line feed as `\0`, `\t`, `\r`, `\n`; everything else as `\u{…}`.
+- Found by a review of how runs start, recover and stop, each with a test that fails without the fix. In the engine
+  (`reins-core`, `core/tests/activation.rs`):
+  - Two engines asked to start the same run could both open its workspace, and the second deleted the first one's
+    copy. `start` now claims the run's identifier right before it opens the workspace
+    (`WorkspaceProvider::claim`), asks the store again under the claim, and holds it until the run is stored
+    (`a_start_that_was_overtaken_leaves_the_run_its_workspace`, `a_start_waits_for_the_one_in_another_engine`).
+  - A `start` that failed after it had opened the workspace left it behind for good. It is now released, unless
+    the run may have been stored; and a workspace that cannot be opened for a passing reason is a retryable error
+    instead of `validation_failed` (`a_failed_start_releases_the_workspace_it_opened`,
+    `a_start_with_an_unknown_outcome_keeps_the_workspace`, `a_start_that_may_succeed_later_says_so`).
+  - A `start`, `resume` or `recover_all` that the host stopped waiting for left the workers and the workspace open,
+    or the lease held. What was opened is now given back; a run whose creation had begun is created and goes on
+    (`a_start_nobody_waits_for_gives_back_what_it_opened`, `a_start_nobody_waits_for_finishes_the_creation_it_began`,
+    `a_resume_nobody_waits_for_gives_the_run_back`).
+  - One run at a time was made active, so one that was slow to open held up every other recovery and every child.
+    Children are now opened each on their own, and up to eight runs are recovered at a time
+    (`a_child_that_is_slow_to_open_holds_up_nobody`, `a_run_that_is_slow_to_open_holds_up_no_other_recovery`). A
+    child that could not be opened for a passing reason was failed; it is now tried again
+    (`a_child_that_cannot_be_opened_for_a_moment_is_tried_again`).
+  - The lease of a run was not renewed while its workers and workspaces were opened, so another engine could take
+    the run over meanwhile and both would drive it. It is now renewed, and confirmed before the run is driven or
+    failed and before a tool call forks a workspace (`the_lease_is_renewed_while_the_run_is_opened`,
+    `a_child_lost_while_it_was_opened_is_left_to_its_new_owner`, `an_engine_that_lost_its_run_makes_no_fork`).
+  - A run recovered right after the store had failed could execute a tool that is not idempotent twice, because the
+    interrupted call was still ending when the tool was asked about it. The recovery now waits for the call, for at
+    most two seconds, after which its outcome is unknown (`a_call_that_is_still_ending_is_not_repeated`,
+    `a_call_that_does_not_end_has_an_unknown_outcome`).
+  - `shutdown` kept the leases and the workers of runs that were being recovered or waited to be, and gave up the
+    lease of a run whose tool call was still ending. It now waits for the call and leaves the lease to run out when
+    the call goes on (`a_shutdown_gives_up_the_child_it_was_activating`, `a_shutdown_gives_up_the_run_a_host_resumes`,
+    `a_shutdown_keeps_the_lease_of_a_call_that_does_not_end`). A `start` it meets is given up and leaves no run
+    (`a_shutdown_gives_up_the_start_it_meets`). It no longer waits without end for a store that does not answer, nor
+    for an operation that nobody polls (`a_shutdown_drops_the_start_that_waits_for_the_store`,
+    `a_shutdown_does_not_wait_for_an_operation_nobody_polls`).
+  - A signal to a child run that was being admitted at that moment could be recorded after the child's first
+    decision request had been sent without it (`a_signal_to_a_child_being_admitted_precedes_its_activation`), and a
+    run that was given up, recovered, and given up again at once could be left with nobody recovering it.
+- The same review, in directory workspaces (`reins-tools`, `adapters/tools/tests/opening.rs`, `commands.rs`):
+  - Two processes that share a state directory no longer start the same run twice: `DirWorkspaces` implements
+    `WorkspaceProvider::claim` with a lock file per run (`<state>/claims/<run>`), for its fallback provider too.
+  - An open that waits for another process ended only after ten minutes and kept a thread busy. It now ends after
+    about 5 s with a retryable error and occupies no thread.
+  - A copy that was given up let go of its lock while git was still writing. The lock is now held until git has
+    ended, and what was placed is removed. A command whose caller goes away ends with everything it started, as at
+    its deadline.
+  - An open that fails removes what it placed, and a start whose workspace cannot be opened leaves no directory of
+    the run behind.
+  - Runs whose identifiers differ only in the case of their letters shared a directory on Windows and macOS. Capital
+    letters are now encoded in directory names (`Fix-1` is `%46ix-1`), and a directory that holds another run's
+    workspace is never cleared, reused or reopened. State directories written by earlier builds are not read.
+  - Windows: a workspace that a process has open already takes over the file modes another process stored when it is
+    opened again.
+- The same review, in `reins-runtime` (`runtime/tests/shutdown.rs`):
+  - Over HTTP, an operation whose client had left was unknown to the shutdown: one that hung kept the runtime from
+    stopping, and one that went on could create a run after `serve_http_until` had returned. Operations now get what
+    is left of the 5 s that connections have, and are then ended. Until they end they count against
+    `http.limits.requests_in_flight`, which clients that disconnect could exceed before.
+  - A worker process that had not answered `hello` yet was left running when the `start`, or the call it was
+    restarted for, was dropped. It now ends with it.
+  - The watch over leases, the leasing of a request, a worker's `put_artifact` and the startup recovery could go on
+    after the runtime had stopped, and the retention sweeper after the endpoint could not listen; dropping the
+    future of `serve` left tasks and workers behind, and the output to a host that does not read stayed open. All of
+    them now end with the runtime.
+  - The startup recovery (`recover`) gave a run up when it failed for a passing reason, a workspace locked by a
+    process that hangs, say, and did not say so. It now logs why a run was not recovered (`--log`) and tries again,
+    with growing pauses, for ten minutes (`runtime/src/recovery.rs`). `Engine::recover_each` tells an embedding the
+    same.
 - 1.4 phase 4, found by its review and end-to-end tests (each with a test that fails without the fix):
   `reins-runtime` served a process worker's `artifact` and `put_artifact` requests without a bound, so a worker that
   did not read its replies could make the runtime hold any number of them; at most 16 are now served or answered at

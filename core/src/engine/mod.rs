@@ -616,6 +616,7 @@ impl EngineBuilder {
             hubs: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
             closed: CancelToken::new(),
+            abandoned: CancelToken::new(),
             retrying: Mutex::default(),
             activating: Mutex::new(HashSet::new()),
         };
@@ -663,8 +664,8 @@ pub(crate) struct Inner {
     turns: turns::Turns,
     /// The tool calls in flight, also those that were told to stop.
     pub(crate) calls: Arc<calls::Calls>,
-    /// Held for reading by whoever takes the lease of a run that is not in `runs`, until the run
-    /// is listed there or the lease is given up. [`Engine::shutdown`] takes it for writing.
+    /// Held for reading by whoever starts a run or takes the lease of one that is not in `runs`,
+    /// until the run is listed there or was given back. [`Engine::shutdown`] takes it for writing.
     opening: tokio::sync::RwLock<()>,
     hubs: Mutex<HashMap<RunId, Arc<Hub>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -673,6 +674,9 @@ pub(crate) struct Inner {
     /// extends a lease; no task is spawned once it is cancelled, and an activation in progress
     /// stops waiting for what it opens.
     closed: CancelToken,
+    /// Cancelled when the starts and activations that [`Engine::shutdown`] waits for do not end:
+    /// each is dropped at the step it is at.
+    abandoned: CancelToken,
     /// Runs this engine gave up after the store was unavailable and tries to recover. `true` for
     /// one that was given up since the task that recovers it last looked.
     retrying: Mutex<HashMap<RunId, bool>>,
@@ -737,36 +741,40 @@ enum Begun {
     Active,
 }
 
-/// A run that is being made active, on the task of whoever asked for it: a resolver may tell by a
-/// value local to that task where the request came from. When that task gives up waiting, the rest
-/// is done on a task of its own with `stop` set: it opens nothing more, and gives back the lease
-/// and the extensions of a run it has halfway.
-struct Activating {
-    made: Option<BoxFuture<Result<Option<Arc<ActiveRun>>>>>,
+/// A run that is being started or made active, on the task of whoever asked for it: a resolver may
+/// tell by a value local to that task where the request came from. When that task gives up waiting,
+/// the rest is done on a task of its own with `stop` set: it opens nothing more, and gives back
+/// what it has of the run (its extensions, and its workspace or its lease). A run whose creation
+/// had begun is created, and goes on like any other.
+struct Activating<T: Send + 'static> {
+    made: Option<BoxFuture<Result<T>>>,
     stop: CancelToken,
 }
 
-impl Future for Activating {
-    type Output = Result<Option<Arc<ActiveRun>>>;
+impl<T: Send + 'static> Future for Activating<T> {
+    type Output = Result<T>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let Some(made) = &mut self.made else {
+        // Put back only when it is not done: one that panicked must not be polled again.
+        let Some(mut made) = self.made.take() else {
             return Poll::Pending;
         };
-        let outcome = std::task::ready!(made.as_mut().poll(context));
-        self.made = None;
-        Poll::Ready(outcome)
+        let outcome = made.as_mut().poll(context);
+        if outcome.is_pending() {
+            self.made = Some(made);
+        }
+        outcome
     }
 }
 
-impl Drop for Activating {
+impl<T: Send + 'static> Drop for Activating<T> {
     fn drop(&mut self) {
         let Some(made) = self.made.take() else {
             return;
         };
         self.stop.cancel();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(made);
+            runtime.spawn(async move { drop(made.await) });
         }
     }
 }
@@ -1110,6 +1118,10 @@ impl Engine {
     }
 
     /// `start` (section 8.3): validate the configuration, create the run durably and return.
+    ///
+    /// When the returned future is dropped, what was opened for the run is given back and the run
+    /// is not created; unless its creation had begun, in which case it is active as if somebody
+    /// had waited for it.
     pub async fn start(&self, params: StartParams) -> Result<RunSnapshot> {
         self.start_marked(params, Vec::new()).await
     }
@@ -1314,14 +1326,25 @@ impl Engine {
     /// it is, for a later `resume` or `recover_all`, and so do those that are still opening when
     /// the returned future is dropped.
     pub async fn recover_all(&self) -> Result<Vec<RunId>> {
+        let runs = self.recover_each().await?.into_iter();
+        Ok(runs
+            .filter_map(|(run, recovered)| matches!(recovered, Ok(true)).then_some(run))
+            .collect())
+    }
+
+    /// [`recover_all`](Self::recover_all), which says what became of every run the store reports
+    /// as active: whether it is active here now (one that ended meanwhile, and a child its parent
+    /// has not admitted, is not), or why it cannot be recovered. One that failed with a retryable
+    /// error can be tried again with [`resume`](Self::resume).
+    pub async fn recover_each(&self) -> Result<Vec<(RunId, Result<bool>)>> {
         let runs =
             self.inner.store.active_runs().await.map_err(|error| {
                 Error::from(errors::internal(format!("the store failed: {error}")))
             })?;
-        let mut resumed = vec![false; runs.len()];
+        let mut outcomes: Vec<_> = runs.iter().map(|_| Ok(false)).collect();
         let mut waiting = runs.iter().cloned().enumerate();
         // On this task, as any host operation (see `Activating`).
-        let mut recoveries: Vec<BoxFuture<(usize, bool)>> = Vec::new();
+        let mut recoveries: Vec<BoxFuture<(usize, Result<bool>)>> = Vec::new();
         std::future::poll_fn(|context| loop {
             while recoveries.len() < RECOVER_AT_ONCE {
                 let Some((index, run)) = waiting.next() else {
@@ -1330,13 +1353,13 @@ impl Engine {
                 let inner = self.inner.clone();
                 recoveries.push(Box::pin(async move {
                     let recovered = inner.active_or_recover(&run).await;
-                    (index, matches!(recovered, Ok(Some(_))))
+                    (index, recovered.map(|active| active.is_some()))
                 }));
             }
             let started = recoveries.len();
             recoveries.retain_mut(|recovery| match recovery.as_mut().poll(context) {
                 Poll::Ready((index, recovered)) => {
-                    resumed[index] = recovered;
+                    outcomes[index] = recovered;
                     false
                 }
                 Poll::Pending => true,
@@ -1349,10 +1372,7 @@ impl Engine {
             }
         })
         .await;
-        let resumed = runs.into_iter().zip(resumed);
-        Ok(resumed
-            .filter_map(|(run, resumed)| resumed.then_some(run))
-            .collect())
+        Ok(runs.into_iter().zip(outcomes).collect())
     }
 
     /// Stop every task of the engine and give up the leases of its runs, as a clean process exit
@@ -1361,29 +1381,49 @@ impl Engine {
     /// Takes `&self`, so that an engine shared behind an `Arc` (an [`Agent`](crate::Agent), its
     /// `Run` handles) can be shut down while other references are alive. Afterwards the engine
     /// starts, resumes and changes no run: such calls fail with `internal` ("the engine has shut
-    /// down") instead of taking a lease again; a recovery in progress stops waiting for what it
-    /// opens and fails the same way, and so does a `start` in progress, once it has created its
-    /// run and left it in the store without a lease for another engine to resume. Reads of the
-    /// store (`events`, `result`, ...) still work. A second call does nothing more.
+    /// down") instead of taking a lease again; a start or a recovery in progress stops waiting
+    /// for what it opens, gives back what it has, and fails the same way. A run whose creation had
+    /// begun is left in the store without a lease for another engine to resume, and its `start`
+    /// says so. Reads of the store (`events`, `result`, ...) still work. A second call does
+    /// nothing more.
     ///
     /// Tool calls in flight are told to stop, and a run's lease is given up once its calls have
     /// ended, for which `shutdown` waits a moment. The lease of a run whose call goes on all the
-    /// same is left to run out, so that no other engine executes the call again meanwhile.
+    /// same is left to run out, so that no other engine executes the call again meanwhile. So is
+    /// that of a run an operation is at work on which does not end within a few seconds, because
+    /// the store does not answer or because nobody polls it: a `start` like that may have created
+    /// its run.
     pub async fn shutdown(&self) {
         self.inner.closed.cancel();
         for task in lock(&self.inner.tasks).drain(..) {
             task.abort();
         }
-        // The activations in progress give their runs up, or have listed them as active.
-        drop(self.inner.opening.write().await);
-        // A `start` in progress makes its run active and then checks `closed`: either the run is
-        // listed here, or that check sees the engine closed and gives the run up itself.
+        // The starts and activations in progress give their runs up, or have listed them as
+        // active. One that waits for a store that does not answer is dropped where it is, and one
+        // that nobody polls (the caller has it, and awaits this instead) is not waited for: it
+        // sees the engine closed if it is ever polled again.
+        let opening = || self.inner.opening.write();
+        if tokio::time::timeout_at(calls::deadline(), opening())
+            .await
+            .is_err()
+        {
+            self.inner.abandoned.cancel();
+            let grace = Duration::from_millis(driver::STOP_GRACE_MS);
+            let _ = tokio::time::timeout(grace, opening()).await;
+        }
+        let deadline = calls::deadline();
         let runs: Vec<Arc<ActiveRun>> = lock(&self.inner.runs).values().cloned().collect();
         let mut leased = Vec::new();
         for run in runs {
             // Under the run's lock: a lease renewal or commit that was in the middle of a poll
             // when its task was aborted finishes first, and none follows (`closed`).
-            let mut cell = run.cell.lock().await;
+            let Ok(mut cell) = tokio::time::timeout_at(deadline, run.cell.lock()).await else {
+                // Whoever has it waits for the store, or is not polled either: no step of the
+                // run follows, and its lease is left to run out.
+                run.cancel.cancel();
+                self.inner.forget(&run);
+                continue;
+            };
             if cell.alive {
                 self.inner.evict(&run, &mut cell);
                 leased.push(run.id.clone());
@@ -2500,6 +2540,26 @@ impl Inner {
         if self.closed.is_cancelled() {
             return Err(shut_down().into());
         }
+        let stop = self.closed.child();
+        let (inner, stopped) = (self.clone(), stop.clone());
+        let made = async move {
+            let started = inner.start_unless(params, marks, &stopped);
+            unless(&inner.abandoned, started).await?
+        };
+        Activating {
+            made: Some(Box::pin(made)),
+            stop,
+        }
+        .await
+    }
+
+    /// [`start`](Self::start), which opens nothing more and creates no run once `stop` is set.
+    async fn start_unless(
+        self: &Arc<Self>,
+        params: StartParams,
+        marks: Vec<ArtifactRecord>,
+        stop: &CancelToken,
+    ) -> Result<RunSnapshot> {
         let StartParams { task, config, run } = params;
         // Free-form values nest at most 100 levels where they enter (section 12, rule 8).
         if let Some(error) = bounds::start_too_deep(&task, &config) {
@@ -2514,7 +2574,7 @@ impl Inner {
         // is active: another `start` with the same ID waits, then finds the run.
         let chosen = run.is_none();
         let mut run = run.unwrap_or_else(|| self.ids.run());
-        let mut turn = self.turns.take(&run).await;
+        let mut turn = unless(stop, self.turns.take(&run)).await?;
         let mut draws = 1;
         while self
             .store
@@ -2528,8 +2588,14 @@ impl Inner {
             }
             run = self.ids.run();
             drop(turn);
-            turn = self.turns.take(&run).await;
+            turn = unless(stop, self.turns.take(&run)).await?;
             draws += 1;
+        }
+        // `shutdown` waits for `opening` after it closes the engine: it finds the run listed as
+        // active, or everything given back.
+        let opening = self.opening.read().await;
+        if self.closed.is_cancelled() {
+            return Err(shut_down().into());
         }
 
         // The extensions: everything the configuration refers to must exist before the run is
@@ -2542,12 +2608,16 @@ impl Inner {
             recovering: false,
             parent: None,
         };
-        self.extensions.open(info).await.map_err(Error::from)?;
-        let resolved = match self.resolve_extensions(info).await {
+        // An `open` that is dropped opened nothing.
+        unless(stop, self.extensions.open(info))
+            .await?
+            .map_err(Error::from)?;
+        let resolved = unless(stop, self.resolve_extensions(info)).await;
+        let resolved = match resolved.and_then(|resolved| resolved.map_err(Error::from)) {
             Ok(resolved) => resolved,
             Err(error) => {
                 self.close_failed(&run);
-                return Err(error.into());
+                return Err(error);
             }
         };
         let mut begun = Begun::Extensions;
@@ -2559,6 +2629,7 @@ impl Inner {
                 controller_name,
                 resolved,
                 marks,
+                stop,
                 &mut begun,
             )
             .await;
@@ -2571,6 +2642,7 @@ impl Inner {
             }
         }
         drop(begun);
+        drop(opening);
         drop(turn);
         created
     }
@@ -2586,7 +2658,7 @@ impl Inner {
     }
 
     /// The second half of `start`: open the default workspace, negotiate, create the run with
-    /// its marks. `begun` follows how far it came.
+    /// its marks, unless `stop` is set before that. `begun` follows how far it came.
     #[allow(clippy::too_many_arguments)]
     async fn create(
         self: &Arc<Self>,
@@ -2596,6 +2668,7 @@ impl Inner {
         controller_name: Name,
         (controller, ext): (Arc<dyn Controller>, RunExtensions),
         marks: Vec<ArtifactRecord>,
+        stop: &CancelToken,
         begun: &mut Begun,
     ) -> Result<RunSnapshot> {
         // Negotiation: what the engine offers (`children` unless its settings turn child runs
@@ -2623,34 +2696,31 @@ impl Inner {
                 // processes from it. The store is asked again under the claim: what the provider
                 // finds in the run's workspaces then belongs to no run. Taken only now, so that
                 // extensions that are slow to open hold up no other process.
-                let claim = self.workspaces.claim(&run).await.map_err(Error::from)?;
+                let claim = unless(stop, self.workspaces.claim(&run)).await?;
+                let claim = claim.map_err(Error::from)?;
                 let head = self.store.head(&run).await;
                 if head.map_err(|error| error.to_error(&run))?.is_some() {
                     return Err(run_exists(&run).into());
                 }
                 let id: WorkspaceId = crate::ids::scoped(crate::ids::ScopedKind::Workspace, 1);
                 let request = OpenWorkspace::new(run.clone(), id.clone(), spec.clone());
-                let opened =
-                    self.workspaces
-                        .open(request)
-                        .await
-                        .map_err(|error| match error.code {
-                            // The kind of workspace is not available here (section 8.3): a
-                            // provider that does not say why gets `data.reason` `workspace`
-                            // (revision 1.4).
-                            ErrorCode::IsolationUnavailable => {
-                                Error::from(workspace_unavailable_reason(error))
-                            }
-                            // Nothing is wrong with the configuration: the same request may
-                            // succeed later.
-                            _ if error.is_retryable() => Error::from(error),
-                            _ => Error::from(errors::validation_failed(
-                                "config",
-                                format!("the workspace cannot be opened: {}", error.message),
-                            )),
-                        })?;
+                let opened = unless(stop, self.workspaces.open(request)).await?;
+                let opened = opened.map_err(|error| match error.code {
+                    // The kind of workspace is not available here (section 8.3): a provider that
+                    // does not say why gets `data.reason` `workspace` (revision 1.4).
+                    ErrorCode::IsolationUnavailable => {
+                        Error::from(workspace_unavailable_reason(error))
+                    }
+                    // Nothing is wrong with the configuration: the same request may succeed later.
+                    _ if error.is_retryable() => Error::from(error),
+                    _ => Error::from(errors::validation_failed(
+                        "config",
+                        format!("the workspace cannot be opened: {}", error.message),
+                    )),
+                })?;
                 *begun = Begun::Workspace(claim);
-                let base_revision = opened.revision().await.map_err(Error::from)?;
+                let base_revision = unless(stop, opened.revision()).await?;
+                let base_revision = base_revision.map_err(Error::from)?;
                 workspaces.insert(id.clone(), opened);
                 let mut record = WorkspaceRecord::new(id, base_revision);
                 record.spec = Some(spec.clone());
@@ -2687,6 +2757,10 @@ impl Inner {
             },
             force: false,
         };
+        // From here on the run may be in the store, so nothing is given up half done any more.
+        if stop.is_cancelled() {
+            return Err(shut_down().into());
+        }
         let version = self
             .store
             .create(commit)
@@ -2716,9 +2790,8 @@ impl Inner {
         });
         lock(&self.runs).insert(run.clone(), active.clone());
         *begun = Begun::Active;
-        // Checked after the run is listed as active, and `shutdown` lists the active runs after
-        // it closes the engine: a `shutdown` meanwhile either gives this run up itself or is
-        // seen here. The run stays in the store, its lease given up, and the host is told.
+        // A `shutdown` meanwhile waits for this `start`. The run stays in the store, its lease
+        // given up, and the host is told.
         if self.closed.is_cancelled() {
             let mut cell = active.cell.lock().await;
             if cell.alive {
@@ -2765,7 +2838,10 @@ impl Inner {
         }
         let stop = self.closed.child();
         let (inner, run, stopped) = (self.clone(), run.clone(), stop.clone());
-        let made = async move { inner.make_active(&run, activation, &stopped).await };
+        let made = async move {
+            let active = inner.make_active(&run, activation, &stopped);
+            unless(&inner.abandoned, active).await?
+        };
         Activating {
             made: Some(Box::pin(made)),
             stop,

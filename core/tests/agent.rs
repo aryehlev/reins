@@ -272,35 +272,29 @@ async fn shutdown_releases_the_leases_while_run_handles_are_held() {
     assert_eq!(run.pending().await.unwrap().len(), 1);
 }
 
-/// Workspaces whose `open` waits until the test lets it go: a `start` held after its first
-/// checks and before its run is created.
+/// Workspaces whose `open` never ends: a `start` held after its first checks and before its run
+/// is created.
 struct Held {
-    inner: Arc<MemoryWorkspaces>,
     entered: Notify,
-    release: Notify,
 }
 
 #[async_trait]
 impl WorkspaceProvider for Held {
-    async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
+    async fn open(&self, _request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
         self.entered.notify_one();
-        self.release.notified().await;
-        self.inner.open(request).await
+        std::future::pending().await
     }
 }
 
-/// A `start` in progress when its agent shuts down creates the run but does not keep it: the
-/// host is told, the run is left in the store without a lease, and another agent resumes it at
-/// once.
+/// A `start` in progress when its agent shuts down does not hold it up: the host is told, and no
+/// run is left behind that the host does not know about.
 #[tokio::test]
-async fn a_start_in_progress_at_shutdown_leaves_its_run_to_be_resumed() {
+async fn a_start_in_progress_at_shutdown_is_given_up() {
     let store = MemoryStore::new();
     let workspaces = Arc::new(MemoryWorkspaces::new());
     let clock = Arc::new(ManualClock::at_example_time());
     let held = Arc::new(Held {
-        inner: workspaces.clone(),
         entered: Notify::new(),
-        release: Notify::new(),
     });
     let first = Agent::new(AgentConfig {
         workspaces: Some(held.clone() as Arc<dyn WorkspaceProvider>),
@@ -316,7 +310,6 @@ async fn a_start_in_progress_at_shutdown_leaves_its_run_to_be_resumed() {
     let (started, ()) = tokio::join!(first.start(task), async {
         held.entered.notified().await;
         first.shutdown().await;
-        held.release.notify_one();
     });
     let refused = started.unwrap_err();
     assert_eq!(code(&refused), "internal");
@@ -324,17 +317,7 @@ async fn a_start_in_progress_at_shutdown_leaves_its_run_to_be_resumed() {
         refused.object().message.contains("shut down"),
         "{refused:?}"
     );
-    let runs = store.active_runs().await.unwrap();
-    assert_eq!(runs.len(), 1, "the run was created");
-
-    let second = Agent::new(AgentConfig {
-        clock: Some(clock.clone()),
-        ..config(store.clone(), workspaces.clone())
-    })
-    .unwrap();
-    second.engine().resume(&runs[0]).await.unwrap();
-    let waiting = second.run(runs[0].clone()).result().await.unwrap();
-    assert_eq!(waiting.status, RunStatus::AwaitingApproval, "{waiting:?}");
+    assert!(store.runs().await.unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

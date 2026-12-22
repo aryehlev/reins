@@ -13,6 +13,7 @@ use reins_protocol::common::ArtifactKind;
 use serde_json::{json, Value};
 use support::http::*;
 use support::wire::run_id;
+use tokio::io::AsyncReadExt;
 
 /// A run with a remote controller that is waiting for its first decision, with nothing leased.
 async fn idle_run(server: &Server, run: &str) {
@@ -1131,16 +1132,24 @@ async fn requests_in_flight_and_connections_are_limited() {
     assert_eq!(waiting.await.unwrap().status, 200);
     assert_eq!(server.get("/v1/runs/r1/result").await.status, 200);
 
-    // Three idle connections take every place; a fourth is closed without an answer.
+    // Three idle connections take every place; a fourth is closed without an answer. The
+    // connection of the last request may still hold a place, and then one of the three is closed
+    // instead: only one that stays open counts.
     let mut idle = Vec::new();
-    for _ in 0..3 {
-        idle.push(
-            tokio::net::TcpStream::connect(server.address)
-                .await
-                .unwrap(),
-        );
+    for _ in 0..100 {
+        let mut connection = tokio::net::TcpStream::connect(server.address)
+            .await
+            .unwrap();
+        let closed = connection.read_u8();
+        let closed = tokio::time::timeout(Duration::from_millis(200), closed).await;
+        if closed.is_err() {
+            idle.push(connection);
+        }
+        if idle.len() == 3 {
+            break;
+        }
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(idle.len(), 3);
     let refused = send(
         server.address,
         "GET",
