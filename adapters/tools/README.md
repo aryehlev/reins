@@ -674,7 +674,8 @@ ignored by a plain `cargo test`; CI runs them. The Windows rules below are there
   one with a separator in the command's directory; a name without an extension is tried with `.exe`, then
   `.com`, never `PATHEXT`'s other extensions (`exec::resolve_windows`). A batch file (`.bat`, `.cmd`) is refused: it runs through `cmd.exe`, a shell, and
   the executor runs argument vectors; name `cmd.exe` and its arguments explicitly to run one. The inherited
-  baseline adds `SystemRoot`, `PATHEXT`, `TEMP`, `TMP` and `USERPROFILE` to the Unix one. The exit code is the
+  baseline adds `SystemRoot`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `SystemDrive` (rustc finds Microsoft's linker
+  through it) and `LOCALAPPDATA` (the build cache of Go) to the Unix one. The exit code is the
   full code; there are no signals. `sandbox` is never available (`Executor::available()` does not list it), so a
   tool that requires it fails with `isolation_unavailable`.
 * **Process trees** are held in kill-on-close job objects (crate `reins-sys`, safe code over `win32job`). With

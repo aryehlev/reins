@@ -76,14 +76,16 @@ pub use crate::launch::SANDBOX_ARGS;
 pub const BASELINE: [&str; 6] = UNIX_BASELINE;
 
 /// The variables inherited by default: the baseline of specification section 9, plus what
-/// Windows programs need to start at all (`SystemRoot`: without it Winsock fails in the child)
-/// and to find their temporary and profile directories.
+/// Windows programs need to start at all (`SystemRoot`: without it Winsock fails in the child),
+/// to find their temporary and profile directories, and what the toolchains of the built-in
+/// checks need: `SystemDrive` (without it rustc does not find Microsoft's linker) and
+/// `LOCALAPPDATA` (the build cache of Go).
 #[cfg(windows)]
-pub const BASELINE: [&str; 11] = WINDOWS_BASELINE;
+pub const BASELINE: [&str; 13] = WINDOWS_BASELINE;
 
 const UNIX_BASELINE: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];
 
-const WINDOWS_BASELINE: [&str; 11] = [
+const WINDOWS_BASELINE: [&str; 13] = [
     "PATH",
     "HOME",
     "LANG",
@@ -95,6 +97,8 @@ const WINDOWS_BASELINE: [&str; 11] = [
     "TEMP",
     "TMP",
     "USERPROFILE",
+    "SystemDrive",
+    "LOCALAPPDATA",
 ];
 
 /// The [`BASELINE`] of Windows (`windows`) or of every other platform, whatever this platform
@@ -1127,7 +1131,8 @@ mod tests {
     }
 
     /// WIN-TOOLS: the Windows baseline adds what Windows programs need to start (Winsock fails
-    /// without `SystemRoot`); the Unix baseline is unchanged.
+    /// without `SystemRoot`) and what the toolchains need (`tests/toolchains.rs` runs them); the
+    /// Unix baseline is unchanged.
     #[test]
     fn windows_baseline_has_systemroot() {
         let windows = baseline_for(true);
@@ -1137,6 +1142,8 @@ mod tests {
             "TEMP",
             "TMP",
             "USERPROFILE",
+            "SystemDrive",
+            "LOCALAPPDATA",
             "PATH",
         ] {
             assert!(windows.contains(&name), "{name}");
