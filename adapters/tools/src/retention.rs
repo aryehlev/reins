@@ -3,8 +3,8 @@
 //!
 //! * **Release.** A run's directory is renamed into `<state>/trash` (atomic, both directories
 //!   flushed), then removed. A removal a crash interrupted is finished by the next start of a
-//!   provider or the next collection, which empty the trash first. A run with an open still at
-//!   work is not released yet.
+//!   provider or the next collection, which empty the trash first. A run is not released
+//!   while an open of one of its workspaces holds its lock.
 //! * **Collection.** First, holding no lock, it reads every use marker of every run
 //!   (`<state>/runs/*/revisions/*.json`) once. A marker is named by its revision, and a revision
 //!   identifier is the digest of its content, so a marker of a given name always names the same

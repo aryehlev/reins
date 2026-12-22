@@ -1044,43 +1044,49 @@ async fn children_that_are_slow_to_fail_rest_like_any_and_let_others_pass() {
 }
 
 /// So has a child of another parent, whichever parent's tick comes first when the only place is
-/// free.
+/// free, and also when it failed once itself.
 #[tokio::test(start_paused = true)]
-async fn a_child_that_can_be_opened_goes_before_the_failing_ones_of_another_parent() {
-    for takes in [5_000, 5_050, 5_100, 5_200] {
-        for later in [10, 60, 110, 160, 210] {
-            let harness = Harness::new();
-            let workspaces = Shared {
-                failing: Duration::from_millis(takes),
-                ..Shared::over(&harness)
-            };
-            for run in ["p/0/a", "p/0/b"] {
-                for _ in 0..100 {
-                    workspaces.fail(run, passing("locked"));
-                }
+async fn a_child_that_can_be_opened_has_its_turn_among_the_failing_ones_of_another_parent() {
+    for (failures, takes, later) in [0, 1].into_iter().flat_map(|failures| {
+        [5_000, 5_050, 5_100, 5_200]
+            .into_iter()
+            .flat_map(move |takes| [10, 60, 110, 160, 210].map(|later| (failures, takes, later)))
+    }) {
+        let what = format!("{failures} failures, opens of {takes} ms, {later} ms later");
+        let harness = Harness::new();
+        let workspaces = Shared {
+            failing: Duration::from_millis(takes),
+            ..Shared::over(&harness)
+        };
+        for run in ["p/0/a", "p/0/b"] {
+            for _ in 0..100 {
+                workspaces.fail(run, passing("locked"));
             }
-            let child = |key: &str| json!({"key": key, "controller": "thinker", "input": 0});
-            let locked = json!([child("a"), child("b")]);
-            let engine = family(&harness, &Thinker::default())
-                .watch_ms(250)
-                .controller("locked", controller(parent(locked)))
-                .controller("other", controller(parent(json!([child("c")]))))
-                .workspaces(Arc::new(workspaces.clone()))
-                .children(ChildSettings::default().with_engine_active(1))
-                .build()
-                .unwrap();
-            start_family(&engine, "p", "locked", 3).await;
-            tokio::time::sleep(Duration::from_millis(1_000 + later)).await;
-            start_family(&engine, "q", "other", 3).await;
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let child = engine.result(&run_id("q/0/c"), None).await.unwrap();
-            assert_eq!(child.status, RunStatus::Completed, "{takes} {later}");
-            // Nothing is ahead of the failing ones any more: they are tried again.
-            let before = workspaces.log().len();
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            assert!(workspaces.log().len() > before + 3, "{takes} {later}");
-            shut_down(&engine).await;
         }
+        for _ in 0..failures {
+            workspaces.fail("q/0/c", passing("locked"));
+        }
+        let child = |key: &str| json!({"key": key, "controller": "thinker", "input": 0});
+        let locked = json!([child("a"), child("b")]);
+        let engine = family(&harness, &Thinker::default())
+            .watch_ms(250)
+            .controller("locked", controller(parent(locked)))
+            .controller("other", controller(parent(json!([child("c")]))))
+            .workspaces(Arc::new(workspaces.clone()))
+            .children(ChildSettings::default().with_engine_active(1))
+            .build()
+            .unwrap();
+        start_family(&engine, "p", "locked", 3).await;
+        tokio::time::sleep(Duration::from_millis(1_000 + later)).await;
+        start_family(&engine, "q", "other", 3).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let child = engine.result(&run_id("q/0/c"), None).await.unwrap();
+        assert_eq!(child.status, RunStatus::Completed, "{what}");
+        // Nothing is ahead of the failing ones any more: they are tried again.
+        let before = workspaces.log().len();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(workspaces.log().len() > before + 3, "{what}");
+        shut_down(&engine).await;
     }
 }
 
@@ -2338,8 +2344,6 @@ async fn a_cancel_that_meets_the_shutdown_ends_with_it() {
             async move { shut_down(&old).await }
         });
         tokio::time::sleep(MOMENT).await;
-        // It does not wait for the workspace.
-        assert_eq!(stopping.is_finished(), !active, "{run}");
         commits.open();
         if let Some(signalling) = signalling {
             let _ = signalling.await.unwrap();
@@ -2359,8 +2363,44 @@ async fn a_cancel_that_meets_the_shutdown_ends_with_it() {
     harness.check.assert_clean();
 }
 
-/// A shutdown that meets a cancel in its commit waits for it: dropped there, it would be said to
-/// have failed, and the run might be cancelled all the same.
+/// A shutdown that meets a cancel waits for it, in its commit and before, while it opens the
+/// workspace of the run: a user who cancels a run and leaves does not find it going on.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_waits_for_a_cancel_that_opens_the_workspace() {
+    let harness = Harness::new();
+    let thinker = Thinker::default();
+    let decision = thinker.gates.at("r");
+    let first = family(&harness, &thinker).build().unwrap();
+    let run = start_family(&first, "r", "thinker", 1).await;
+    decision.reached().await;
+    shut_down(&first).await;
+
+    let workspaces = Shared::over(&harness);
+    let engine = family(&harness, &thinker).workspaces(Arc::new(workspaces.clone()));
+    let engine = Arc::new(engine.build().unwrap());
+    let opens = workspaces.opens.at("r");
+    let cancelling = tokio::spawn({
+        let (engine, run) = (engine.clone(), run.clone());
+        async move { engine.cancel(&run, None).await }
+    });
+    opens.reached().await;
+    let stopping = tokio::spawn({
+        let engine = engine.clone();
+        async move { shut_down(&engine).await }
+    });
+    tokio::time::sleep(MOMENT).await;
+    assert!(!stopping.is_finished());
+    opens.open();
+    stopping.await.unwrap();
+    let head = harness.store.head(&run).await.unwrap().unwrap();
+    assert_eq!(head.status, Some(RunStatus::Cancelled));
+    let cancelled = cancelling.await.unwrap().unwrap();
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    harness.check.assert_clean();
+}
+
+/// Dropped in its commit, a cancel would be said to have failed, and the run might be cancelled
+/// all the same.
 #[tokio::test(start_paused = true)]
 async fn a_shutdown_waits_for_the_commit_of_a_cancel() {
     let harness = Harness::new();

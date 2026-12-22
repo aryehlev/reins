@@ -777,39 +777,33 @@ struct Place {
 }
 
 impl Place {
-    /// The place of `run`; `None` when the child has one already, no place is free, or it goes to
-    /// another: a child that failed before waits while one that did not has found no place. Each
-    /// asks at every tick of its parent, so one that has not asked for two ticks waits no more.
+    /// The place of `run`; `None` when the child has one already, or no place is free for it. The
+    /// places go by one order, whatever the parents: first the children that did not fail, then
+    /// the one whose pause ended first. A child asks at every tick of its parent; one that asked
+    /// no more for a while (it ended, or another engine has it) is out of the queue.
     fn take(inner: &Arc<Inner>, run: &RunId) -> Option<Self> {
         let now = tokio::time::Instant::now();
-        let failed = super::lock(&inner.resting)
+        let rested = super::lock(&inner.resting)
             .get(run)
             .map(|(until, _)| *until);
-        if failed.is_some_and(|until| until > now) {
-            return None;
-        }
-        let mut waiting = super::lock(&inner.waiting);
-        let ticks = 2 * std::time::Duration::from_millis(inner.watch_ms);
-        waiting.retain(|_, asked| *asked + ticks > now);
-        if failed.is_some() && !waiting.is_empty() {
-            return None;
-        }
         let mut activating = super::lock(&inner.activating);
+        if rested.is_some_and(|until| until > now) || activating.contains(run) {
+            return None;
+        }
         let active = super::lock(&inner.runs)
             .values()
             .filter(|active| active.parent.is_some() && !activating.contains(&active.id))
             .count();
-        let driven = (active + activating.len()) as u64;
-        if driven >= inner.children.engine_active {
-            if failed.is_none() && !activating.contains(run) {
-                waiting.insert(run.clone(), now);
-            }
+        let mut queued = super::lock(&inner.queued);
+        let max = std::time::Duration::from_millis(super::RECOVER_MAX_MS);
+        queued.retain(|other, (_, asked)| other != run && *asked + max > now);
+        let first = queued.values().filter(|(other, _)| *other < rested).count();
+        let taken = (active + activating.len() + first) as u64;
+        if taken >= inner.children.engine_active {
+            queued.insert(run.clone(), (rested, now));
             return None;
         }
-        if !activating.insert(run.clone()) {
-            return None;
-        }
-        waiting.remove(run);
+        activating.insert(run.clone());
         Some(Self {
             inner: inner.clone(),
             run: run.clone(),
@@ -1330,7 +1324,7 @@ impl Inner {
     /// take long, and neither the parent's timer, which must keep renewing its lease, nor the
     /// other children wait for that. A child already being activated here is skipped.
     fn activate_children(self: &Arc<Self>, mut runs: Vec<RunId>) {
-        // Those that did not fail first, then the one whose pause ended first.
+        // In the order of `Place::take`, which knows those that asked before.
         runs.sort_by_cached_key(|run| super::lock(&self.resting).get(run).map(|(until, _)| *until));
         for run in runs {
             let Some(place) = Place::take(self, &run) else {

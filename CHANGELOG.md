@@ -999,7 +999,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     (`a_child_that_cannot_be_opened_for_a_moment_is_tried_again`), with pauses in which others are opened, and
     after those that did not fail (`a_child_that_keeps_failing_does_not_keep_the_others_waiting`,
     `children_that_are_slow_to_fail_rest_like_any_and_let_others_pass`,
-    `a_child_that_can_be_opened_goes_before_the_failing_ones_of_another_parent`).
+    `a_child_that_can_be_opened_has_its_turn_among_the_failing_ones_of_another_parent`).
   - The lease of a run was not renewed while its workers and workspaces were opened, so another engine could take
     the run over meanwhile and both would drive it. It is now renewed, and confirmed before the run is driven or
     failed and before a tool call forks a workspace (`the_lease_is_renewed_while_the_run_is_opened`,
@@ -1025,7 +1025,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     `a_shutdown_does_not_wait_for_an_operation_nobody_polls`,
     `a_shutdown_does_not_wait_for_a_store_that_takes_no_lease_back`), and an engine that has shut down no longer
     cancels runs (`an_engine_that_was_shut_down_changes_no_run`), also when the `cancel` had begun before
-    (`a_cancel_that_meets_the_shutdown_ends_with_it`, `a_shutdown_waits_for_the_commit_of_a_cancel`).
+    (`a_cancel_that_meets_the_shutdown_ends_with_it`). A `cancel` that has begun is waited for up to two seconds, so
+    that a run which is cancelled right before the shutdown does not go on
+    (`a_shutdown_waits_for_a_cancel_that_opens_the_workspace`, `a_shutdown_waits_for_the_commit_of_a_cancel`).
   - A signal to a child run that was being admitted at that moment could be recorded after the child's first
     decision request had been sent without it (`a_signal_to_a_child_being_admitted_precedes_its_activation`), and a
     run that was given up, recovered, and given up again at once could be left with nobody recovering it.

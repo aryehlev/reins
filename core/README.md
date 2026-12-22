@@ -160,8 +160,9 @@ wraps an `ErrorObject`).
   (`Agent::shutdown` calls it). It does not wait for workers or workspaces that are still opening: a `start` that
   waits for them fails and leaves no run. It does wait for tool calls in flight, up to two seconds: another
   engine that recovers the run asks the tool about such a call. The lease of a run whose call goes on after that
-  is left to run out, and so are the leases that the store does not take back within a second. A `cancel` that is
-  being committed is waited for as long. Afterwards the engine starts, resumes, cancels and changes no run
+  is left to run out, and so are the leases that the store does not take back within a second. A `cancel` that has
+  begun is waited for as long, also while it opens the workspace of a stored run for the partial result; one that
+  takes longer fails. Afterwards the engine starts, resumes, cancels and changes no run
   (`internal`, "the engine has shut down") instead of taking a lease again; reads of the store still work, and a
   second call does nothing more.
 
@@ -380,7 +381,7 @@ A controller that negotiated `children` (offered unless `ChildSettings::enabled`
   only `run.started`); an activation that cannot open the child here (a controller or tool this engine
   lacks, or one that panics) fails the child, since otherwise no engine might ever drive it, unless the error is
   retryable: a later tick tries again, after a pause that doubles from 50 ms to 5 s and in which the child
-  takes no place; children that did not fail go first, whatever their parent. Each child is opened on its own, so that one that is
+  takes no place; children that did not fail go first, then the one whose pause ended first, whatever their parents. Each child is opened on its own, so that one that is
   slow to open holds up neither the others nor the parent.
 * **Any engine may drive an admitted child**, by `resume`, `recover_all`, a host operation on the child or
   its own supervisor; the store's lease keeps it to one at a time. A child that waits for admission is never

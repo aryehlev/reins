@@ -1956,8 +1956,9 @@ impl DirWorkspaces {
     /// run used stay in their partition until [`collect_garbage`](Self::collect_garbage) finds
     /// no other run using them. Releasing a released run succeeds. `Ok(true)` when the run had a
     /// directory here, `Ok(false)` when there was nothing to release. While an open of one of its
-    /// workspaces is still at work, also one that was given up, the run is not released: the
-    /// error's kind is `WouldBlock`, and a later call succeeds.
+    /// workspaces holds its lock, also one that was given up, the run is not released: the error's
+    /// kind is `WouldBlock`, and a later call succeeds. A snapshot, which holds none, does not
+    /// bring the run back.
     pub fn remove_run(&self, run: &RunId) -> io::Result<bool> {
         lock(&self.shared.open).retain(|(owner, _), _| owner != run.as_str());
         let released = retention::release(

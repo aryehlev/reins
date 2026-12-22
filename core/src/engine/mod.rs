@@ -620,7 +620,7 @@ impl EngineBuilder {
             retrying: Mutex::default(),
             activating: Mutex::new(HashSet::new()),
             resting: Mutex::default(),
-            waiting: Mutex::default(),
+            queued: Mutex::default(),
         };
         Ok(Engine {
             inner: Arc::new(inner),
@@ -687,8 +687,9 @@ pub(crate) struct Inner {
     /// Child runs whose activation failed for a passing reason: until when they are left alone,
     /// and for how long after the next failure.
     resting: Mutex<HashMap<RunId, (tokio::time::Instant, Duration)>>,
-    /// Child runs that did not fail and found no place, and when they last asked for one.
-    waiting: Mutex<HashMap<RunId, tokio::time::Instant>>,
+    /// Child runs that found no place: when their pause ended (`None` when they did not fail),
+    /// and when they last asked.
+    queued: Mutex<HashMap<RunId, (Option<tokio::time::Instant>, tokio::time::Instant)>>,
 }
 
 /// A run that is active in this engine.
@@ -1427,8 +1428,10 @@ impl Engine {
     /// has shut down") instead of taking a lease again; a start or a recovery in progress stops
     /// waiting for what it opens, gives back what it has, and fails the same way. A run whose
     /// creation had begun is left in the store without a lease for another engine to resume, and
-    /// its `start` says so; a `cancel` that is being committed is waited for. Reads of the store
-    /// (`events`, `result`, ...) still work. A second call does nothing more.
+    /// its `start` says so. A `cancel` that has begun is waited for, or a run that its user
+    /// cancelled before leaving would go on: up to two seconds, also while it opens the workspace
+    /// of a stored run for the partial result. Reads of the store (`events`, `result`, ...) still
+    /// work. A second call does nothing more.
     ///
     /// Tool calls in flight are told to stop, and a run's lease is given up once its calls have
     /// ended, for which `shutdown` waits a moment. The lease of a run whose call goes on all the
@@ -3529,8 +3532,7 @@ impl Inner {
                 });
             }
             let facts = if facts {
-                // A shutdown waits for the commit, not for a workspace.
-                unless(&self.closed, self.stored_facts(&record)).await?
+                self.stored_facts(&record).await
             } else {
                 Facts::default()
             };
