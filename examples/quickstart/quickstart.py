@@ -29,6 +29,7 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
         tools=tools.editing(),                # read, search, patch, git, run checks
         loop=coding.repair(max_repairs=2),    # the built-in loop
         verify=coding.require("cargo.test"),  # the run cannot complete unless this passes
+        # Allow everything, but ask this program before a write.
         policy=reins.static_policy(reins.ALLOW, reins.PolicyRule(reins.DEFER, effect="fs.write")),
         grants=effects,
         max_steps=24,
@@ -47,6 +48,8 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
         if result.status == reins.Status.COMPLETED:
             diff = await run.verified_diff(result.diffs[0])
             diff.apply_to(project)            # only now does your project change
+        else:
+            print("reason: ", result.error)
 
 
 FILES = {

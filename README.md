@@ -5,7 +5,7 @@
 Reins is an engine for coding agents: programs in which a model reads a repository, edits it, runs the tests and
 repairs what fails. It keeps the state of each run, checks every tool call against your policy, enforces budgets, and
 lets a run finish only when the checks you require have passed. You bring the interface, the rules and, if you want
-to, the loop itself.
+to, the loop that decides each next step.
 
 It is a library, not an app. There is no terminal UI and it never prompts anyone: your program receives events and
 answers them.
@@ -42,6 +42,7 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
         tools=tools.editing(),                # read, search, patch, git, run checks
         loop=coding.repair(max_repairs=2),    # the built-in loop
         verify=coding.require("cargo.test"),  # the run cannot complete unless this passes
+        # Allow everything, but ask this program before a write.
         policy=reins.static_policy(reins.ALLOW, reins.PolicyRule(reins.DEFER, effect="fs.write")),
         grants=effects,
         max_steps=24,
@@ -60,30 +61,33 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
         if result.status == reins.Status.COMPLETED:
             diff = await run.verified_diff(result.diffs[0])
             diff.apply_to(project)            # only now does your project change
+        else:
+            print("reason: ", result.error)
 ```
 
 To use a live model, set `ANTHROPIC_API_KEY` and pass a model name:
-`python3 examples/quickstart/quickstart.py MODEL`. For OpenAI-compatible servers see the
-[model adapters](adapters/models/README.md).
+`python3 examples/quickstart/quickstart.py MODEL`. For an OpenAI-compatible server, use `reins.openai(model, url)` and
+[allow its address](bindings/python/README.md#finding-the-runtime).
 
 ## What it does for you
 
-- **Permission first.** Your policy allows, denies or defers every tool call before it runs. An approval is bound to
-  the exact arguments and file contents: if a file changes in the meantime, the approval is void.
+- **Permission first.** Before each tool call runs, your policy allows it, denies it, or asks your program. An approval
+  covers exactly what was shown: if a file it touches changes in the meantime, the approval is void.
 - **"Done" means checked.** A check result counts only for the exact revision it ran on, so an edit after the last
   test run cannot slip through.
 - **Your checkout stays clean.** The agent can work on a copy. You get a diff that is verified against your files
   before anything is written.
-- **Runs survive crashes.** With the SQLite store, another process can pick up a run where it stopped, or answer an
-  approval days later.
-- **Limits hold.** Steps, tokens, cost and time are capped per run.
+- **Runs survive crashes.** With the SQLite store and a fixed state directory, another process can pick up a run where
+  it stopped, or answer an approval days later.
+- **Budgets.** Set a cap on steps, tokens, cost or time, and a run that reaches it stops.
 - **Everything is on record.** Each run has an ordered event log that a client can reconnect to at any point.
 - **Work can be split up.** A run can start child runs, wait for them and merge their diffs.
 
 ## Write your own loop
 
-The built-in loop is one controller among others, with no private access. Yours can be ordinary code. This one ports
-a Go package to Rust, and feeds each mismatch back to the model until both programs give the same output:
+The built-in loop uses only the public API, so you can replace it with your own, written as ordinary code. This one
+ports a Go package to Rust in up to three attempts, and gives each mismatch back to the model. `capture_go` and
+`parity` are tools you would write: one records what the Go program prints, the other compares the Rust program with it.
 
 ```python
 async def port_package(ctx: reins.ScriptContext, package: str) -> reins.Outcome:
@@ -100,8 +104,9 @@ async def port_package(ctx: reins.ScriptContext, package: str) -> reins.Outcome:
     return ctx.blocked(reason="parity_failed", evidence=feedback)
 ```
 
-With the SQLite store, a run whose process dies continues from its last recorded step. The complete harness, in Go with a
-Python worker, is in [`examples/port`](examples/port/README.md).
+The runtime records the result of every step and replays the function from the top to continue, so read files, the
+network and the clock through tools, not in the function itself. A complete version that runs offline, with the loop in
+Go and the two tools in Python, is in [`examples/port`](examples/port/README.md).
 
 ## How it fits together
 
@@ -111,8 +116,8 @@ your program ─────── runtime ─────── controller     
  approvals            budgets, log ── adapters       models, tools, MCP servers
 ```
 
-The runtime is a Rust library, and also a process, `reins-runtime`, that speaks JSON Lines over pipes or HTTP.
-Controllers, tools and models can be written in different languages and work together in one run.
+The runtime is a Rust library, and also a process, `reins-runtime`, that speaks JSON over pipes or HTTP. Controllers,
+tools and models can run in processes of their own, called workers, so one run can mix languages.
 
 | Language | Start here |
 |---|---|
@@ -131,15 +136,17 @@ crates.io and PyPI are other projects.**
 # the runtime, needed by every language except Rust
 cargo install --locked --git https://github.com/aryehlev/reins reins-runtime
 
-# Rust
+# Rust (add --features sqlite,mcp for the SQLite store and MCP servers)
 cargo add reins --git https://github.com/aryehlev/reins
 # Go
 go get github.com/aryehlev/reins/bindings/go@main
 # Python
 pip install "reins @ git+https://github.com/aryehlev/reins#subdirectory=bindings/python"
-# TypeScript, from a clone of this repository
+# TypeScript: in your project, with this repository cloned into ./reins
 (cd reins/bindings/typescript && npm ci && npm run build) && npm install ./reins/bindings/typescript
 ```
+
+The `reins` crate holds the others as modules: where a guide says `reins_coding`, write `reins::coding`.
 
 ## Status
 
@@ -149,7 +156,9 @@ Version 0.1.0, not released. The API and the protocol may still change.
   [conformance suite](conformance/MATRIX.md).
 - The Anthropic and OpenAI-compatible adapters are tested against local servers that imitate the APIs. They have not
   been run against the live APIs yet.
-- The sandbox for commands and workers is for Linux only, and resource limits are not available on Windows.
+- Commands run as your user, not in a sandbox, unless you turn the sandbox on, and it exists on Linux only
+  ([isolation settings](runtime/README.md#settings)). Windows has no CPU, memory or file limits for commands, and macOS
+  no memory limit.
 - The HTTP endpoint listens on the local machine only. Put a TLS proxy in front of it for anything else.
 
 ## Documentation
@@ -159,8 +168,7 @@ Version 0.1.0, not released. The API and the protocol may still change.
   [fixtures](protocol/fixtures) and an [OpenAPI description](protocol/openapi.yaml)
 - Adapters: [models](adapters/models/README.md), [tools and workspaces](adapters/tools/README.md),
   [SQLite store](adapters/sqlite/README.md), [MCP](adapters/mcp/README.md)
-- [Benchmarks](docs/benchmarks.md), [roadmap](docs/roadmap.md), [releasing](docs/releasing.md),
-  [change log](CHANGELOG.md)
+- [Benchmarks](docs/benchmarks.md)
 
 ## Working on Reins
 
@@ -172,7 +180,8 @@ cargo test --workspace
 python3 protocol/tools/validate.py      # schemas, fixtures and the examples in the specification
 ```
 
-The Python commands need `pytest` and `jsonschema`. The binding tests build the runtime themselves.
+Each of the four suites needs Rust, Go, Python and Node.js, because they all run workers in the other languages. The
+Python commands also need `pytest` and `jsonschema`. For releases see [docs/releasing.md](docs/releasing.md).
 
 ## Licence
 
