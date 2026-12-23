@@ -498,6 +498,16 @@ A **model** is an object with `call(call, delta)`, or a function. `reins.chatReq
 members](../../protocol/README.md#77-models-and-the-canonical-chat-shapes)). It returns a `ChatOutput`. `delta(item)`
 sends a `model.delta` event.
 
+To call tools, a model returns the calls instead of a text:
+
+```ts
+const patch = { id: "patch_1", name: tools.APPLY_PATCH, args: { patch: PATCH } };
+return { text: "", tool_calls: [patch], stop: "tool_calls", usage };
+```
+
+The loop runs them and calls the model again. The last message of that call has the results: `content` is a list with a
+block for each, and a block has `tool_use_id` (`"patch_1"` here), `content` and `is_error`.
+
 ```ts
 const gate: reins.PolicyFunction = (query) =>
   query.effects.includes("fs.write") ? reins.policyDefer("writes need approval") : reins.policyAllow();

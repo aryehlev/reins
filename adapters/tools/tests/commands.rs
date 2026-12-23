@@ -790,6 +790,14 @@ fn a_program_is_looked_up_where_its_command_looks() {
         assert_eq!(found(&plain, &command("reins-tool")), file(of_parent));
         // A name with a `/` is not looked up: it is relative to the working directory.
         assert_eq!(found(&plain, &command("bin/reins-tool")), file(of_dir));
+        // A relative directory of the `PATH` counts from there too, and an empty one is it.
+        if cfg!(unix) {
+            own.env = BTreeMap::from([("PATH".to_owned(), "command".to_owned())]);
+            assert_eq!(found(&plain, &own), file(of_command));
+            own.env = BTreeMap::from([("PATH".to_owned(), String::new())]);
+            own.cwd = of_dir.parent().unwrap().to_owned();
+            assert_eq!(found(&plain, &own), file(of_dir));
+        }
 
         let nowhere = executor(launched, BTreeMap::new(), dir.path());
         let missing = nowhere.find_program(&command("reins-tool")).unwrap_err();

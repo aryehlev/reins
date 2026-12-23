@@ -1112,9 +1112,10 @@ pub(crate) fn find_program(
 }
 
 /// [`find_program`] for a command that runs in `cwd`: a relative name with a `/`
-/// (`./gradlew`, `bin/test`) is found relative to `cwd`, as the command's own process would,
-/// and the result is absolute so that exactly the checked file is started. On Windows the rules
-/// of [`resolve_windows`] apply.
+/// (`./gradlew`, `bin/test`) is found relative to `cwd`, as the command's own process would. A
+/// relative directory of `PATH` counts from there too, and an empty one is `cwd`. The result is
+/// absolute so that exactly the checked file is started. On Windows the rules of
+/// [`resolve_windows`] apply.
 pub(crate) fn find_program_from(
     program: &str,
     cwd: &Path,
@@ -1133,7 +1134,7 @@ pub(crate) fn find_program_from(
             .ok_or_else(not_found);
     }
     dirs.iter()
-        .map(|dir| dir.join(program))
+        .map(|dir| cwd.join(dir).join(program))
         .find(|candidate| is_executable_file(candidate))
         .ok_or_else(not_found)
 }

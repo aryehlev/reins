@@ -1,6 +1,7 @@
 //! When packages were last installed. They are not content of a workspace, so nothing else shows
 //! that they came.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -22,9 +23,17 @@ impl Session {
         let root = Path::new(&self.root);
         let traits = self.server.traits;
         let marks: Vec<PathBuf> = if traits.projects == Projects::TypeScript {
-            let dirs = std::iter::once("").chain(projects.iter().map(String::as_str));
-            let modules = dirs.take(MAX_PROJECTS).map(|dir| root.join(dir));
-            let modules = modules.map(|dir| dir.join("node_modules"));
+            let packages = files.keys().map(|path| (parent(path), file_name(path)));
+            let packages = packages.filter(|(_, name)| *name == "package.json");
+            let dirs = projects.iter().map(String::as_str).chain([""]);
+            let dirs: BTreeSet<&str> = dirs.chain(packages.map(|(dir, _)| dir)).collect();
+            let dirs = dirs
+                .into_iter()
+                .take(MAX_PROJECTS)
+                .map(|dir| root.join(dir));
+            // Packages are looked for in the directories above, too.
+            let dirs = dirs.chain(root.ancestors().skip(1).map(Path::to_owned));
+            let modules = dirs.map(|dir| dir.join("node_modules"));
             let marks = modules.flat_map(|dir| [dir.join(".package-lock.json"), dir]);
             marks.collect()
         } else if traits.projects == Projects::Python {

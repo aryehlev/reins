@@ -24,7 +24,8 @@ pub struct Test {
 /// The first argument of the parent mode: `<binary> --test-parent launch <argv>...` starts
 /// `argv` through the launcher (this binary), prints the launcher's process ID and waits until
 /// it is killed; `<binary> --test-parent executor <dir> <script>` runs `sh -c <script>` in
-/// `dir` through an executor whose launcher is this binary, and waits likewise.
+/// `dir` through an executor whose launcher is this binary, and waits likewise;
+/// `<binary> --test-parent leave <argv>...` starts `argv` and ends once that is stopped.
 pub const PARENT: &str = "--test-parent";
 
 /// Run the selected tests one after another. Call after `dispatch`.
@@ -191,6 +192,13 @@ fn parent(args: &[String]) -> ! {
             )
             .timeout(Duration::from_secs(600));
             let _ = block_on(executor.run(command, &reins_core::call::CancelToken::new()));
+            std::process::exit(0)
+        }
+        Some("leave") => {
+            use rustix::process::{waitpid, Pid, WaitOptions};
+            let mut command = std::process::Command::new(&args[1]);
+            let child = command.args(&args[2..]).spawn().expect("the child starts");
+            let _ = waitpid(Some(Pid::from_child(&child)), WaitOptions::UNTRACED);
             std::process::exit(0)
         }
         other => panic!("unknown parent mode {other:?}"),

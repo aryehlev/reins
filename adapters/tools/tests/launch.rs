@@ -85,6 +85,11 @@ const TESTS: &[Test] = &[
         name: "a_program_that_starts_others_all_the_time_leaves_none",
         run: unix::a_program_that_starts_others_all_the_time_leaves_none,
     },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "a_child_that_was_stopped_ends_when_its_parent_has_left",
+        run: unix::a_child_that_was_stopped_ends_when_its_parent_has_left,
+    },
 ];
 
 #[cfg(not(unix))]
@@ -101,6 +106,8 @@ mod unix {
     use std::time::Duration;
 
     use reins_core::call::CancelToken;
+    #[cfg(target_os = "linux")]
+    use reins_tools::launch::end_descendants;
     use reins_tools::launch::{Launch, Limits};
     use reins_tools::{ExecConfig, Executor};
 
@@ -725,6 +732,31 @@ mod unix {
             let left: Vec<i32> = left().collect();
             left.iter().copied().for_each(launcher::kill);
             assert!(gone, "{left:?} of {} outlived it", started.len());
+        }
+    }
+
+    /// A server that ends by itself while its descendants are being stopped, as when its input was
+    /// closed right before: its child, in a session of its own, has another parent then. Revert
+    /// check: when only what still descends from the server is killed, the child stays stopped.
+    #[cfg(target_os = "linux")]
+    pub fn a_child_that_was_stopped_ends_when_its_parent_has_left() {
+        if !has_setsid() {
+            return;
+        }
+        for _ in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut server = Command::new(launcher())
+                .args([launcher::PARENT, "leave", "setsid"])
+                .args(sh("echo $$ > child; exec sleep 600"))
+                .current_dir(dir.path())
+                .spawn()
+                .unwrap();
+            let child = dir.path().join("child");
+            assert!(eventually(Duration::from_secs(20), || read_pid(&child).is_some()));
+            end_descendants(server.id());
+            let (pid, gone) = ends_within(&child, Duration::from_secs(2));
+            assert!(gone, "the child {pid} was stopped and stayed so");
+            assert!(server.wait().unwrap().success(), "the server was killed");
         }
     }
 }

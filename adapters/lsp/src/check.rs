@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reins_core::workspace::Workspace;
-use reins_protocol::ident::RevisionId;
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -18,9 +17,10 @@ use crate::answer::{File, Lines, Problem};
 use crate::ask::{Stop, Turn, INSTEAD};
 use crate::events::{is_problem, Signals, When};
 use crate::pool::Lease;
-use crate::preset::{Diagnostics, Open};
+use crate::preset::{Diagnostics, Open, Projects};
 use crate::session::lock;
 use crate::sync::{MAX_OPEN, MAX_PROJECTS, UNREADABLE};
+use crate::text::one_line;
 
 /// How many files are asked about one by one.
 const MAX_FILES: usize = 200;
@@ -46,9 +46,38 @@ pub(crate) struct Report {
     pub note: Option<String>,
     /// Which files were left out.
     pub left_out: Option<String>,
+    /// Whether something was missing that may come without a change in the workspace.
+    pub missing: bool,
 }
 
-type Outcome = Option<Result<Arc<Report>, ErrorObject>>;
+/// What a note repeats of `problem`: it may be long.
+fn first_line(problem: &Problem) -> String {
+    one_line(problem.message.lines().next().unwrap_or_default())
+}
+
+impl Report {
+    /// Take the errors out of `found`, which is what the server finds by itself in a file, when
+    /// cargo finds none anywhere: the server is wrong, or cargo has not built the file, as with an
+    /// example that needs a feature. The note says so.
+    pub fn doubt(&self, found: &mut Vec<(Problem, Value)>) -> Option<String> {
+        if self.note.is_some() {
+            return None;
+        }
+        let first = found
+            .iter()
+            .find(|(problem, _)| !problem.warning)?
+            .0
+            .clone();
+        found.retain(|(problem, _)| problem.warning);
+        let (line, says) = (first.spot.line + 1, first_line(&first));
+        let what = "it is wrong, or cargo does not build this file";
+        Some(format!(
+            "cargo finds no error, but the server does in line {line} ({says}): {what}; {INSTEAD}"
+        ))
+    }
+}
+
+type Outcome = Option<Result<Arc<Report>, Stop>>;
 
 /// A check that goes on or is done. Its outcome is closed without a value when the files changed.
 pub(crate) struct Check {
@@ -111,11 +140,6 @@ fn pushed(signals: &Signals, path: &str, since: Instant, now: Instant) -> When {
 }
 
 impl Check {
-    /// Whether it ended without an outcome: whoever waits for it would be told so for ever.
-    fn given_up(&self) -> bool {
-        self.outcome.has_changed().is_err() && self.outcome.borrow().is_none()
-    }
-
     /// Whether it goes on.
     pub fn running(&self) -> bool {
         self.outcome.has_changed().is_ok() && self.outcome.borrow().is_none()
@@ -125,26 +149,20 @@ impl Check {
     fn join(turn: &Turn, limit: Duration) -> watch::Receiver<Outcome> {
         // The state cannot change while the turn holds it, and a change drops the check.
         let mut check = lock(&turn.session().check);
-        check.take_if(|check| check.given_up());
         let check = check.get_or_insert_with(|| {
             let (sender, outcome) = watch::channel(None);
             let work = Work {
                 lease: turn.lease.share(),
                 workspace: turn.workspace.clone(),
-                revision: turn.synced.revision.clone(),
                 until: Instant::now() + limit,
             };
             let task = tokio::spawn(async move {
                 let outcome = match work.check().await {
                     Ok(None) => return,
-                    Ok(Some(report)) => Ok(report),
-                    Err(Stop::Failed(error)) => Err(error),
-                    Err(Stop::Note(note)) => Ok(Report {
-                        note: Some(note),
-                        ..Report::default()
-                    }),
+                    Ok(Some(report)) => Ok(Arc::new(report)),
+                    Err(stop) => Err(stop),
                 };
-                sender.send_replace(Some(outcome.map(Arc::new)));
+                sender.send_replace(Some(outcome));
             });
             Check {
                 outcome,
@@ -155,7 +173,7 @@ impl Check {
     }
 
     /// Wait for the check of the state `turn` is about, which is let go: others may change it.
-    pub async fn wait(turn: Turn, until: Instant, limit: Duration) -> Result<Joined, ErrorObject> {
+    pub async fn wait(turn: Turn, until: Instant, limit: Duration) -> Result<Joined, Stop> {
         let mut outcome = Self::join(&turn, limit);
         let Turn { lease, synced, .. } = turn;
         drop(synced);
@@ -168,16 +186,15 @@ impl Check {
         let Ok(ended) = tokio::time::timeout_at(until, ended).await else {
             return Ok(Joined::Late);
         };
-        match ended {
-            Err(_) | Ok(None) => Ok(Joined::Changed),
-            Ok(Some(Ok(report))) => Ok(Joined::Done(report)),
-            Ok(Some(Err(error))) => {
-                // The next question starts another one.
-                let mut check = lock(&lease.session.check);
-                check.take_if(|check| check.outcome.same_channel(&outcome));
-                Err(error)
-            }
+        let Ok(Some(ended)) = ended else {
+            return Ok(Joined::Changed);
+        };
+        if ended.as_ref().map_or(true, |report| report.missing) {
+            // The next question starts another one.
+            let mut check = lock(&lease.session.check);
+            check.take_if(|check| check.outcome.same_channel(&outcome));
         }
+        ended.map(Joined::Done)
     }
 }
 
@@ -193,7 +210,6 @@ pub(crate) enum Joined {
 struct Work {
     lease: Lease,
     workspace: Arc<dyn Workspace>,
-    revision: Option<RevisionId>,
     until: Instant,
 }
 
@@ -206,14 +222,19 @@ impl Work {
         }
     }
 
-    /// Hold the state this is about, with the files `open` open.
+    /// Hold the state this is about, with the files `open` open. There is no other: whoever takes
+    /// note of a change ends this task before the state is another one.
     async fn hold(&self, open: Vec<String>) -> Result<Option<Turn>, Stop> {
-        let synced = self.lease.session.sync(&self.workspace, open).await?;
-        let synced = synced.filter(|synced| synced.revision == self.revision);
+        let synced = self
+            .lease
+            .session
+            .sync(&self.workspace, open, false)
+            .await?;
         Ok(synced.map(|synced| Turn {
             synced,
             lease: self.lease.share(),
             workspace: self.workspace.clone(),
+            wait: self.until,
             until: self.until,
         }))
     }
@@ -225,7 +246,7 @@ impl Work {
         let session = turn.session().clone();
         let traits = session.server.traits;
         let changed = |path: &String| turn.synced.changed.contains(path);
-        let sources = session.sources(&turn.synced.files).cloned();
+        let sources = session.built(&turn.synced.files).cloned();
         let (mut files, others): (Vec<String>, Vec<String>) = sources.partition(changed);
         files.extend(others);
         let left_out = files.len().saturating_sub(MAX_FILES);
@@ -277,7 +298,7 @@ impl Work {
             (0, Some(note)) => Some(note),
             // The answer about an open file is one about its code in any case.
             (0, None) if opens => None,
-            (0, None) => turn.missed_of_all().await?,
+            (0, None) => turn.missed_of_all().await?.or_else(|| turn.broken()),
             (count, _) => {
                 let what = "files were left out; ask about them with path";
                 Some(format!("{count} {what}"))
@@ -287,6 +308,7 @@ impl Work {
             problems,
             note: None,
             left_out: left_out.or(failed),
+            missing: session.missing().is_some(),
         }))
     }
 
@@ -360,15 +382,18 @@ impl Work {
             let now = status.and_then(|status| status.check.clone());
             now.or(signals.unchecked.clone())
         };
-        if failed.is_some() || session.trouble().is_some() {
-            session.missing.store(true, Ordering::Relaxed);
-        }
+        let missing = failed.is_some() || session.missing().is_some();
         let note = if let Some(failed) = failed {
             let what = "only what the server finds by itself is listed";
             Some(format!("cargo check could not run ({failed}); {what}"))
-        } else if found.iter().any(|problem| !problem.warning) {
+        } else if let Some(error) = found.iter().find(|problem| !problem.warning) {
             let what = "does not check code that depends on a crate with errors";
-            Some(format!("cargo {what}; correct them and ask again"))
+            // It may be in a file that is not in the list, because it is not in the workspace.
+            let (File::Inside(path) | File::Outside(path)) = &error.spot.file;
+            let says = first_line(error);
+            Some(format!(
+                "cargo {what} ({path}: {says}); correct them and ask again"
+            ))
         } else {
             None
         };
@@ -380,6 +405,7 @@ impl Work {
             problems: turn.shown(found).await?,
             note,
             left_out,
+            missing,
         }))
     }
 
@@ -398,6 +424,23 @@ impl Work {
 }
 
 impl Turn {
+    /// Have a Go server say what it finds in every module, so that it is known what is
+    /// [missing](Session::missing). By itself it does so a while after a change.
+    pub async fn find_missing(&self, until: Instant) {
+        let session = self.session();
+        if session.server.traits.projects != Projects::Go {
+            return;
+        }
+        // The name of a file stands for the module it would be in, whether there is one or not.
+        let file = |dir: &String| session.uri(format!("{dir}/any.go").trim_start_matches('/'));
+        let files: Vec<String> = self.synced.projects.iter().map(file).collect();
+        let command = "gopls.diagnose_files";
+        let params = json!({"command": command, "arguments": [{"Files": files}]});
+        let said = self.try_to("workspace/executeCommand", params);
+        // What it does not say in time may still come.
+        let _ = tokio::time::timeout_at(until, said).await;
+    }
+
     /// The errors and warnings of the file `path`, as far as the server finds them by itself.
     pub async fn problems(&self, path: &str) -> Result<Vec<(Problem, Value)>, Stop> {
         let session = self.session();
@@ -418,19 +461,11 @@ impl Turn {
                 found.extend(items.iter().map(|item| Problem::parse(item, file.clone())));
             }
             _ => {
-                if session.trouble().is_some() {
-                    // It may refuse the question because of it.
-                    session.missing.store(true, Ordering::Relaxed);
-                }
                 let params = json!({"textDocument": self.document(path)});
                 let answer = self.ask("textDocument/diagnostic", params).await?;
                 let items = answer["items"].as_array().into_iter().flatten();
                 let items = items.filter(|item| is_problem(item));
                 found.extend(items.map(|item| Problem::parse(item, file.clone())));
-                let broken = |problem: &Problem| problem.code.as_deref() == Some("BrokenImport");
-                if found.iter().any(broken) {
-                    session.missing.store(true, Ordering::Relaxed);
-                }
             }
         }
         Ok(self.shown(found).await?)
@@ -444,7 +479,7 @@ impl Turn {
         let at = self.absolute(path);
         let pushed = |signals: &Signals, now: Instant| pushed(signals, &at, since, now);
         let name = &session.server.name;
-        let waited = session.events.wait(self.until, pushed).await;
+        let waited = session.events.wait(self.wait, pushed).await;
         waited.map_err(|end| end.into_error(name))?;
         session.answered.store(true, Ordering::Relaxed);
         let signals = session.events.signals.borrow();
@@ -494,7 +529,7 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{Events, Pushed};
+    use crate::events::{Events, Pushed, Status};
 
     #[test]
     fn a_server_that_pushes_is_waited_for_while_it_works() {
@@ -521,5 +556,40 @@ mod tests {
         assert_eq!(when("a"), When::At(since + 4 * second + PUSH_LIMIT));
         push("a", since + 6 * second);
         assert_eq!(when("a"), When::At(since + 6 * second + PUSH_QUIET));
+    }
+
+    #[test]
+    fn a_run_of_cargo_begins_soon_after_it_was_asked_for_or_after_the_last_one() {
+        let events = Events::new(Value::Null);
+        let second = Duration::from_secs(1);
+        let long_ago = Instant::now();
+        let asked = long_ago + 60 * second;
+        let run = Run {
+            before: 0,
+            projects: 2,
+            asked,
+        };
+        let ended = |now| run.has_ended(&events.signals.borrow(), now);
+        assert_eq!(ended(asked), When::Event);
+        // It may not begin, because the server is not well, which it said long ago.
+        events.signals.send_modify(|signals| {
+            signals.heard = long_ago;
+            signals.status = Some(Status {
+                quiescent: true,
+                trouble: Some("no".to_owned()),
+                check: None,
+            });
+        });
+        assert_eq!(ended(asked), When::At(asked + second));
+        // The one of the other project may begin soon after the first.
+        let began = asked + 5 * second;
+        events.signals.send_modify(|signals| {
+            signals.checks = 1;
+            signals.began = began;
+        });
+        assert_eq!(ended(began), When::At(began + second));
+        assert_eq!(ended(began + second), When::Now);
+        events.signals.send_modify(|signals| signals.checks = 2);
+        assert_eq!(ended(began), When::Now);
     }
 }

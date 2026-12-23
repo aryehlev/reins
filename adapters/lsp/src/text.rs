@@ -116,12 +116,71 @@ pub(crate) fn word_at<'a>(line: &'a str, byte: usize, marks: &str) -> &'a str {
     &line[before..line.len() - after]
 }
 
-/// Whether `text` has `word` as a whole word.
-pub(crate) fn has_word(text: &str, word: &str, marks: &str) -> bool {
+/// Where a text has names as whole words.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Mentions {
+    /// The lines, from 0.
+    pub lines: Vec<usize>,
+    /// Where an import or an export gives something another name, and one of the two is looked
+    /// for: the line, `a` and `b` of `import a as b`. `a` is `default` for `import b from "c"`.
+    pub renames: Vec<(usize, String, String)>,
+}
+
+/// Where `text` has one of `words`, if it does.
+pub(crate) fn mentions(text: &str, words: &[impl AsRef<str>], marks: &str) -> Option<Mentions> {
     let is_word = is_word(marks);
-    text.match_indices(word).any(|(at, _)| {
-        !text[..at].ends_with(is_word) && !text[at + word.len()..].starts_with(is_word)
-    })
+    let mut found = Mentions::default();
+    for word in words {
+        let word = word.as_ref();
+        let (mut line, mut counted) = (0, 0);
+        for (at, _) in text.match_indices(word) {
+            let (before, after) = (&text[..at], &text[at + word.len()..]);
+            if before.ends_with(is_word) || after.starts_with(is_word) {
+                continue;
+            }
+            line += text[counted..at].matches('\n').count();
+            counted = at;
+            found.lines.push(line);
+            let alone = before.ends_with("import ") || before.ends_with("import type ");
+            let ends = [" from ", ", {", ", *"];
+            let from = match before.strip_suffix(" as ") {
+                Some(before) => &before[before.trim_end_matches(is_word).len()..],
+                None if alone && ends.iter().any(|end| after.starts_with(end)) => "default",
+                None => "",
+            };
+            let to = after.strip_prefix(" as ").unwrap_or_default();
+            let to = &to[..to.len() - to.trim_start_matches(is_word).len()];
+            for (from, to) in [(from, word), (word, to)] {
+                let named = !["", "self"].contains(&from) && !["", "_", "default"].contains(&to);
+                if named && from != to && imports(before) {
+                    found.renames.push((line, from.to_owned(), to.to_owned()));
+                }
+            }
+        }
+    }
+    found.lines.sort_unstable();
+    found.lines.dedup();
+    (!found.lines.is_empty()).then_some(found)
+}
+
+/// Whether the end of `before` is in an import or an export. Only there does `as` give a name:
+/// elsewhere it is a cast, or the name of an exception.
+fn imports(before: &str) -> bool {
+    const HEADS: [&str; 5] = ["import ", "from ", "use ", "export {", "export type {"];
+    // It goes on in the next line only within brackets.
+    let mut within = false;
+    for (above, line) in before.rsplit('\n').take(1000).enumerate() {
+        let end = line.rfind([';', '=', ')']);
+        let line = line[end.map_or(0, |at| at + 1)..].trim_start();
+        let line = line.strip_prefix("pub ").unwrap_or(line);
+        within |= above > 0 && line.contains(['{', '(']);
+        let head = HEADS.iter().any(|head| line.starts_with(head));
+        let import = head && (above == 0 || within);
+        if import || end.is_some() {
+            return import;
+        }
+    }
+    false
 }
 
 /// The last part of a name with its path: `b` of `a::b` and `a.b`.
@@ -156,15 +215,66 @@ mod tests {
         ] {
             assert_eq!(word_at(line, byte, marks), word);
         }
-        for (text, has) in [
-            ("retry try", true),
-            ("retry", false),
-            ("try_", false),
-            ("(try)", true),
+        let on = |text: &str, words: &[&str], marks: &str| {
+            mentions(text, words, marks).map_or(Vec::new(), |found| found.lines)
+        };
+        for (text, lines) in [
+            ("retry try", &[0][..]),
+            ("retry\ntry_", &[]),
+            ("a\r\n(try)\ntry try\nretry\n\ntry", &[1, 2, 5]),
         ] {
-            assert_eq!(has_word(text, "try", ""), has, "{text}");
+            assert_eq!(on(text, &["try"], ""), lines, "{text}");
         }
-        assert!(has_word("try$", "try", "") && !has_word("try$ $try", "try", "$"));
+        assert_eq!(on("try$\n$try", &["try"], ""), [0, 1]);
+        assert!(on("try$\n$try", &["try"], "$").is_empty());
+        assert_eq!(on("b a\nb\na\nc", &["a", "b"], ""), [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_import_or_an_export_gives_a_name() {
+        for (text, renames) in [
+            ("from m import x, a as b", &[(0, "a", "b")][..]),
+            ("import x.a as b\n", &[(0, "a", "b")]),
+            ("from m import (\n  x,\n  a as b,\n)", &[(2, "a", "b")]),
+            ("pub use m::a as b;", &[(0, "a", "b")]),
+            (
+                "pub(crate) use m::{\n  n::{x},\n  a as b};",
+                &[(2, "a", "b")],
+            ),
+            (
+                "import { a as b, a as c } from 'm'",
+                &[(0, "a", "b"), (0, "a", "c")],
+            ),
+            ("export {\n  x as a,\n};", &[(1, "x", "a")]),
+            ("export type { a as b };", &[(0, "a", "b")]),
+            ("import a from 'm'", &[(0, "default", "a")]),
+            ("import type a from 'm'", &[(0, "default", "a")]),
+            ("import a, { x } from 'm'", &[(0, "default", "a")]),
+            ("import { default as a } from 'm'", &[(0, "default", "a")]),
+            // The other name says nothing, or is no other one.
+            ("export { a as default };", &[]),
+            ("use m::a as _;", &[]),
+            ("use m::a::{self as b, self as a};", &[]),
+            ("from m import a as a", &[]),
+            ("from m import a, b", &[]),
+            ("import * as a from 'm'", &[]),
+            ("import a, b", &[]),
+            // A cast, and what an exception or a file is called.
+            ("import x\ny = a as b", &[]),
+            ("use m::x;\nf(\n  a as b,\n)", &[]),
+            ("export default a as b", &[]),
+            ("export default {\n  x: a as b,\n}", &[]),
+            ("export const x = { y: a as b }", &[]),
+            ("try:\n  import x\nexcept x as a:", &[]),
+            ("with x as a, a as b:", &[]),
+            ("// use it\nx(a as b)", &[]),
+        ] {
+            let found = mentions(text, &["a"], "").unwrap().renames;
+            let found = found
+                .iter()
+                .map(|(line, from, to)| (*line, &from[..], &to[..]));
+            assert_eq!(found.collect::<Vec<_>>(), renames, "{text}");
+        }
     }
 
     #[test]

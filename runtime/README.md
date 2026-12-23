@@ -199,8 +199,9 @@ each tool counts as able to do everything, and needs every permission.
 
 ## Connect a language server
 
-A language server tells the model where a name is declared and used, and what is wrong in a file. Install the server,
-then list it in the settings:
+A language server is the program that gives an editor "go to definition". It tells the model where a name is defined and
+used, and what is wrong in a file. [Install the server](../adapters/lsp/README.md#install-a-language-server), then list
+it in the settings:
 
 ```json
 {

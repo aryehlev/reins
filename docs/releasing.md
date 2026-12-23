@@ -395,14 +395,14 @@ with `--no-verify`:
 | `reins-protocol` | 33 | 1.1 MiB (279.9 KiB) |
 | `reins-core` | 78 | 2.0 MiB (460.9 KiB) |
 | `reins-sys` | 9 | 29.0 KiB (10.2 KiB) |
-| `reins-models` | 73 | 534.2 KiB (125.5 KiB) |
-| `reins-tools` | 48 | 1.2 MiB (299.9 KiB) |
+| `reins-models` | 73 | 534.2 KiB (125.4 KiB) |
+| `reins-tools` | 48 | 1.2 MiB (301.8 KiB) |
 | `reins-sqlite` | 18 | 381.0 KiB (98.2 KiB) |
-| `reins-mcp` | 35 | 636.8 KiB (155.8 KiB) |
-| `reins-lsp` | 29 | 591.3 KiB (150.5 KiB) |
+| `reins-mcp` | 35 | 637.0 KiB (155.9 KiB) |
+| `reins-lsp` | 29 | 655.8 KiB (165.7 KiB) |
 | `reins-coding` | 38 | 690.5 KiB (160.4 KiB) |
 | `reins-runtime` | 74 | 1.9 MiB (456.4 KiB) |
-| `reins` | 8 | 218.5 KiB (71.8 KiB) |
+| `reins` | 8 | 218.9 KiB (72.0 KiB) |
 
 It also packages and verifies `reins-bench` (9 files), which has `publish = false` and is never published;
 `bench/test_bench.py` checks what that package holds. The only warnings are `ignoring test ...` for tests that a package

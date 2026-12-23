@@ -3,6 +3,7 @@
 //! their directory is removed, and at the end.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -100,6 +101,8 @@ pub(crate) struct Subject {
     pub owner: Option<(RunId, WorkspaceId)>,
     /// Set when the run is released: no server is started for this question any more.
     pub released: Arc<AtomicBool>,
+    /// When it was asked. It may take several [turns](LanguageServers::turn).
+    pub asked: Instant,
     /// How long a server that is not ready is waited for.
     pub wait: Instant,
     /// How long an answer is waited for.
@@ -290,6 +293,8 @@ impl LanguageServers {
         mut open: Vec<String>,
         wide: bool,
     ) -> Result<Turn, Stop> {
+        // Whether it loads everything again, because what was missing may have come.
+        let mut again = false;
         loop {
             let lease = self.lease(server, subject).await?;
             let session = lease.session.clone();
@@ -299,7 +304,8 @@ impl LanguageServers {
                 Err(Stop::Failed(_)) if session.was_stopped() => continue,
                 ready => ready?,
             }
-            let told = session.sync(&subject.workspace, open.clone());
+            let began = Instant::now();
+            let told = session.sync(&subject.workspace, open.clone(), again);
             let told = tokio::time::timeout_at(subject.wait, told).await;
             let Ok(told) = told else {
                 let what = "is busy with another question";
@@ -310,11 +316,17 @@ impl LanguageServers {
                 synced,
                 lease,
                 workspace: subject.workspace.clone(),
+                wait: subject.wait,
                 until: subject.until,
             };
             // The server may load again because of what it was told, or has not read it yet.
-            session.ready(subject.wait).await?;
+            let ready = session.ready(subject.wait).await;
+            if again {
+                *lock(&session.loaded) = (began, began.elapsed());
+            }
+            ready?;
             if wide {
+                turn.find_missing(subject.wait).await;
                 let loose = turn.loose().await?;
                 let closed = loose.iter().any(|path| !turn.synced.is_open(path));
                 // One that is still closed after it was in the list cannot be opened.
@@ -322,6 +334,15 @@ impl LanguageServers {
                     open.extend(loose);
                     continue;
                 }
+            }
+            if session.missing().is_none() {
+                if again {
+                    // What a check has found is about what was there before.
+                    lock(&session.check).take();
+                }
+            } else if !again && session.may_load(subject.asked) {
+                again = true;
+                continue;
             }
             return Ok(turn);
         }
@@ -349,6 +370,10 @@ impl LanguageServers {
                 .await
                 .is_err()
             {
+                if lock(&self.state).sessions.contains_key(&key) {
+                    let name = &server.name;
+                    return Err(Stop::Note(format!("{name} is started again; {LATER}")));
+                }
                 let most = self.options.max_running;
                 return Err(Stop::Note(format!(
                     "{most} language servers are running and busy, and no more may run at the \
@@ -398,9 +423,9 @@ impl LanguageServers {
             return Err(failed(message).with_data("reason", "server_keeps_ending"));
         }
         if state.sessions.len() >= self.options.max_running {
-            let ending = state.sessions.values().any(|entry| !entry.session.usable());
             let idle = state.sessions.values().filter(|entry| entry.uses == 0);
-            if let (false, Some(oldest)) = (ending, idle.min_by_key(|entry| entry.used)) {
+            if let Some(oldest) = idle.min_by_key(|entry| entry.used) {
+                // It may be ending already.
                 oldest.session.begin_stop();
             }
             return Ok(None);
@@ -442,6 +467,7 @@ impl LanguageServers {
         let mut state = lock(&self.state);
         state.sessions.remove(key);
         if let Some(End::Exited | End::Fault(_) | End::Start(_) | End::Mute(_)) = session.end() {
+            state.early.retain(|(_, root), _| Path::new(root).exists());
             let early = state.early.entry(key.clone()).or_default();
             early.ended(session.born.elapsed(), Instant::now());
         }
@@ -564,5 +590,20 @@ mod tests {
         assert!(!early.pauses(now + PAUSE));
         early.ended(second, now + PAUSE);
         assert!(!early.pauses(now + PAUSE), "it is counted from the start");
+    }
+
+    #[test]
+    fn nothing_is_kept_about_a_directory_that_is_gone() {
+        let options = r#"{"servers": {"toy": {"command": ["toy"], "files": {"toy": "toy"}}}}"#;
+        let options = serde_json::from_str(options).unwrap();
+        let servers = LanguageServers::new(options, Arc::new(Executor::new())).unwrap();
+        for _ in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_str().unwrap().to_owned();
+            let session = Session::new(servers.servers[0].clone(), root.clone(), None);
+            session.over(&End::Exited);
+            servers.bury(&("toy".to_owned(), root), &session);
+        }
+        assert_eq!(lock(&servers.state).early.len(), 1);
     }
 }

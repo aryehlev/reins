@@ -212,13 +212,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clangd
           servers="$RUNNER_TEMP/language-servers"
-          GOBIN="$servers" go install golang.org/x/tools/gopls@v0.20.0
+          # This one is built with a newer Go, which is fetched for it. The older one takes up changes at once.
+          GOTOOLCHAIN=auto GOBIN="$servers" go install golang.org/x/tools/gopls@v0.25.0
+          GOBIN="$RUNNER_TEMP/older-gopls" go install golang.org/x/tools/gopls@v0.20.0
           npm install --prefix "$servers" --ignore-scripts --no-audit --no-fund \
             pyright@1.1.414 typescript-language-server@6.1.0 typescript@5.9.3
           echo "$servers" >> "$GITHUB_PATH"
           echo "$servers/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Test
         run: cargo test --locked -p reins-lsp --test real -- --ignored
+      - name: Test with an older gopls
+        run: PATH="$RUNNER_TEMP/older-gopls:$PATH" cargo test --locked -p reins-lsp --test real -- --ignored real_gopls
 
   msrv:
     name: rust ${{ matrix.rust }}

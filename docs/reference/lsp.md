@@ -14,7 +14,7 @@ and every error. The [README](../../adapters/lsp/README.md) shows how to use it.
 - [When an answer is not complete](#when-an-answer-is-not-complete): [loading](#loading), [code that is left
   out](#code-that-is-left-out), [what is not found out](#what-is-not-found-out), [all notes](#all-notes)
 - [Changes of the files](#changes-of-the-files)
-- [Errors](#errors)
+- [Errors](#errors): [the log](#the-log)
 - [Server processes](#server-processes): [start and end](#start-and-end), [environment](#environment),
   [dependencies](#dependencies), [what they write](#what-they-write), [stopping](#stopping), [Windows](#windows),
   [servers that misbehave](#servers-that-misbehave)
@@ -53,11 +53,12 @@ one when they need it.
 | `init_ms` | 30 000 | 1 to 3 600 000 | How long a server may take from its start until it has answered `initialize`. |
 | `wait_ms` | 60 000 | 1 to 3 600 000 | How long a call waits for a server that is still loading or checking. |
 | `stop_ms` | 2000 | 1 to 3 600 000 | How long a server has to answer `shutdown`, then to exit, then to exit after SIGTERM. |
-| `idle_ms` | 600 000 | 1 to 3 600 000 | A server that nobody asked for this long is stopped. A check is given up after this time too. |
+| `idle_ms` | 600 000 | 1 to 3 600 000 | A server that nobody asked for this long is stopped. |
 | `max_running` | 4 | 1 to 64 | How many servers run at the same time. |
 
 - A server name is 1 to 64 characters of `A-Z a-z 0-9 _ - .`. Notes and errors use it.
 - A call never waits beyond its own deadline: it answers 2 s before it, or at half of a deadline under 4 s.
+- A check that takes longer than `idle_ms` is given up. A call that waits for it then fails with `tool_failed`.
 - `wait_ms` is worth raising for a large Rust workspace, whose first check with cargo takes longer than a minute. See
   [time and memory](#time-and-memory).
 
@@ -71,7 +72,7 @@ A server needs a `preset`, or a `command` and `files`.
 | `command` | array of strings | the preset's | The program and its arguments. Never run through a shell. |
 | `files` | object: extension → language identifier | the preset's | The files the server handles. |
 | `env` | object: variable → string or `{"from": NAME}` | `{}` | Added to the [environment](#environment) and to the preset's variables. |
-| `initialization_options` | any JSON | the preset's | `initializationOptions` of the protocol, merged into the preset's, object by object. |
+| `initialization_options` | object | the preset's | `initializationOptions` of the protocol, merged into the preset's, object by object. |
 | `settings` | object | | What the server gets when it asks for its configuration (`workspace/configuration`). A server without a preset is also sent all of it once after its start (`workspace/didChangeConfiguration`). |
 
 - **`command`**: the first item is looked up on the `PATH` unless it has a path separator.
@@ -95,11 +96,15 @@ wrong answers without a sign: when the server is ready, how it learns of a chang
 | Preset | Files | Install | Tested with |
 |---|---|---|---|
 | `rust-analyzer` | `rs` | `rustup component add rust-analyzer rust-src` | rust-analyzer 1.97.0 and 1.100.1 |
-| `gopls` | `go` | `go install golang.org/x/tools/gopls@latest` | gopls 0.20.0, Go 1.24.7 |
+| `gopls` | `go` | `go install golang.org/x/tools/gopls@latest` | gopls 0.20.0 and 0.25.0, Go 1.24.7 |
 | `pyright` | `py`, `pyi` | `npm install -g pyright` | pyright 1.1.414 |
 | `typescript-language-server` | `ts`, `mts`, `cts`, `tsx`, `js`, `mjs`, `cjs`, `jsx` | `npm install -g typescript-language-server typescript@5` | 6.1.0 with TypeScript 5.9.3 |
 
-- **Rust** needs `rust-src`, the source of the standard library. Without it `rust-analyzer` tries to download it.
+- **Rust** needs `rust-src`, the source of the standard library. Without it `rust-analyzer` tries to download it. A
+  project with a `rust-toolchain.toml` uses its own toolchain. Run the command once more inside of the project.
+- **Go**: `go install` puts `gopls` into `~/go/bin`, unless `GOBIN` or `GOPATH` is set. That directory must be on the
+  `PATH`, and so must `go`. gopls 0.25.0 needs Go 1.27 to be built. Go fetches it by itself, unless `GOTOOLCHAIN` is
+  `local`.
 - **TypeScript** must be a version that has `tsserver.js`, such as 5. Version 7 has none. The one that is installed
   beside the server is used, never the one in the workspace: that would be code of the project. It is looked for beside
   the program that is started, so on the `PATH` that you gave in `env`, if you did. Without one the server is not
@@ -110,7 +115,7 @@ wrong answers without a sign: when the server is ready, how it learns of a chang
 
 | Preset | Command | Variables |
 |---|---|---|
-| `rust-analyzer` | `rust-analyzer` | `CARGO_NET_OFFLINE=true`, `RUSTUP_AUTO_INSTALL=0` |
+| `rust-analyzer` | `rust-analyzer` | `CARGO_NET_OFFLINE=true`, `RUSTUP_AUTO_INSTALL=0`, `RUSTC_ICE=0` |
 | `gopls` | `gopls` | `GOPROXY=off`, `GOTOOLCHAIN=local` |
 | `pyright` | `pyright-langserver --stdio` | |
 | `typescript-language-server` | `typescript-language-server --stdio` | |
@@ -141,14 +146,15 @@ A server without a preset is asked in the same way, with these differences:
   gets one small request (`textDocument/hover`). If it does not answer that within `wait_ms`, the note is
   `is still loading the project`.
 - Diagnostics are asked for if it answers `textDocument/diagnostic`. Else they are what it pushes for open files, up to
-  90 at a time. Some servers push nothing for a file without problems. For those the call waits 5 s, so 200 files take
-  10 to 15 s, and the note says that errors may be missing or that what is listed may be older than the last change.
+  90 at a time. Some servers push nothing for a file without problems. For those the call waits 5 s for each 90 files,
+  so 200 files take about 15 s. The note says that errors may be missing or that what is listed may be older than the
+  last change.
 
 These were tried on Linux:
 
 | Language | Configuration | Tried with | What it answers | What else it needs, and what it writes |
 |---|---|---|---|---|
-| C and C++ | `{"command": ["clangd"], "files": {"c": "c", "h": "cpp", "cc": "cpp", "cpp": "cpp", "hpp": "cpp"}}` | clangd 18.1.3, with `cpp` and `h` | All four. Errors in files that nobody touched are found. | `compile_commands.json` in the project directory or in `build`. Writes `.cache/clangd`. |
+| C and C++ | `{"command": ["clangd"], "files": {"c": "c", "h": "cpp", "cc": "cpp", "cpp": "cpp", "hpp": "cpp"}}` | clangd 18.1.3 and 21.1.8, with `cpp` and `h` | All four. Errors in files that nobody touched are found. | `compile_commands.json` in the project directory or in `build`. CMake writes it with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`. Writes `.cache/clangd`. |
 | Ruby | `{"command": ["ruby-lsp"], "files": {"rb": "ruby"}, "env": {"GEM_HOME": {"from": "GEM_HOME"}}}` | ruby-lsp 0.26.11, Ruby 3.3.6 | All four. Diagnostics are syntax errors. | `GEM_HOME` only when the gems are in a place of their own. The first start takes 8 to 15 s. Writes `.ruby-lsp`, which has a `.gitignore` for itself. |
 | Python | `{"command": ["pylsp"], "files": {"py": "python"}}` | python-lsp-server 1.15.0 with pyflakes | Not `query`. Diagnostics look at one file at a time. | Its settings go below the member `pylsp`. |
 | Shell | `{"command": ["bash-language-server", "start"], "files": {"sh": "shellscript", "bash": "shellscript"}}` | 5.8.1, with `sh` | All four. Diagnostics need `shellcheck`, which was not tried. | |
@@ -156,6 +162,8 @@ These were tried on Linux:
 | Lua | `{"command": ["lua-language-server"], "files": {"lua": "lua"}}` | 3.15.0 | All four. It pushes nothing for files without problems. | |
 | Zig | `{"command": ["zls"], "files": {"zig": "zig"}}` | zls 0.14.0, Zig 0.14.1 | Not `query`. References only in files that it has read. Diagnostics are syntax errors. | The version that fits your Zig, and `zig` on the `PATH`. The first question takes 6 to 10 s. Writes `.zig-cache`. |
 
+- **Empty answers.** The note `gives no sign that it has read the whole project` is always there. When there is nothing
+  to see even after a while, the server often lacks a file that describes the project, such as `compile_commands.json`.
 - **A server may leave files in the project**, such as `.cache` or `.zig-cache`. Unless they are ignored, they count as
   content: the revision changes between two questions, and they are in the diff of a run. Put the directory in
   `.gitignore` first, or in the workspace option [`ignore`](tools.md#options).
@@ -184,13 +192,14 @@ are idempotent, so a call whose answer was lost may be repeated. They need a wor
 
 - **`path`**: a file of the workspace, with `/`, as `workspace.search` prints it. An ignored file, a file outside the
   workspace and a symbolic link are refused.
-- **`line`**: counted from 1.
-- **`symbol`**: the name as it stands on that line. The first place where it is a whole word counts. For a later one,
-  put what stands directly before it in front: `= timeout` in `self.timeout = timeout`. In JavaScript and TypeScript `$`
-  belongs to a name. Of `a::b` and `a.b` the last part is asked about.
+- **`line`**: counted from 1. `line` and `limit` are whole numbers. `1.0` is taken as `1`.
+- **`symbol`**: the name as it stands on that line. The first place where it is a whole word counts. When there is none,
+  the first place where it is part of a word does. For a later one, put what stands directly before it in front:
+  `= timeout` in `self.timeout = timeout`. In JavaScript and TypeScript `$` belongs to a name. Of `a::b` and `a.b` the
+  last part is asked about.
 - **`query`**: a part of a name, in any case of letters. Of `a::b` and `a.b` the last part is used. Names that are
   equal to it come first.
-- **`limit`**: 1 to 1000, default 100. An outline (`code.symbols` with `path`) without a `limit` is not cut.
+- **`limit`**: 1 to 1000, default 100. An outline (`code.symbols` with `path`) without a `limit` is cut only at 54 KiB.
 
 Every configured server that handles a file of the workspace gets a `query`, or a `code.diagnostics` without a path. One
 that cannot be asked is named in the note, and the others still answer.
@@ -210,38 +219,49 @@ that cannot be asked is named in the note, and the others still answer.
 
 | Member | When | Meaning |
 |---|---|---|
-| `locations` | definition, references | `path`, `line`, `column` and the `text` of the line. Outside the workspace only `external`, an absolute path, and `line`. |
+| `locations` | definition, references | `path`, `line`, `column` and the `text` of the line. Outside the workspace, and in ignored files such as `node_modules`, only `external`, an absolute path, and `line`. |
 | `symbols` | symbols | `name`, `kind`, `path`, `line`, and if the server says them `container` and `end_line` |
 | `diagnostics` | diagnostics | `path`, `line`, `column`, `severity` (`error` or `warning`), `message`, and if there are any `code` and `source` |
-| `complete` | always | `true`: the server has read the project, and nothing is known to be missing except what `more` says. `also_in` can still name files to look at: see [below](#complete-and-also_in). |
+| `complete` | always | `true`: the server has read the project, and nothing is known to be missing except what `more` says. `also_in` can still name lines to look at: see [below](#complete-and-also_in). |
 | `note` | when `complete` is `false` | Why, and what to do instead |
 | `more` | when it is `true` | The list was cut at `limit`, or at 54 KiB together with `also_in` |
-| `also_in` | references, when there are such files | Up to 20 files that contain the name as a whole word but no place of `locations`, also none that was cut |
+| `also_in` | references, when there are such lines | Up to 20 files with lines that have the name as a whole word but no place, also none that was cut: `path`, up to 10 `lines`, and `more` (`true`) when the file has others |
 | `also_in_count` | when not all of these are listed | How many there are |
 | `revision` | always | The revision of the workspace that the answer is about |
 
 - Lines and columns count from 1, columns in characters. A line ends at a line feed, as for the other tools. `pyright`
   also ends one at a carriage return that stands alone, and the TypeScript server at that and at U+2028 and U+2029. In a
-  file with such a character the lines after it do not fit: the lines in an answer are too high, and a question finds
-  nothing.
+  file with such a character the lines in an answer are too high. A question about a symbol after it may be asked about
+  another one: the answer then has a note and `complete: false`. `code.symbols` and `code.diagnostics` have no note.
+- With `pyright`, `column` is one too high in the first line of a file that begins with a byte order mark and is not
+  open in the server. The line and the text are right.
 - Locations are sorted by path and line, diagnostics too, with all errors first. Each is listed once. An outline is in
   the order of the file.
 - A `text` is cut at 200 characters, a message at 1000, a name at 200, a note at 1000.
-- `kind` is the name that the protocol has for it: `function`, `struct`, `class`, `method`, `enum member`, ...
+- `kind` is the name that the protocol has for it: `function`, `struct`, `class`, `method`, `enum member`, ... For a
+  `query`, the TypeScript server gives its own names: `const`, `let`, `type`, `alias`, `getter`, ...
 - References include the definition.
 
 ### `complete` and `also_in`
 
 `complete: true` means that the server has read the project and that nothing is known to be missing. It does not promise
 that there is no other use. A server does not see [every use](#what-is-not-found-out), and one that it does not see may
-be in a file of `also_in`. **So look at the files of `also_in` before you rename or remove something.**
+be on a line of `also_in`. **So look at the lines of `also_in` before you rename or remove something.**
 
-- `also_in` names files that contain the name as a whole word, but where the server finds no use. Such a file has
-  another symbol of that name, a comment, a string, or a use that the server cannot see.
+- `also_in` lists, by file, the lines that have the name as a whole word and that the server does not count as a use:
+  `{"path": "a.py", "lines": [7, 11]}`. Such a line has another symbol of that name, a comment, a string, or a use that
+  the server cannot see. Files of `locations` can be in it too.
+- A line with a place is not listed, also when it has the name twice or when `limit` cut the place.
+- At most 20 files are listed, and 10 lines of each. `more: true` says that the file has others. `also_in_count` counts
+  the files when not all are listed.
+- An import or export can give a thing another name with `as` (Python, TypeScript, JavaScript, Rust). That name is
+  looked for too, when the line that gives it is a place of the answer. This is one step, and at most five names: a name
+  that is given to the new name is not looked for. A default import under another name (`import b from "./a"`) is not
+  looked for either. Search for the imports of the file.
 - `also_in` does not make `complete` false.
 - Looked at are the files that the server handles, for TypeScript also `.vue`, `.svelte`, `.astro`, `.html` and `.mdx`,
-  for Python also `.ipynb` and `.pyx`. A file that is larger than 2 MiB counts as having the name.
-- Not looked at are all other files, such as documentation and configuration, and files below `vendor` of a Go module.
+  for Python also `.ipynb` and `.pyx`. A file that is larger than 2 MiB is listed without lines and with `more: true`.
+- Not looked at are all other files, such as documentation and configuration, and vendored files of a Go module.
 
 ### Diagnostics
 
@@ -254,7 +274,15 @@ be in a file of `also_in`. **So look at the files of `also_in` before you rename
   and its result is kept.
 - **Broken callers are found.** After a change, `code.diagnostics` without a path also lists the errors in files that
   nobody touched. A server without a preset may not look for them.
-- **`cargo check` stops at a broken crate.** Crates that depend on it are not checked, and the note says so.
+- **`cargo check` stops at a broken crate.** Crates that depend on it are not checked. The note says so, and names the
+  first error and its file.
+- **Errors without a place are not seen.** `rust-analyzer` does not pass on an error of cargo that belongs to no line of
+  a `.rs` file: a missing `#[panic_handler]`, a full disk, an error in an included file with another ending. The list
+  can then be empty and `complete` be `true` although `cargo check` fails. Only a [check](tools.md#checks) shows them.
+- **What only the server takes for an error.** When `cargo check` finds no error anywhere, an error that only
+  `rust-analyzer` finds in the file of `path` is not listed. The answer is not complete, and the note quotes the error.
+  Either the server is wrong, or cargo does not build the file, as with an example whose `required-features` are off.
+  Without `path` nothing is said of such a file.
 - **One check at a time.** A second call joins the check that is running. A change of the files ends it, and the call
   starts another. When nothing has changed, the last result is used.
 - **Many files.** Without `path`, at most 200 files are asked about for each server that is asked file by file, the
@@ -286,10 +314,13 @@ A server answers about what is built, and says nothing of the rest. The tools lo
 - **Files that are not built.** In Rust: a file that no `mod` includes, or one behind a `cfg` that is not set. In Go: a
   file for another system or build tag. `code.references` is not complete when such a file contains the name,
   `code.symbols` when it contains the text, and `code.diagnostics` without a path when there is one at all.
+- **Files that Go leaves out by name.** Like `go build ./...`, `code.diagnostics` without a path leaves out directories
+  and files named `testdata` or beginning with `_` or `.`, and says nothing of it. Ask about them with `path`.
 - **Files in no project.** In Rust and Go, files outside of every package or module. In TypeScript, files that no
-  project has are opened, up to 20, and are then part of the answers. When there are more, one of each directory is
-  opened, which loads most projects. A file that is still in none is named when it contains the name or the text, and by
-  `code.diagnostics` without a path in any case.
+  project has are opened, up to 70 together with the file that is kept open for each project, and are then part of the
+  answers. The first answer takes longer for it. When there are more, one of each directory is opened, which loads most
+  projects. A file that is still in none is named when it contains the name or the text, and by `code.diagnostics`
+  without a path in any case. A JavaScript project with more files needs a `jsconfig.json` for complete answers.
 - **Files that the configuration leaves out**, for `pyright`: `include` and `exclude`. The server is asked about each
   file that contains the name or the text, and the note names what it left out. A file that was changed since the server
   was started is open, and part of the answers.
@@ -297,26 +328,35 @@ A server answers about what is built, and says nothing of the rest. The tools lo
   Go. A Rust package below another one without `[workspace]` is a project of its own, unless the upper one uses it by
   its path. In Rust and Go, a server looks in one project at a time: when another project uses the code, as a path
   dependency outside of the cargo workspace does, the note names the directory.
-- **Files below `vendor`** of a Go module are dependencies. `code.diagnostics` without a path does not list them, and
-  they are not said to be left out. Ask about them with `path`.
+- **Files below `vendor`** are dependencies when `go mod vendor` or `go work vendor` made the directory: it lies beside
+  a `go.mod` or `go.work` and has a `modules.txt`. `code.diagnostics` without a path does not list them, and they are
+  not said to be left out. Ask about them with `path`. Another directory named `vendor`, such as `internal/vendor`, is code
+  of the project. `gopls` does not search it, so the answer is not complete and names it.
+
+When every Go file is said to be left out, look whether `go` is on the `PATH` of the server.
 
 ### What is not found out
 
-`complete` is about files, not about single uses. `also_in` names the files where a use may be that the server does not
+`complete` is about files, not about single uses. `also_in` names the lines where a use may be that the server does not
 see. Such uses are:
 
 - a method call on a value whose type the server does not know, as in Python without annotations;
 - a method call in a function or block that a `cfg` switches off, in the arguments of a macro that drops them, or in a
   comment;
+- a call of a method through its trait, interface or base class, or of one that overrides it: ask about the method there
+  too;
+- a use behind another name that the server does not follow: `pyright` and `rust-analyzer` do not count the uses of a
+  name given with `as`;
 - a use through text, such as reflection or `getattr`;
 - a use in a file that is not in the language of the server, such as a `.vue` file;
-- a use behind an import that the server cannot resolve;
+- a use behind an import that the server cannot resolve. For Go the answer is not complete then, and the note names the
+  import;
+- in Rust, a use in the body of a macro, and in a file that `include!` takes in;
 - in Rust, a use in another crate that includes the same module file, such as `tests/common/mod.rs`;
 - in Python, a use in a file that `exclude` names but that a file of the project imports.
 
-`also_in` holds files where the server finds no use at all. A use that it does not see in a file with other uses is not
-named: search in the files of `locations` too when you rename something. `code.symbols` with a `query` does not look
-into files that the server does not handle, and does not say so.
+Not listed in `also_in` are a second use on a line that has a place, and a use without the name. `code.symbols` with a
+`query` does not look into files that the server does not handle, and does not say so.
 
 ### All notes
 
@@ -325,10 +365,11 @@ Each begins with the name of the server, unless it says otherwise. `...` stands 
 | Note | What to do |
 |---|---|
 | `is still loading the project`, `is still checking the code`, `the check with cargo is still running` | Ask again later, or raise `wait_ms`. |
-| `is busy with another question`, `did not answer in time` | Ask again later. |
+| `is busy with another question`, `did not answer in time`, `is started again` | Ask again later. |
 | `N language servers are running and busy` | Ask again, or raise `max_running`. |
-| `left out ...: it reports a problem (...)` | The project does not load. Correct it, or fetch the dependencies. This reason comes before the three below. |
-| `left out ...: nothing in the build includes it, or it is for another system, tag or feature` | Rust and Go. Search the file that it names. |
+| `left out ...: it reports a problem (...)` | The project does not load. Correct it, or fetch the dependencies. This reason comes before the four below. |
+| `left out ...: nothing in the build includes it, or it is for another system or feature` | Rust. Search the file that it names. |
+| `left out ...: nothing in the build includes it, it is for another system or tag, or it is below a directory named vendor` | Go. The same. |
 | `left out ...: no project it has loaded includes it` | TypeScript. The same. |
 | `left out ...: its configuration does not include it` | `pyright`. The same. |
 | `left out N of its files that are in no project it has loaded` | Rust and Go. The same. |
@@ -336,9 +377,12 @@ Each begins with the name of the server, unless it says otherwise. `...` stands 
 | `was told of N projects only, and there are M` | Rust and Go. Search. |
 | `the project ... is too large for the server to analyse` | TypeScript. Search. |
 | `finds nothing for "..." there` | The name may come from a dependency that is not installed, or from code that is not reached. |
-| `reports a problem (...)` | The project does not load: the text is the server's. Correct it, or fetch the dependencies. |
+| `reports a problem (...)` | The project does not load: the text is the server's. Correct it, or fetch the dependencies. In Go also an import that cannot be resolved: uses in code that depends on it are not found. |
 | `cargo check could not run (...)` | The same. The text is cargo's. |
-| `cargo does not check code that depends on a crate with errors` | Correct the errors that are listed first. |
+| `cargo does not check code that depends on a crate with errors (...)` | Correct the error that it names, and ask again. |
+| `cargo finds no error, but the server does in line N (...)` | Look at the line. Run a check that builds the file. |
+| `"..." is another name for "...", given in ...; ask at "..." there for all uses` | The server lists only the uses of the name that you asked about. Ask at the first name, in the line that the note names. For a default export: ask where it is defined. |
+| `also ends a line at a character that is in this file before the symbol, ...` | `pyright` and TypeScript. Search, or remove the character: see [lines](#answers). |
 | `lists at most N symbols for a name` | Ask with more of the name. |
 | `N files were left out; ask about them with path` | Ask about them with `path`. |
 | `N files could not be checked, such as ...` | The reason is there: an error of the server, or `it is larger than 2 MiB or not UTF-8 text`. |
@@ -347,15 +391,15 @@ Each begins with the name of the server, unless it says otherwise. `...` stands 
 | `has said nothing since the last change about ..., so what is listed may be older` | Ask again, or run a check. |
 | `has said nothing about ..., so there may be errors that are not listed` | Some servers say nothing of a file without problems. A check tells. |
 | `the files changed while the servers were asked` | Ask again. |
-| `gives no sign that it has read the whole project` | It has no preset. Ask again in a moment. See [other servers](#other-servers). |
+| `gives no sign that it has read the whole project` | It has no preset, so this note is always there. When the list is empty, ask again in a moment. See [other servers](#other-servers). |
 | `... could not be asked: ...` | One of several servers failed, for the reason given. |
 | `... is larger than 2 MiB or not UTF-8 text, so ... is not asked about it` | Search the file. |
 | `no configured language server handles a file of this workspace` | |
 
-A note ends with what helps. When a server needs more time, that is `use workspace.search now, or ask again later`. For
-`code.diagnostics` it is a [check](tools.md#checks) (`only a check shows all errors`), since a search by text finds no
-errors. The note of an outline ends without advice, or with `ask again later`. Two notes say `use workspace.search` for
-every tool: that a file is too large, and that the server cannot do something.
+An answer can have several notes, separated by a full stop. A note ends with what helps. When a server needs more time,
+that is `use workspace.search now, or ask again later`. For `code.diagnostics` it is a [check](tools.md#checks) (`only a
+check shows all errors`), since a search by text finds no errors. The note of an outline ends without advice, or with
+`ask again later`.
 
 ## Changes of the files
 
@@ -371,17 +415,21 @@ answer is about this state, and `revision` names it.
 
 How newly installed packages are noticed:
 
-- **TypeScript**: by `node_modules` of the workspace directory and of the projects (the first 50).
+- **TypeScript**: by `node_modules` of the workspace directory, of the projects and of every directory with a
+  `package.json` (the first 50), and of the directories above the workspace. A package that is written by hand into a
+  scope that is there, such as `node_modules/@types`, or over one that is there, is not noticed. Change a file in
+  `node_modules` itself, or start your program again.
 - **Python**: by the `site-packages` of
-  - the virtual environments in the workspace directory or in that of a project, or one directory below;
+  - the virtual environments directly in the workspace directory or in the directory of a project (one with
+    `pyrightconfig.json` or `pyproject.toml`), or that directory itself;
   - the environment in `VIRTUAL_ENV`;
   - the Python in `python.pythonPath`, or else the first on the `PATH` of the server;
   - the user (`~/.local`) and the system (`/usr/local`).
 
   Not seen are a Python behind a shim such as pyenv's, packages of the user on macOS and Windows, and environments
   elsewhere.
-- **Rust and Go** load the project again with the next question after diagnostics that showed something missing. So what
-  you fetched is seen.
+- **Rust and Go** load the project again with each question about the whole workspace while something is missing. So
+  what you fetched is seen. When loading takes more than 2 s, they do so only after ten times as long.
 
 ## Errors
 
@@ -391,8 +439,8 @@ The codes below reach the controller as they are. `reason` is `data.reason`.
 |---|---|
 | A wrong argument, or both or none of `path` and `query` | `validation_failed`, `data.stage` `input`, `data.path` where it is about one argument |
 | `symbol` is not on the line | `validation_failed`. The message quotes the line. |
-| No server handles the file; the file is ignored, or a symbolic link | `validation_failed`, `data.file` |
-| There is no such file | `not_found` |
+| No server handles the file; the file is ignored, a symbolic link, or outside the workspace | `validation_failed`, `data.file` |
+| There is no such file | `not_found`, `data.file` |
 | The run has no workspace, or none on a directory | `tool_failed` |
 | The program is not installed | `tool_failed`, `data.program`. Not retryable. |
 | The server cannot be started: it exits, refuses `initialize`, or does not answer within `init_ms` | `tool_failed`, reason `server_unavailable`, retryable |
@@ -400,11 +448,36 @@ The codes below reach the controller as they are. `reason` is `data.reason`.
 | The server is stopped while it is asked | `tool_failed`, reason `server_stopped`, retryable |
 | The server ended three times within a minute of its start | `tool_failed`, reason `server_keeps_ending`. It is not started again for a minute. |
 | The server answers with an error | `tool_failed` with its message |
+| The server's check takes longer than `idle_ms` | `tool_failed` |
+| The run has ended, and its workspace is deleted | `not_found`, `data.workspace` |
+| `LanguageServers::stop` was called before | `tool_failed` |
 | The call was cancelled | `cancelled` |
 
-Messages end with what the model can do instead, such as `use workspace.search instead`. When the server ran but did not
-get as far as an answer to `initialize`, they say that what it wrote is in the log. They never contain the standard
-error itself: its last 8 KiB go to the log of `LanguageServers::with_log`, or of the runtime with `--log`.
+When a server is missing, cannot be started, exits or is stopped, the message ends with what the model can do instead,
+such as `use workspace.search instead`. When the server ran but did not get as far as an answer to `initialize`, the
+message says that what it wrote is in the log.
+
+### The log
+
+The log says that a server could not be started, exited by itself, or was stopped for a fault. With it comes the end of
+the server's standard error, at most 8 KiB. The errors of the tools never contain that text. A server that is missing,
+or that Reins stops as planned, is not in the log.
+
+The runtime writes the log to its standard error when it is started with `--log`. To see it:
+
+| Language | Where it is set |
+|---|---|
+| Python | `runtime_options={"log": True, "stderr": sys.stderr, "settings": "settings.json"}` |
+| Go | `Runtime: reins.Options{Args: []string{"--log", "--settings", "settings.json"}, Stderr: os.Stderr}` |
+| TypeScript | `runtime: { runtimeLog: true, stderr: (text) => process.stderr.write(text), settings: "settings.json" }` |
+| Rust | `LanguageServers::with_log(options, executor, \|text\| eprintln!("{text}"))` |
+
+A server that was started with a wrong argument looks like this there:
+
+```text
+reins-runtime: [language servers] rust cannot be started: it exited before it answered initialize. The end of its standard error:
+reins-runtime: [language servers] unexpected flag: `--nope`
+```
 
 ## Server processes
 
@@ -417,8 +490,8 @@ It ends
 
 - after `idle_ms` without a question;
 - when `max_running` servers run and another one is needed: the one that was used longest ago goes, if it is idle;
-- with its disposable workspace, when you wrap the workspaces in `LanguageServers::guard`. Questions of the run that
-  have no answer yet then fail with `not_found`, and no server is started for them;
+- with its disposable workspace, when you wrap the workspaces in `LanguageServers::guard`. Questions that the server
+  already has then fail with `server_stopped`. Those that wait fail with `not_found`, and no server is started for them;
 - with `LanguageServers::stop`, or when the last reference to it is dropped.
 
 ### Environment
@@ -427,8 +500,10 @@ Servers are started by the [`Executor`](tools.md#a-program-that-stays) of `reins
 
 - the [variables that every command gets](tools.md#what-every-command-gets), such as `PATH` and `HOME`;
 - the preset's variables, then `env`;
-- a temporary directory of their own (`TMPDIR`, `TEMP` and `TMP`), which is deleted when they end. When your program is
-  killed, it stays: a directory `reins-lsp-*` in the temporary directory of the system.
+- a temporary directory of their own, which is deleted when they end. When your program is killed, it stays: a directory
+  `reins-lsp-*` in the temporary directory of the system. `TMPDIR`, `TEMP` and `TMP` name it, also when `env` has them;
+- for `rust-analyzer`, `CARGO_RESOLVER_LOCKFILE_PATH`: a place outside the workspace for the `Cargo.lock` of a project
+  that has none.
 
 Nothing else is passed on. A toolchain outside its usual place needs its variable. This holds for `CARGO_HOME`,
 `RUSTUP_HOME`, `GOPATH` and `GOMODCACHE`, and for a proxy (`HTTPS_PROXY`) when the server may download:
@@ -444,9 +519,9 @@ Servers read the dependencies that are installed. The presets for Rust and Go do
 | Missing | What you see |
 |---|---|
 | A crate | `rust-analyzer` still answers about the code of the project, with the note `reports a problem (...)`. `cargo check` does not run. |
-| A Go module | Uses in the module are complete. The definition of a name from the missing module `finds nothing`. Diagnostics have the error `could not import`. |
-| A Python package | The same as in Go. The error is `Import "..." could not be resolved`. |
-| An npm package | Uses in the project are complete, as far as the imports lead to code of the project. `also_in` names the files where they do not. The definition of a name from the package is the line that imports it. The error is `Cannot find module`. |
+| A Go module | Uses in code that depends on the module may be missing: `code.references` has `complete: false` and the note `reports a problem (could not import ...)`. The definition of a name from the module `finds nothing`. Diagnostics have the error `could not import`. |
+| A Python package | Uses in the project are complete. The definition of a name from the package `finds nothing`. The error is `Import "..." could not be resolved`. |
+| An npm package | Uses in the project are complete, as far as the imports lead to code of the project. `also_in` names the lines where they do not. The definition of a name from the package is the line that imports it. The error is `Cannot find module`. |
 
 To let a server download, change the variables of the preset:
 
@@ -563,7 +638,7 @@ The crate needs Rust 1.89. The crate `reins` has it as `reins::lsp`, behind the 
 | Item | What it is |
 |---|---|
 | `LanguageServers::new(options, executor)` | The servers of a program, made once and used by every run. Nothing starts yet. Fails with `ConfigError { path, message }`. |
-| `LanguageServers::with_log(options, executor, log)` | The same. `log` gets a text when a server ends by itself. |
+| `LanguageServers::with_log(options, executor, log)` | The same. `log` is called with the texts of [the log](#the-log). |
 | `LanguageServers::tools` | The four tools, or none without a server. |
 | `LanguageServers::guard(workspaces)` | Your `WorkspaceProvider`, which now stops the servers of a workspace before it deletes the directory. |
 | `LanguageServers::release(run)` | Stop the servers of the run's disposable workspaces. |
@@ -599,7 +674,7 @@ server, add a part of its name: `real_gopls`.
 - **Other versions of the servers** than those [above](#install) are not tested. The check for Go code that is left out
   uses two commands of `gopls`, `gopls.packages` and `gopls.list_imports`. With a version that does not have them,
   answers about the whole workspace are never complete. That Go loads a project again uses a rule of `gopls` for
-  `vendor/modules.txt`, seen with 0.20.0.
+  `vendor/modules.txt`, seen with 0.20.0 and 0.25.0.
 - **No sandbox** and no resource limits. A server runs code of the project with your permissions.
 - **Reading only.** There is no rename, no formatting, no quick fix, no call hierarchy and no completion.
 - **Ignored files** are not asked about. In a disposable copy they are missing, `node_modules` and `.venv` too, unless

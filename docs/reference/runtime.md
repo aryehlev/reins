@@ -111,9 +111,9 @@ language server that is not installed stops nothing: its tools say so ([Language
 - With `--log`, each line a worker writes to its standard error is forwarded as
   `reins-runtime: [the worker <name> of run <run>] <line>`, and one of an MCP server as
   `reins-runtime: [the MCP server <name>] stderr: <line>`. Without `--log` they are discarded.
-- With `--log`, a language server that exits by itself is reported in lines that start with
-  `reins-runtime: [language servers] `: its name, and the end of its standard error, at most 8 KiB. Nothing else of what
-  it writes there is kept.
+- With `--log`, a language server that cannot be started, exits by itself or is stopped for a fault is reported in lines
+  that start with `reins-runtime: [language servers] `: its name, and the end of its standard error, at most 8 KiB.
+  Nothing else of what it writes there is kept. One that is not installed is not reported: only the tool says so.
 - Workers never block on standard error: it is always read. Bytes that are not UTF-8 become U+FFFD. A line over 8 KiB is
   cut (`... (<n> more bytes)`), and a last line without a line feed is still forwarded.
 - Log lines are written synchronously: with `--log`, the host must read the runtime's standard error.

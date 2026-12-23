@@ -12,8 +12,10 @@ use crate::text::{cut, lines, shown, to_column, word_of};
 
 /// The most the lists of an answer may take, as JSON. The rest of it stays below 6 KiB.
 const MAX_ITEMS_BYTES: usize = 54 * 1024;
-/// How many files with the name are listed beside the places, and the most they may take of that.
+/// How many files with the name are listed beside the places, how many lines of each, and the most
+/// they may take of that.
 const MAX_ALSO_IN: usize = 20;
+const MAX_ALSO_IN_LINES: usize = 10;
 const MAX_ALSO_IN_BYTES: usize = 8 * 1024;
 const MAX_MESSAGE_CHARS: usize = 1000;
 const MAX_NAME_CHARS: usize = 200;
@@ -38,7 +40,9 @@ pub(crate) struct Spot {
 
 fn number(value: &Value) -> usize {
     let number = value.as_u64().unwrap_or(0);
-    usize::try_from(number).unwrap_or(usize::MAX - 1)
+    usize::try_from(number)
+        .unwrap_or(usize::MAX)
+        .min(usize::MAX - 1)
 }
 
 impl Spot {
@@ -48,6 +52,14 @@ impl Spot {
             file,
             line: number(&start["line"]),
             character: number(&start["character"]),
+        }
+    }
+
+    /// The file, when it is one of the workspace, and the line.
+    pub fn inside(&self) -> Option<(&str, usize)> {
+        match &self.file {
+            File::Inside(path) => Some((path, self.line)),
+            File::Outside(_) => None,
         }
     }
 
@@ -88,8 +100,8 @@ pub(crate) struct Answer {
     pub list: &'static str,
     pub items: Vec<Value>,
     pub more: bool,
-    /// Files that have the name but no place in the list.
-    pub also_in: Vec<String>,
+    /// The files with [lines that have the name](beside) but no place in the list.
+    pub also_in: Vec<Value>,
     /// Why it is not complete.
     pub note: Option<String>,
     pub revision: RevisionId,
@@ -98,11 +110,11 @@ pub(crate) struct Answer {
 impl Answer {
     pub fn into_value(mut self) -> Value {
         let mut size = 0;
-        let also_in = self.also_in.iter().take(MAX_ALSO_IN).take_while(|path| {
-            size += json!(path).to_string().len() + 1;
+        let also_in = self.also_in.iter().take(MAX_ALSO_IN).take_while(|file| {
+            size += file.to_string().len() + 1;
             size <= MAX_ALSO_IN_BYTES
         });
-        let also_in: Vec<&String> = also_in.collect();
+        let also_in: Vec<&Value> = also_in.collect();
         size = size.min(MAX_ALSO_IN_BYTES);
         let fitting = self.items.iter().take_while(|item| {
             size += item.to_string().len() + 1;
@@ -130,6 +142,19 @@ impl Answer {
         }
         value
     }
+}
+
+/// The file `path` with the name on `lines`, which count from 0. `None` when it is too large to be
+/// read.
+pub(crate) fn beside(path: &str, lines: Option<&[usize]>) -> Value {
+    let all = lines.unwrap_or_default().iter().map(|line| line + 1);
+    let listed: Vec<usize> = all.clone().take(MAX_ALSO_IN_LINES).collect();
+    let more = lines.is_none() || all.len() > listed.len();
+    let mut value = json!({"path": path, "lines": listed});
+    if more {
+        value["more"] = true.into();
+    }
+    value
 }
 
 /// Sort `items` by `key`, keep each key once and `limit` of them; whether there were more.
@@ -383,6 +408,13 @@ impl Problem {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_line_can_be_counted_from_one_wherever_it_is() {
+        let far = json!({"line": u64::MAX, "character": 0});
+        let spot = Spot::new(File::Outside("/a".to_owned()), &far);
+        assert_eq!(spot.line + 1, usize::MAX);
+    }
+
     fn spot(file: File, line: usize) -> Spot {
         Spot {
             file,
@@ -413,7 +445,7 @@ mod tests {
 
     #[test]
     fn an_answer_stays_below_the_size_a_model_is_shown() {
-        let answer = |count: usize, also_in: Vec<String>| {
+        let answer = |count: usize, also_in: Vec<Value>| {
             Answer {
                 list: "locations",
                 items: vec![json!({"text": "\"é".repeat(100)}); count],
@@ -428,15 +460,19 @@ mod tests {
         assert_eq!(small["locations"].as_array().unwrap().len(), 3);
         assert_eq!(small["complete"], false);
         assert!(small.get("more").is_none() && small.get("also_in").is_none());
-        for (length, listed) in [(100, 20), (4000, 2)] {
-            let large = answer(1000, vec!["\"".repeat(length / 2); 21]);
+        for (length, listed) in [(100, 20), (3900, 2)] {
+            let file = beside(&"\"".repeat(length / 2), Some(&[1_000_000; 11]));
+            assert_eq!(file["lines"], json!(vec![1_000_001; 10]));
+            assert_eq!(file["more"], true);
+            let large = answer(1000, vec![file; 21]);
             assert_eq!(large["more"], true);
             assert!(large.to_string().len() < 60 * 1024);
             assert!(large["locations"].as_array().unwrap().len() > 100);
             assert_eq!(large["also_in"].as_array().unwrap().len(), listed);
             assert_eq!(large["also_in_count"], 21);
         }
-        let few = answer(1, vec!["a".to_owned(); 20]);
+        let few = answer(1, vec![beside("a", Some(&[0, 2])); 20]);
+        assert_eq!(few["also_in"][19], json!({"path": "a", "lines": [1, 3]}));
         assert_eq!(few["also_in"].as_array().unwrap().len(), 20);
         assert!(few.get("also_in_count").is_none());
     }

@@ -139,6 +139,35 @@ tests![
     what_a_server_cannot_do_is_said,
     what_is_no_longer_there_is_not_listed,
     a_note_ends_with_what_helps,
+    // What a server is told, and which files count.
+    a_file_that_is_asked_about_stays_open,
+    a_directory_named_vendor_may_be_the_projects,
+    what_no_go_build_takes_is_not_checked_with_the_rest,
+    a_file_that_changed_while_it_was_read_is_told_again,
+    many_files_without_a_project_are_left_out_at_once,
+    a_file_that_was_closed_is_not_forgotten,
+    // What a server is asked once more.
+    what_comes_is_in_the_next_answer,
+    a_finished_check_is_handed_out_while_something_is_missing,
+    what_a_go_server_cannot_import_is_said_with_the_uses,
+    a_server_that_loads_slowly_is_seldom_made_to,
+    a_note_that_ended_a_check_is_not_kept,
+    // What is waited for, and what the check with cargo decides.
+    a_server_that_takes_long_to_end_is_not_called_busy,
+    a_server_that_closes_its_input_is_started_again,
+    a_file_a_server_is_silent_about_is_waited_for_as_long_as_others,
+    what_only_seems_wrong_is_no_error_when_cargo_finds_none,
+    the_first_error_of_cargo_is_named_wherever_it_is,
+    a_check_is_ended_once_it_has_begun,
+    changed_files_are_checked_first,
+    // Arguments and what a note advises.
+    a_line_may_be_a_whole_number_with_a_point,
+    a_note_about_problems_advises_no_search,
+    // Where the name is beside the places.
+    lines_with_the_name_and_no_place_are_listed,
+    a_name_that_was_given_later_is_looked_for_too,
+    a_question_about_a_name_that_was_given_later_says_so,
+    a_line_end_that_only_the_server_knows_is_said,
 ];
 
 // ----------------------------------------------------------------------------------------
@@ -345,6 +374,9 @@ impl Bench {
                 config.as_object_mut().unwrap().remove("preset");
                 config["files"] = value.clone();
                 all["servers"]["beside"] = config;
+            } else if name == "missing" {
+                // One that is not installed.
+                all["servers"]["missing"] = json!({"command": ["no-such-server"], "files": value});
             } else {
                 all[name] = value.clone();
             }
@@ -526,8 +558,8 @@ fn ask_within(
 
 /// The files an answer names beside its list.
 fn also_in(answer: &Value) -> Vec<&str> {
-    let paths = answer["also_in"].as_array().into_iter().flatten();
-    paths.map(|path| path.as_str().unwrap()).collect()
+    let files = answer["also_in"].as_array().into_iter().flatten();
+    files.map(|file| file["path"].as_str().unwrap()).collect()
 }
 
 /// The question about `cry` in line 1 of `path`.
@@ -1054,11 +1086,17 @@ async fn many_changes_start_the_server_again() {
     agree(&bench, Kind::Gopls, "a.go", "cry", "at the start").await;
     let first = bench.peer(0).await;
     let changes = "workspace/didChangeWatchedFiles";
-    let told = first.params(changes).await.len();
     for number in 0..500 {
         bench.write(&format!("many/{number}.go"), "use cry\n");
     }
     agree(&bench, Kind::Gopls, "a.go", "cry", "500 changes").await;
+    // A file with the text it had is told again, but is no change.
+    for number in 0..500 {
+        bench.write(&format!("many/{number}.go"), "use cry\n");
+    }
+    bench.write("b/b.go", "nothing\n");
+    agree(&bench, Kind::Gopls, "a.go", "cry", "the same texts").await;
+    let told = first.params(changes).await.len();
     assert_eq!(bench.starts().await, 1);
     for number in 0..501 {
         bench.write(&format!("many/{number}.go"), "nothing\n");
@@ -1067,7 +1105,7 @@ async fn many_changes_start_the_server_again() {
     assert_eq!(bench.starts().await, 2);
     first.end().await;
     // The last changes were not told: it was asked to end.
-    assert_eq!(first.params(changes).await.len(), told + 1);
+    assert_eq!(first.params(changes).await.len(), told);
     let methods = first.methods().await;
     assert_eq!(methods[methods.len() - 2..], ["shutdown", "exit"]);
 }
@@ -1099,7 +1137,7 @@ async fn projects_that_come_or_go_start_the_server_again() {
 async fn code_outside_of_what_the_server_reads_is_said() {
     // What is added to a project, what is asked, and what the note says; without a note the use
     // in the added file is found.
-    let loose: Vec<(String, &str)> = (0..21)
+    let loose: Vec<(String, &str)> = (0..70)
         .map(|n| (format!("{n}/l.ts"), "use cry\n"))
         .collect();
     let loose: Vec<(&str, &str)> = loose
@@ -1128,7 +1166,7 @@ async fn code_outside_of_what_the_server_reads_is_said() {
             vec![("x/go.mod", "replace m => ../\n"), ("x/x.go", "use cry\n")],
             Some("more than one uses the code in .;"),
         ),
-        (Kind::TypeScript, loose[..20].to_vec(), None),
+        (Kind::TypeScript, loose[..69].to_vec(), None),
         (Kind::TypeScript, other, None),
         (
             Kind::TypeScript,
@@ -1255,7 +1293,10 @@ async fn code_that_is_not_built_is_said() {
         if kind == Kind::Gopls {
             // An open file for another system is one it looks at apart from the others.
             let opened = bench.peer(0).await.params("textDocument/didOpen").await;
-            assert_eq!(opened.len(), 0);
+            assert!(!opened.is_empty());
+            for params in opened {
+                assert_eq!(params["textDocument"]["languageId"], "plaintext");
+            }
         }
     }
 }
@@ -1498,7 +1539,7 @@ async fn problems_are_the_errors_and_warnings_of_now() {
         let broken = whole && kind != Kind::RustAnalyzer;
         assert_eq!(problems(None).await, (vec![], whole), "{kind:?}");
 
-        bench.write(b, "warn hint\nuse gone\n");
+        bench.write(b, "warn hint\nuse lost\n");
         let warned = [format!("{b}:2 error"), format!("{b}:1 warning")].to_vec();
         assert_eq!(problems(None).await, (warned.clone(), broken), "{kind:?}");
         assert_eq!(problems(Some(b)).await, (warned, broken), "{kind:?}");
@@ -1942,7 +1983,7 @@ async fn run(bench: &Bench, config: Value, actions: Vec<(&'static str, Value)>) 
 
 async fn an_agent_sees_what_its_patch_changed() {
     let bench = Bench::of(Kind::Gopls, &project(Kind::Gopls)).await;
-    let patch = "--- a/b/b.go\n+++ b/b/b.go\n@@ -1 +1,2 @@\n use cry\n+use gone\n";
+    let patch = "--- a/b/b.go\n+++ b/b/b.go\n@@ -1 +1,2 @@\n use cry\n+use lost\n";
     let uses = json!({"path": "a.go", "line": 1, "symbol": "cry"});
     let actions = [
         ("code.references", uses.clone()),
@@ -1971,7 +2012,7 @@ async fn an_agent_sees_what_its_patch_changed() {
     let found = &value(3)["diagnostics"][0];
     assert_eq!(
         (&found["line"], &found["message"]),
-        (&json!(2), &json!("gone is not declared"))
+        (&json!(2), &json!("lost is not declared"))
     );
     for number in [0, 1, 3, 4] {
         assert_eq!(value(number)["complete"], true, "{output:#}");
@@ -2163,6 +2204,18 @@ async fn packages_that_come_start_the_server_again() {
     for (kind, ignored, there, come) in [
         (Kind::TypeScript, "node_modules", modules, modules),
         (
+            Kind::TypeScript,
+            "node_modules",
+            "web/package.json",
+            &format!("web/{modules}"),
+        ),
+        (
+            Kind::TypeScript,
+            "node_modules",
+            modules,
+            &format!("../{modules}"),
+        ),
+        (
             Kind::Pyright,
             "venv",
             "venv/pyvenv.cfg",
@@ -2213,7 +2266,7 @@ async fn a_project_with_something_missing_is_loaded_again() {
         let old = std::fs::read_to_string(bench.root.join(path)).unwrap();
         bench.write(path, missing);
         let one = json!({"path": declaring(kind)});
-        for (count, args) in [whole.clone(), one, whole.clone()].into_iter().enumerate() {
+        for (count, args) in (1..).zip([whole.clone(), one, whole.clone()]) {
             let answer = bench.ask("diagnostics", args).await.unwrap();
             let said = answer["complete"] == false || !items(&answer).is_empty();
             assert!(said, "{kind:?}: {answer:#}");
@@ -2231,6 +2284,7 @@ async fn a_project_with_something_missing_is_loaded_again() {
 /// Errors of a dependency are not listed, and what nothing in the build uses of it is not said.
 async fn vendored_code_is_not_the_projects() {
     let mut files = project(Kind::Gopls);
+    files.push(("vendor/modules.txt", ""));
     files.push(("vendor/dep/dep.go", "use nothing\n"));
     files.push(("vendor/dep/testdata/x.go", "use cry\n"));
     let bench = Bench::of(Kind::Gopls, &files).await;
@@ -2414,11 +2468,6 @@ async fn files_with_the_name_and_no_use_of_it_are_named() {
     let named = ["comment.ts", "large.ts", "latin.ts", "App.vue", "a.html"];
     assert_eq!(also_in(&answer), named);
     assert!(answer.get("also_in_count").is_none());
-    // A place that is not listed is one all the same.
-    let args = json!({"path": "a.ts", "line": 1, "symbol": "cry", "limit": 1});
-    let answer = bench.ask("references", args).await.unwrap();
-    assert_eq!(answer["more"], true);
-    assert_eq!(also_in(&answer), named);
     let answer = bench.ask("definition", cry("a.ts")).await.unwrap();
     assert!(answer.get("also_in").is_none());
 
@@ -2540,8 +2589,8 @@ async fn a_project_is_loaded_by_a_file_of_its_own() {
         ("x/a.ts", "use cry\n"),
         ("scripts/a.ts", "use cry\n"),
     ];
-    let own: Vec<String> = (0..20).map(|number| format!("lib/m{number}.ts")).collect();
-    let other: Vec<String> = (0..20).map(|n| format!("x/deep/lib/{n}.ts")).collect();
+    let own: Vec<String> = (0..10).map(|number| format!("lib/m{number}.ts")).collect();
+    let other: Vec<String> = (0..80).map(|n| format!("x/deep/lib/{n}.ts")).collect();
     files.extend(
         own.iter()
             .chain(&other)
@@ -2823,10 +2872,15 @@ async fn an_edit_is_sent_as_the_server_takes_it() {
             ..Behaviour::default()
         };
         let bench = Bench::new(behaviour, json!({}), &project(Kind::Plain)).await;
+        // It has read the first text when the others come.
+        agree(&bench, Kind::Plain, "a.toy", "cry", "at the start").await;
         for text in texts {
             bench.write("b.toy", text);
             let step = format!("{sync}, {text:?}");
             agree(&bench, Kind::Plain, "a.toy", "cry", &step).await;
+            // From the first text on the document is open.
+            let outline = bench.ask("symbols", json!({"path": "b.toy"})).await;
+            assert_eq!(outline.unwrap()["symbols"], json!([]));
         }
         let peer = bench.peer(0).await;
         let changes = peer.params("textDocument/didChange").await.len();
@@ -3187,5 +3241,618 @@ async fn a_note_ends_with_what_helps() {
         let answer = bench.ask(tool, args).await.unwrap();
         let expected = format!("toy is still loading the project; {end}");
         assert_eq!(note(&answer), expected, "{tool}");
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// What a server is told, and which files count
+
+/// Every changed file is opened, and more than may stay open.
+async fn a_file_that_is_asked_about_stays_open() {
+    let bench = Bench::of(Kind::Pyright, &project(Kind::Pyright)).await;
+    write_old(&bench.root.join("x.py"), "warn\n");
+    let args = json!({"path": "x.py"});
+    for round in 0..3 {
+        let found = bench.all("diagnostics", args.clone()).await;
+        assert_eq!(places(&found), ["x.py:1"], "round {round}");
+        for number in 0..101 {
+            bench.write(&format!("many/{number}.py"), &format!("# {round}\n"));
+        }
+    }
+    assert_eq!(bench.starts().await, 1);
+}
+
+/// Only what `go mod vendor` made is not: it is beside a `go.mod` and has a list of the modules.
+async fn a_directory_named_vendor_may_be_the_projects() {
+    let paths = ["b/vendor/v.go", "internal/vendor/v.go", "vendor/v.go"];
+    let mut files = project(Kind::Gopls);
+    files.extend(paths.map(|path| (path, "def order\nuse cry\nuse nothing\n")));
+    files.push(("b/vendor/modules.txt", ""));
+    let bench = Bench::of(Kind::Gopls, &files).await;
+    let left_out = "toy left out 3 files, such as b/vendor/v.go:";
+    let answer = bench.ask("references", cry("a.go")).await.unwrap();
+    assert!(note(&answer).contains(left_out), "{answer:#}");
+    assert_eq!(also_in(&answer), paths);
+    let answer = bench.ask("symbols", json!({"query": "order"})).await;
+    assert!(note(&answer.unwrap()).contains(left_out));
+    // Their errors are there, since they are asked for file by file.
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert_eq!(
+        places(&items(&answer)),
+        paths.map(|path| format!("{path}:3"))
+    );
+}
+
+async fn what_no_go_build_takes_is_not_checked_with_the_rest() {
+    let paths = ["b/testdata/x/x.go", "_old/x.go", ".made/x.go", "b/_x.go"];
+    let mut files = project(Kind::Gopls);
+    files.extend(paths.map(|path| (path, "use nothing\n")));
+    files.push(("b/_test/y.go", "//go:build other\n"));
+    files.push(("test_data/x.go", "use nothing\n"));
+    let bench = Bench::of(Kind::Gopls, &files).await;
+    let found = bench.all("diagnostics", json!({})).await;
+    assert_eq!(places(&found), ["test_data/x.go:1"]);
+    for path in paths {
+        let found = bench.all("diagnostics", json!({"path": path})).await;
+        assert_eq!(places(&found), [format!("{path}:1")]);
+    }
+}
+
+/// The server reads another text than the one that was looked at, and that comes back.
+async fn a_file_that_changed_while_it_was_read_is_told_again() {
+    let bench = Bench::of(Kind::Gopls, &project(Kind::Gopls)).await;
+    agree(&bench, Kind::Gopls, "a.go", "cry", "at the start").await;
+    let peer = bench.peer(0).await;
+    peer.order("pause").await;
+    peer.happened("paused").await;
+    let text = "\nuse cry\nuse cry\n";
+    bench.write("b/b.go", text);
+    let asking = bench.asking("references", cry("a.go"));
+    peer.happened("taken").await;
+    bench.write("b/b.go", "nothing\n");
+    peer.order("go").await;
+    let answer = asking.await.unwrap().unwrap();
+    assert_eq!(
+        places(&items(&answer)),
+        ["a.go:1"],
+        "it read the other text"
+    );
+    bench.write("b/b.go", text);
+    agree(&bench, Kind::Gopls, "a.go", "cry", "the text is back").await;
+
+    // So may what it found in all files be about another text.
+    bench.all("diagnostics", json!({})).await;
+    let asked = peer.params("textDocument/diagnostic").await.len();
+    bench.write("b/b.go", text);
+    bench.all("diagnostics", json!({})).await;
+    let again = peer.params("textDocument/diagnostic").await.len();
+    assert!(again > asked, "{again}");
+}
+
+/// All that are open are in one project then, so an open one says nothing of those beside it.
+async fn many_files_without_a_project_are_left_out_at_once() {
+    let tests: Vec<String> = (0..120).map(|number| format!("test/{number}.ts")).collect();
+    let mut files = vec![("lib/a.ts", "def cry\n")];
+    files.extend(tests.iter().map(|path| (&path[..], "use cry\n")));
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    for text in [None, None, Some("use cry\nuse cry\n")] {
+        if let Some(text) = text {
+            bench.write("test/7.ts", text);
+        }
+        let answer = bench.ask("references", cry("lib/a.ts")).await.unwrap();
+        let said = note(&answer);
+        assert!(said.contains("no project it has loaded"), "{said}");
+    }
+    let opened = bench.peer(0).await.params("textDocument/didOpen").await;
+    assert!(opened.len() < 5, "{}", opened.len());
+}
+
+/// Of a file in no project the server has only what is open.
+async fn a_file_that_was_closed_is_not_forgotten() {
+    let tests: Vec<String> = (0..75).map(|number| format!("test/{number}.ts")).collect();
+    let others: Vec<String> = (0..100).map(|number| format!("lib/{number}.ts")).collect();
+    let mut files = vec![("tsconfig.json", "only lib"), ("lib/a.ts", "def cry\n")];
+    let empty = tests.iter().chain(&others);
+    files.extend(empty.map(|path| (&path[..], "nothing\n")));
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    let answer = bench.ask("references", cry("lib/a.ts")).await.unwrap();
+    assert_eq!(places(&items(&answer)), ["lib/a.ts:1"]);
+    for path in &tests {
+        bench.write(path, "use cry\n");
+    }
+    assert_eq!(bench.uses("lib/a.ts", "cry").await, bench.truth("cry"));
+    for path in &others {
+        bench.all("symbols", json!({"path": path})).await;
+    }
+    let answer = bench.ask("references", cry("lib/a.ts")).await.unwrap();
+    assert!(places(&items(&answer)).len() < 76);
+    assert!(
+        note(&answer).contains("no project it has loaded"),
+        "{answer:#}"
+    );
+}
+
+// ----------------------------------------------------------------------------------------
+// What a server is asked once more
+
+/// For a server of each kind that says so: a file, and a text of it that needs `gone`.
+const NEEDING: [(Kind, &str, &str); 2] = [
+    (Kind::Gopls, "b/b.go", "use cry\nuse gone\n"),
+    (Kind::RustAnalyzer, "a/Cargo.toml", "gone = \"1\"\n"),
+];
+
+/// Whatever was asked since it was seen to be missing.
+async fn what_comes_is_in_the_next_answer() {
+    for (kind, path, text) in NEEDING {
+        for question in ["references", "definition", "diagnostics"] {
+            let mut files = project(kind);
+            files.push((".gitignore", "cache/\n"));
+            let bench = Bench::of(kind, &files).await;
+            assert!(bench.all("diagnostics", json!({})).await.is_empty());
+            bench.write(path, text);
+            let file = declaring(kind);
+            let answer = bench.ask("references", cry(file)).await.unwrap();
+            assert!(note(&answer).contains("gone"), "{answer:#}");
+            for (tool, args) in [
+                ("diagnostics", json!({})),
+                ("symbols", json!({"path": file})),
+                ("definition", cry(file)),
+            ] {
+                bench.ask(tool, args).await.unwrap();
+            }
+            bench.write("cache/gone.go", "def gone\n");
+            match question {
+                "references" => assert_eq!(bench.uses(file, "cry").await, bench.truth("cry")),
+                "definition" => assert_eq!(bench.all(question, cry(file)).await.len(), 1),
+                _ => assert!(bench.all(question, json!({})).await.is_empty(), "{kind:?}"),
+            }
+            assert_eq!(bench.starts().await, 1);
+        }
+    }
+}
+
+async fn a_finished_check_is_handed_out_while_something_is_missing() {
+    let behaviour = Behaviour {
+        trouble: "a build script failed".to_owned(),
+        ..checking()
+    };
+    let options = json!({"wait_ms": 2_000});
+    let bench = Bench::new(behaviour, options, &project(Kind::RustAnalyzer)).await;
+    write_old(&bench.root.join("a/src/b.rs"), "warn\n");
+    let peer = async |count| {
+        let peer = bench.peer(0).await;
+        peer.received(FLYCHECK, count).await;
+        peer
+    };
+    for count in 1..3 {
+        let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+        assert!(note(&answer).contains("still checking"), "{answer}");
+        peer(count).await.order("check").await;
+        // Also when another question comes first.
+        bench.ask("definition", cry("a/src/lib.rs")).await.unwrap();
+        let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+        assert!(note(&answer).contains("a build script failed"), "{answer}");
+        assert_eq!(places(&items(&answer)), ["a/src/b.rs:1"]);
+        // It is one of a state in which something was missing, so the next is another one.
+        assert_eq!(peer(count).await.params(FLYCHECK).await.len(), count);
+    }
+}
+
+/// What depends on it has no types, so uses are left out in other files, too.
+async fn what_a_go_server_cannot_import_is_said_with_the_uses() {
+    let bench = Bench::of(Kind::Gopls, &project(Kind::Gopls)).await;
+    bench.write("b/b.go", "use cry\nuse gone\n");
+    let answer = bench.ask("references", cry("a.go")).await.unwrap();
+    let said = "toy reports a problem (gone is not declared); use workspace.search for a full \
+                answer";
+    assert_eq!(note(&answer), said);
+    assert_eq!(places(&items(&answer)), ["a.go:1", "b/b.go:1"]);
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert!(note(&answer).starts_with("toy reports a problem (gone is not declared)"));
+    assert_eq!(places(&items(&answer)), ["b/b.go:2"]);
+    // A search by name finds what is declared all the same.
+    let named = bench.all("symbols", json!({"query": "cry"})).await;
+    assert_eq!(places(&named), ["a.go:1"]);
+}
+
+/// As with a build script that works for a long time before it fails.
+async fn a_server_that_loads_slowly_is_seldom_made_to() {
+    let reload = "rust-analyzer/reloadWorkspace";
+    let behaviour = Behaviour {
+        kind: Kind::RustAnalyzer,
+        trouble: "a build script failed".to_owned(),
+        holds: vec![reload.to_owned()],
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &project(Kind::RustAnalyzer)).await;
+    let ask = async || {
+        let answer = bench.ask("references", cry("a/src/lib.rs")).await.unwrap();
+        assert!(note(&answer).contains("a build script failed"), "{answer}");
+    };
+    // It has just loaded.
+    ask().await;
+    let peer = bench.peer(0).await;
+    assert!(peer.params(reload).await.is_empty());
+    let slow = async {
+        peer.received(reload, 1).await;
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        peer.order("answer").await;
+    };
+    tokio::join!(ask(), slow);
+    for _ in 0..3 {
+        ask().await;
+    }
+    assert_eq!(peer.params(reload).await.len(), 1);
+}
+
+async fn a_note_that_ended_a_check_is_not_kept() {
+    let behaviour = Behaviour {
+        kind: Kind::Gopls,
+        holds: vec!["textDocument/diagnostic".to_owned()],
+        ..Behaviour::default()
+    };
+    // As long as a check may go on.
+    let options = json!({"idle_ms": 2_000});
+    let bench = Bench::new(behaviour, options, &project(Kind::Gopls)).await;
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert!(note(&answer).contains("did not answer in time"), "{answer}");
+    bench.peer(0).await.order("answer").await;
+    assert!(bench.all("diagnostics", json!({})).await.is_empty());
+    assert_eq!(bench.starts().await, 1);
+}
+
+// ----------------------------------------------------------------------------------------
+// What is waited for, and what the check with cargo decides
+
+async fn a_server_that_takes_long_to_end_is_not_called_busy() {
+    let behaviour = Behaviour {
+        kind: Kind::Pyright,
+        stays: true,
+        ..Behaviour::default()
+    };
+    let options = json!({"stop_ms": 60_000, "wait_ms": 3_000});
+    let bench = Bench::new(behaviour, options, &project(Kind::Pyright)).await;
+    // It may take longer than that to start.
+    while bench.ask("definition", cry("a.py")).await.unwrap()["complete"] == false {}
+    bench.write("pyproject.toml", "");
+    let answer = bench.ask("definition", cry("a.py")).await.unwrap();
+    let said = "toy is started again; use workspace.search now, or ask again later";
+    assert_eq!(note(&answer), said);
+}
+
+async fn a_server_that_closes_its_input_is_started_again() {
+    #[cfg(unix)]
+    {
+        let mut bench = Bench::of(Kind::Plain, &project(Kind::Plain)).await;
+        // It has the first line of the first message, and answers that.
+        let answer = r#"{"jsonrpc": "2.0", "id": 1, "result": {"capabilities": {}}}"#;
+        let length = answer.len();
+        let script = format!(
+            "read line; exec 0</dev/null; printf 'Content-Length: {length}\\r\\n\\r\\n{answer}'; \
+             exec sleep 60"
+        );
+        let toy = json!({"command": ["sh", "-c", script], "files": {"toy": "toy"}});
+        let options = serde_json::from_value(json!({"stop_ms": 300, "servers": {"toy": toy}}));
+        let options = options.unwrap();
+        // The launcher of the others would keep the pipe open.
+        bench.servers = LanguageServers::new(options, Arc::new(Executor::new())).unwrap();
+        for _ in 0..2 {
+            let error = bench.ask("definition", cry("a.toy")).await.unwrap_err();
+            assert_eq!(reason(&error), "server_exited", "{error:?}");
+        }
+        bench.servers.stop().await;
+    }
+}
+
+async fn a_file_a_server_is_silent_about_is_waited_for_as_long_as_others() {
+    let behaviour = Behaviour {
+        diagnostics: "silent".to_owned(),
+        ..Behaviour::default()
+    };
+    let files = [("a.toy", "use lost\n"), ("b.toy", "nothing\n")];
+    let bench = Bench::new(behaviour, json!({"wait_ms": 5_000}), &files).await;
+    let mut asking = bench.asking("diagnostics", json!({"path": "b.toy"}));
+    let peer = bench.peer(0).await;
+    // It is busy with another file until the call, which has 60 s, is over.
+    let mut pushes = 0;
+    let answer = loop {
+        tokio::select! {
+            answer = &mut asking => break answer.unwrap().unwrap(),
+            () = tokio::time::sleep(Duration::from_secs(1)) => peer.order("push").await,
+        }
+        pushes += 1;
+    };
+    let said = "toy has said nothing about b.toy, so";
+    assert!(note(&answer).starts_with(said), "{answer}");
+    assert!(pushes < 30, "{pushes}");
+}
+
+async fn what_only_seems_wrong_is_no_error_when_cargo_finds_none() {
+    let bench = Bench::of(Kind::RustAnalyzer, &project(Kind::RustAnalyzer)).await;
+    bench.write("a/src/b.rs", "seems\nlooks\nwarn\n");
+    let args = json!({"path": "a/src/b.rs"});
+    let answer = bench.ask("diagnostics", args.clone()).await.unwrap();
+    assert_eq!(places(&items(&answer)), ["a/src/b.rs:2", "a/src/b.rs:3"]);
+    let said =
+        "cargo finds no error, but the server does in line 1 (seems wrong): it is wrong, or \
+                cargo does not build this file; only a check shows all errors";
+    assert_eq!(note(&answer), said);
+    // Cargo may not have come to this file.
+    bench.write("a/src/lib.rs", "def cry\nmod b;\nuse lost\n");
+    let answer = bench.ask("diagnostics", args).await.unwrap();
+    note(&answer);
+    assert_eq!(items(&answer).len(), 3, "{answer}");
+}
+
+async fn the_first_error_of_cargo_is_named_wherever_it_is() {
+    let mut files = project(Kind::RustAnalyzer);
+    files.extend([(".gitignore", "made.rs\n"), ("a/src/made.rs", "use lost\n")]);
+    let bench = Bench::of(Kind::RustAnalyzer, &files).await;
+    bench.write("a/src/lib.rs", "def cry\nmod b;\nmod made;\n");
+    for args in [json!({}), json!({"path": "a/src/b.rs"})] {
+        let answer = bench.ask("diagnostics", args).await.unwrap();
+        assert!(items(&answer).is_empty(), "{answer}");
+        let said = "/a/src/made.rs: lost is not declared); correct them and ask again";
+        assert!(note(&answer).ends_with(said), "{answer}");
+    }
+}
+
+async fn a_check_is_ended_once_it_has_begun() {
+    let mut behaviour = checking();
+    behaviour.holds.push("begin".to_owned());
+    let bench = Bench::new(behaviour, json!({}), &project(Kind::RustAnalyzer)).await;
+    let asking = bench.asking("diagnostics", json!({}));
+    let peer = bench.peer(0).await;
+    peer.received(FLYCHECK, 1).await;
+    // The check of the last state is not wanted any more before it has begun.
+    bench.write("a/src/b.rs", "warn\n");
+    for _ in 0..5 {
+        bench.uses("a/src/lib.rs", "cry").await;
+    }
+    peer.order("begin").await;
+    peer.received(FLYCHECK, 2).await;
+    peer.order("begin").await;
+    peer.order("check").await;
+    let answer = asking.await.unwrap().unwrap();
+    assert_eq!(places(&items(&answer)), ["a/src/b.rs:1"]);
+}
+
+async fn changed_files_are_checked_first() {
+    let behaviour = Behaviour {
+        diagnostics: "offer".to_owned(),
+        ..Behaviour::default()
+    };
+    let names: Vec<String> = (0..203)
+        .map(|number| format!("c/{number:03}.toy"))
+        .collect();
+    let files: Vec<_> = names.iter().map(|name| (&name[..], "nothing\n")).collect();
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let about = json!({"path": "c/202.toy"});
+    assert!(bench.ask("symbols", about).await.is_ok());
+    bench.write("c/202.toy", "use lost\n");
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert!(
+        note(&answer).starts_with("3 files were left out"),
+        "{answer}"
+    );
+    assert_eq!(places(&items(&answer)), ["c/202.toy:1"]);
+}
+
+// ----------------------------------------------------------------------------------------
+// Arguments and what a note advises
+
+async fn a_line_may_be_a_whole_number_with_a_point() {
+    let bench = Bench::of(Kind::Gopls, &project(Kind::Gopls)).await;
+    let args = |line: Value| json!({"path": "a.go", "line": line, "symbol": "cry", "limit": 2.0});
+    let answer = bench.ask("references", args(json!(1.0))).await.unwrap();
+    assert_eq!(items(&answer).len(), 2);
+    for line in [
+        json!(0),
+        json!(0.0),
+        json!(1.5),
+        json!(-1),
+        json!("1"),
+        json!(1e300),
+    ] {
+        let error = bench.ask("references", args(line.clone())).await;
+        let said = "line: it must be a whole number from 1 to 2147483647";
+        assert!(error.unwrap_err().message.ends_with(said), "{line}");
+    }
+    let error = bench.ask("references", args(Value::Null)).await;
+    assert!(error.unwrap_err().message.ends_with("line: it is required"));
+}
+
+async fn a_note_about_problems_advises_no_search() {
+    let check = "; only a check shows all errors";
+    let bench = Bench::of(Kind::Pyright, &project(Kind::Pyright)).await;
+    std::fs::write(bench.root.join("latin.py"), b"# caf\xe9\n").unwrap();
+    let path = json!({"path": "latin.py"});
+    let answer = bench.ask("diagnostics", path.clone()).await.unwrap();
+    let unread = "latin.py is larger than 2 MiB or not UTF-8 text, so toy is not asked about it";
+    assert_eq!(note(&answer), format!("{unread}{check}"));
+    // What is defined in it can be searched for.
+    let answer = bench.ask("symbols", path).await.unwrap();
+    assert_eq!(note(&answer), format!("{unread}; use workspace.search"));
+
+    let bench = Bench::of(Kind::Gopls, &[("c.rb", "x")]).await;
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    let nobody = "no configured language server handles a file of this workspace; configured: toy \
+                  (.go)";
+    assert_eq!(note(&answer), format!("{nobody}{check}"));
+    let answer = bench.ask("symbols", json!({"query": "x"})).await.unwrap();
+    assert_eq!(note(&answer), format!("{nobody}; use workspace.search"));
+
+    // One of two servers is not installed.
+    let mut files = project(Kind::Gopls);
+    files.push(("c.rb", "x"));
+    let behaviour = Behaviour {
+        kind: Kind::Gopls,
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({"missing": {"rb": "ruby"}}), &files).await;
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    let missing = "missing could not be asked: no-such-server is not installed";
+    assert_eq!(note(&answer), format!("{missing}{check}"));
+}
+
+// ----------------------------------------------------------------------------------------
+// Where the name is beside the places
+
+async fn lines_with_the_name_and_no_place_are_listed() {
+    // A place and other lines in one file, as many as are listed, and one more.
+    let ten = "# cry\n".repeat(10);
+    let texts = [
+        (
+            "a",
+            "def cry\n# cry cry\n# crying\n\r\n# cry\nuse cry\n".to_owned(),
+        ),
+        ("b", ten.clone()),
+        ("c", format!("use cry\n{ten}# cry\n")),
+        ("d", "use cry\n".to_owned()),
+        ("e", "#".repeat((2 << 20) + 1)),
+    ];
+    for kind in [Kind::Gopls, Kind::Pyright, Kind::TypeScript, Kind::Plain] {
+        let bench = Bench::of(kind, &[("go.mod", ""), ("tsconfig.json", "{}")]).await;
+        let path = |name: &str| format!("{name}.{}", bench.extension);
+        for (name, text) in &texts {
+            bench.write(&path(name), text);
+        }
+        let beside = json!([
+            {"path": path("a"), "lines": [2, 5]},
+            {"path": path("b"), "lines": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]},
+            {"path": path("c"), "lines": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "more": true},
+            // It is too large to look into.
+            {"path": path("e"), "lines": [], "more": true},
+        ]);
+        let mut args = cry(&path("a"));
+        let answer = bench.ask("references", args.clone()).await.unwrap();
+        assert_eq!(items(&answer).len(), 4, "{answer:#}");
+        assert_eq!(answer["also_in"], beside, "{kind:?}");
+        // A place that is not listed is one all the same.
+        args["limit"] = 1.into();
+        let answer = bench.ask("references", args).await.unwrap();
+        assert_eq!((items(&answer).len(), &answer["more"]), (1, &json!(true)));
+        assert_eq!(answer["also_in"], beside, "{kind:?}");
+    }
+}
+
+async fn a_name_that_was_given_later_is_looked_for_too() {
+    let user = "\
+        from a import (\n    moan,\n    cry as weep, cry as wail,\n)\nimport cry as cry\n\
+        weep\nuse cry as sob\nx = cry as sigh\n";
+    let files = [
+        ("pyproject.toml", "only src"),
+        ("src/a.py", "def cry\n"),
+        ("src/b.py", user),
+        ("src/c.py", "# from a import cry as howl\n"),
+        ("src/d.py", "weep\nuse wail weep\nhowl\n"),
+        ("src/e.py", "sigh\n"),
+        ("tests/t.py", "weep\n"),
+        ("tests/u.py", "howl\n"),
+    ];
+    let bench = Bench::of(Kind::Pyright, &files).await;
+    let answer = bench.ask("references", cry("src/a.py")).await.unwrap();
+    let found = places(&items(&answer));
+    let user = [3, 3, 5, 5, 7, 8].map(|line| format!("src/b.py:{line}"));
+    assert_eq!(found, [&["src/a.py:1".to_owned()][..], &user].concat());
+    // `howl` is in no place, and `sigh` is no name but what the value is taken for.
+    let beside = json!([
+        {"path": "src/b.py", "lines": [6]},
+        {"path": "src/c.py", "lines": [1]},
+        {"path": "src/d.py", "lines": [1, 2]},
+        {"path": "tests/t.py", "lines": [1]},
+    ]);
+    assert_eq!(answer["also_in"], beside);
+    assert!(note(&answer).contains("toy left out tests/t.py: its configuration"));
+
+    // Only a few of them are looked for.
+    let names: Vec<String> = (0..9).map(|number| format!("n{number}")).collect();
+    let imports = names.iter().map(|name| format!("import cry as {name}\n"));
+    bench.write("src/b.py", &imports.collect::<String>());
+    bench.write("src/d.py", &(names.join("\n") + "\n"));
+    let answer = bench.ask("references", cry("src/a.py")).await.unwrap();
+    let beside = json!({"path": "src/d.py", "lines": [1, 2, 3, 4, 5]});
+    assert_eq!(answer["also_in"][1], beside);
+}
+
+async fn a_question_about_a_name_that_was_given_later_says_so() {
+    let at = |path: &str, line: usize, symbol: &str| json!({"path": path, "line": line, "symbol": symbol});
+    let files = [
+        ("tsconfig.json", "{}"),
+        ("a.ts", "export default def moan\ndef cry\n"),
+        ("b.ts", "import {\n  cry as weep,\n} from a\nuse weep\n"),
+        (
+            "c.ts",
+            "import wail from a\nimport sob, { x } from a\nuse wail sob\n",
+        ),
+        ("d.ts", "use yell\nx = weep as yell\n"),
+        ("e.ts", "import moan from a\n"),
+        ("f.ts", "module.exports = def roar\n"),
+        ("g.ts", "import roar from f\n"),
+    ];
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    let weep = "\"weep\" is another name for \"cry\", given in b.ts:2; ask at \"cry\" there for \
+                all uses";
+    let default = |name: &str, place: &str| {
+        let what = "is another name for a default export, given in";
+        format!("{name:?} {what} {place}; ask where that is defined for all uses")
+    };
+    for (args, said) in [
+        (at("b.ts", 2, "weep"), weep.to_owned()),
+        (at("b.ts", 4, "weep"), weep.to_owned()),
+        (at("c.ts", 3, "wail"), default("wail", "c.ts:1")),
+        (at("c.ts", 3, "sob"), default("sob", "c.ts:2")),
+    ] {
+        let answer = bench.ask("references", args).await.unwrap();
+        assert_eq!(note(&answer), said);
+        assert!(!items(&answer).is_empty());
+    }
+    // `yell` is no name for it, and what is behind the others is among the places.
+    bench.all("references", at("d.ts", 1, "yell")).await;
+    bench.all("references", at("e.ts", 1, "moan")).await;
+    bench.all("references", at("g.ts", 1, "roar")).await;
+    bench.all("references", at("b.ts", 2, "cry")).await;
+    // A server that follows the name lists what it stands for.
+    bench.write("h.ts", "use weep cry\n");
+    bench.all("references", at("b.ts", 4, "weep")).await;
+
+    // Other reasons are said too.
+    let files = [("a.toy", "import cry as weep\nuse weep\n")];
+    let bench = Bench::of(Kind::Plain, &files).await;
+    let answer = bench.ask("references", at("a.toy", 2, "weep")).await;
+    let answer = answer.unwrap();
+    let said = note(&answer).split_once(". ").unwrap();
+    assert!(said.0.starts_with("\"weep\" is another name"), "{said:?}");
+    assert!(said.1.starts_with("toy gives no sign"), "{said:?}");
+}
+
+async fn a_line_end_that_only_the_server_knows_is_said() {
+    for (kind, end, known) in [
+        (Kind::Pyright, "\r", true),
+        (Kind::TypeScript, "\r", true),
+        (Kind::TypeScript, "\u{2028}", true),
+        (Kind::TypeScript, "\u{2029}", true),
+        (Kind::Pyright, "\u{2028}", false),
+        (Kind::Gopls, "\r", false),
+        (Kind::Pyright, "\r\n", false),
+        (Kind::TypeScript, "\r\n", false),
+    ] {
+        let bench = Bench::of(kind, &[("go.mod", ""), ("tsconfig.json", "{}")]).await;
+        let path = format!("a.{}", bench.extension);
+        let text = format!("def cry\n# a{end}b\nuse cry\nuse {end}cry\n");
+        bench.write(&path, &text);
+        let after = text.lines().position(|line| line == "use cry").unwrap() + 1;
+        for (line, before) in [(1, false), (after, true), (text.lines().count(), true)] {
+            for tool in ["definition", "references"] {
+                let args = json!({"path": path, "line": line, "symbol": "cry"});
+                let answer = bench.ask(tool, args).await.unwrap();
+                assert!(!items(&answer).is_empty());
+                let complete = !(before && known);
+                assert_eq!(answer["complete"], complete, "{kind:?} {end:?}: {answer:#}");
+                if !complete {
+                    assert!(note(&answer).contains("also ends a line at a character"));
+                }
+            }
+        }
     }
 }

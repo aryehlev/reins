@@ -477,6 +477,17 @@ A **model** is an object with `call(call, delta)`, or a function. `call.chat()` 
 ([its members](../../protocol/README.md#77-models-and-the-canonical-chat-shapes)). It returns a `ChatOutput`, or the
 output as a JSON object. `delta(item)` sends a `model.delta` event.
 
+To call tools, a model returns the calls instead of a text:
+
+```python
+patch = reins.ProposedCall(id="patch_1", name=tools.APPLY_PATCH, args={"patch": PATCH})
+return reins.ChatOutput(tool_calls=[patch], stop=reins.chat.STOP_TOOL_CALLS)
+```
+
+The loop runs them and calls the model again. The last message of that call has the results:
+`call.chat().messages[-1].content` is a list with a block for each, and a block has `tool_use_id` (`"patch_1"` here),
+`content` and `is_error`.
+
 ```python
 def gate(query: reins.PolicyQuery) -> reins.PolicyDecision:
     if query.tool == tools.APPLY_PATCH:

@@ -27,8 +27,11 @@ use crate::installed::interpreter;
 use crate::preset::{Diagnostics, Projects};
 use crate::projects::unused;
 use crate::sync::{directory, Synced, MAX_PROJECTS};
+use crate::text::one_line;
 use crate::{uri, Log};
 
+/// A server that takes longer than this to load everything is seldom made to.
+const SLOW: Duration = Duration::from_secs(2);
 /// How much of the end of a server's standard error the log gets.
 const LAST_WORDS_BYTES: usize = 8 * 1024;
 /// The most a server may take to [read what it was sent](Session::hear).
@@ -97,13 +100,13 @@ pub(crate) struct Session {
     pub cargo_check: tokio::sync::Mutex<Option<Run>>,
     /// Which files a TypeScript server has.
     pub coverage: Mutex<Coverage>,
-    /// When the workspace was last looked at while the server has not answered a question yet.
-    pub loading: Mutex<Option<SystemTime>>,
+    /// When the workspace was last looked at, while the server may read files by itself.
+    pub looked: Mutex<Option<SystemTime>>,
     /// Whether it has answered a question.
     pub answered: AtomicBool,
     pub ticks: AtomicU64,
-    /// Whether it has said since it was last told to load that a dependency is missing.
-    pub missing: AtomicBool,
+    /// When it last began to load everything, and how long that took.
+    pub loaded: Mutex<(Instant, Duration)>,
     /// Where the Python of the server is.
     pub interpreter: OnceLock<Vec<PathBuf>>,
     stop: CancelToken,
@@ -147,10 +150,10 @@ impl Session {
             check: Mutex::default(),
             cargo_check: tokio::sync::Mutex::default(),
             coverage: Mutex::default(),
-            loading: Mutex::default(),
+            looked: Mutex::default(),
             answered: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
-            missing: AtomicBool::new(false),
+            loaded: Mutex::new((Instant::now(), Duration::ZERO)),
             interpreter: OnceLock::new(),
             stop: CancelToken::new(),
         }
@@ -167,6 +170,28 @@ impl Session {
     pub fn pushes(&self) -> bool {
         self.server.traits.diagnostics == Diagnostics::Offered
             && !self.offers("textDocument/diagnostic", "diagnosticProvider")
+    }
+
+    /// What it could not find, as far as it has said so by itself. That may come without a change
+    /// in the workspace, and only when it loads everything again it looks for it.
+    pub fn missing(&self) -> Option<String> {
+        match self.server.traits.projects {
+            Projects::Cargo => self.trouble(),
+            Projects::Go => {
+                let signals = self.events.signals.borrow();
+                let mut pushed = signals.pushed.values().flat_map(|pushed| &pushed.items);
+                let broken = pushed.find(|item| item["code"] == "BrokenImport")?;
+                Some(one_line(broken["message"].as_str().unwrap_or_default()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether it is worth to look again for a question of `asked`: it has not begun to load since,
+    /// and does not spend most of the time on it.
+    pub fn may_load(&self, asked: Instant) -> bool {
+        let (began, took) = *lock(&self.loaded);
+        began < asked && (took < SLOW || began + took * 10 < asked)
     }
 
     /// The connection; only after the session was up.
@@ -232,7 +257,7 @@ impl Session {
         let _ = signals.wait_for(|signals| signals.gone).await;
     }
 
-    fn over(&self, end: &End) {
+    pub fn over(&self, end: &End) {
         self.events
             .signals
             .send_modify(|signals| signals.stage = Stage::Over(end.clone()));
@@ -288,12 +313,8 @@ impl Session {
             end = life => end,
             () = self.stop.cancelled() => End::Stopped,
             end = &mut reader => end.unwrap_or(End::Exited),
-            Ok(end @ End::Fault(_)) = &mut writer => end,
-            _ = process.exited() => {
-                // Its last answers are still in the pipe.
-                let _ = tokio::time::timeout(FLUSH, &mut reader).await;
-                End::Exited
-            }
+            end = &mut writer => end.unwrap_or(End::Exited),
+            _ = process.exited() => End::Exited,
         };
         let up = self.link.get().is_some();
         let end = match end {
@@ -325,8 +346,7 @@ impl Session {
     async fn start(&self, setup: &Setup, temporary: &Temporary) -> Result<Started, End> {
         let failed = |error: ErrorObject| End::Start(error.message);
         let directory = directory(&*setup.workspace).map_err(failed)?;
-        let looked = SystemTime::now();
-        *lock(&self.loading) = Some(looked);
+        *lock(&self.looked) = Some(SystemTime::now());
         self.interpreter
             .get_or_init(|| interpreter(&self.server, &self.root, &setup.executor));
         let (revision, files) = directory.manifest().await.map_err(failed)?;
@@ -495,6 +515,12 @@ struct LastWords {
     reading: JoinHandle<()>,
 }
 
+impl Drop for LastWords {
+    fn drop(&mut self) {
+        self.reading.abort();
+    }
+}
+
 impl LastWords {
     fn of<R: AsyncRead + Send + Unpin + 'static>(mut errors: R) -> Self {
         let kept = Arc::new(Mutex::new(Vec::new()));
@@ -515,7 +541,6 @@ impl LastWords {
     /// started may keep that open.
     async fn get(mut self) -> String {
         let _ = tokio::time::timeout(FLUSH, &mut self.reading).await;
-        self.reading.abort();
         String::from_utf8_lossy(&lock(&self.kept)).into_owned()
     }
 }
@@ -599,6 +624,12 @@ mod tests {
         let words = LastWords::of(errors);
         server.write_all(b"a secret").await.unwrap();
         assert_eq!(words.get().await, "a secret");
+        tokio::task::yield_now().await;
+        assert!(server.write_all(b"more").await.is_err(), "nothing reads on");
+
+        // Nobody asks for them when the server was stopped.
+        let (mut server, errors) = tokio::io::duplex(LAST_WORDS_BYTES);
+        drop(LastWords::of(errors));
         tokio::task::yield_now().await;
         assert!(server.write_all(b"more").await.is_err(), "nothing reads on");
     }

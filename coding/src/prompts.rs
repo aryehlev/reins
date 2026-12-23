@@ -38,7 +38,7 @@ pub fn repair(offered: &[String]) -> String {
         );
         if has("code.references") {
             line.push_str(
-                " Before you rename or remove a name, look at the files in also_in too: they may \
+                " Before you rename or remove a name, look at the lines in also_in too: they may \
                  use it.",
             );
         }

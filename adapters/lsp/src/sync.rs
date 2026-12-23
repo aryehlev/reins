@@ -21,11 +21,10 @@ use tokio::sync::OwnedRwLockReadGuard;
 use tokio::time::Instant;
 
 use crate::check::Check;
-use crate::events::Signals;
 use crate::installed::Installed;
 use crate::preset::{Open, Projects, Ready};
 use crate::projects::{
-    descriptions, directories, file_name, nearest, parent, representatives, shared,
+    descriptions, directories, file_name, nearest, representatives, shared, vendored,
 };
 use crate::session::{lock, Edits, Session};
 use crate::text::{end_of, without_mark};
@@ -42,6 +41,9 @@ const MAX_CHANGES: usize = 500;
 pub(crate) const MAX_OPEN: usize = 100;
 /// How much earlier than the clock the time of a change may be.
 const CLOCK: Duration = Duration::from_millis(20);
+
+/// The document that is opened only to make `gopls` take up what it was told.
+const NUDGE: &str = ".reins-lsp-nudge";
 
 /// The entries of a workspace by path.
 pub(crate) type Files = BTreeMap<String, (Kind, Digest)>;
@@ -64,7 +66,8 @@ pub(crate) struct Synced {
     pub changed: BTreeSet<String>,
     /// When the server was last told of a change.
     pub told: Option<Instant>,
-    /// Counts the times the files were not what they had been.
+    /// Counts the times the files were not what they had been, or that a document was closed: that
+    /// may have been all the server had of a file.
     pub changes: u64,
     /// The file that is kept open for each project, so that the server keeps the project loaded.
     pub anchors: Option<BTreeMap<String, String>>,
@@ -136,19 +139,22 @@ enum Look {
 /// What the server is told, and what it knows then.
 struct Plan {
     revision: RevisionId,
-    /// Whether the files are what they were: only documents are opened, or a server that loads is
-    /// told once more.
+    /// Whether the files are what they were: only documents are opened, or the server is told once
+    /// more while it loads, or so that it does. One that is never given a text may have found
+    /// something in another one.
     same: bool,
     files: Files,
     changes: BTreeMap<String, Change>,
     /// The documents to open or change; `None` for one that cannot be sent.
     texts: BTreeMap<String, Option<String>>,
+    /// The files the question needs open.
+    open: Vec<String>,
     anchors: BTreeMap<String, String>,
     /// Whether the server may load its projects again.
     reloads: bool,
-    /// Whether it is told to, because something was [missing](Session::missing).
+    /// Whether it is told to.
     retry: bool,
-    /// The next value of [`Session::loading`].
+    /// The next value of [`Session::looked`].
     since: Option<SystemTime>,
 }
 
@@ -195,6 +201,13 @@ pub(crate) async fn bytes_at(
         .map(|(bytes, _)| bytes))
 }
 
+/// Whether `file` was written after a look at the workspace that began at `looked`. A time that is
+/// still to come was given to it by something else, and it would be a new one at every look.
+fn written_since(file: &Path, looked: SystemTime) -> bool {
+    let written = std::fs::metadata(file).and_then(|found| found.modified());
+    written.is_ok_and(|written| (looked - CLOCK..=SystemTime::now()).contains(&written))
+}
+
 impl Session {
     /// What a server that is about to be started will find.
     pub async fn first(
@@ -223,11 +236,19 @@ impl Session {
     /// and no copies that a Go module has of its dependencies.
     pub fn sources<'a>(&'a self, files: &'a Files) -> impl Iterator<Item = &'a String> {
         let go = self.server.traits.projects == Projects::Go;
-        let vendored = move |path: &str| go && parent(path).split('/').any(|dir| dir == "vendor");
         files.iter().filter_map(move |(path, (kind, _))| {
-            let source = *kind != Kind::Link && self.handles(path) && !vendored(path);
-            source.then_some(path)
+            let source = *kind != Kind::Link && self.handles(path);
+            (source && !(go && vendored(files, path))).then_some(path)
         })
+    }
+
+    /// The [`sources`](Self::sources) that a build of everything takes: `./...` in Go leaves out
+    /// what is named so, and there may be errors in it on purpose.
+    pub fn built<'a>(&'a self, files: &'a Files) -> impl Iterator<Item = &'a String> {
+        let go = self.server.traits.projects == Projects::Go;
+        let skipped = |name: &str| name == "testdata" || name.starts_with(['_', '.']);
+        let sources = self.sources(files);
+        sources.filter(move |path| !(go && path.split('/').any(skipped)))
     }
 
     /// [`Synced::projects`] and [`Synced::shared`].
@@ -255,14 +276,16 @@ impl Session {
         files.keys().filter(outside).cloned().collect()
     }
 
-    /// Tell the server what has changed in `workspace` and open the files `open`. `None` when it
-    /// must be started again instead: it is being stopped then.
+    /// Tell the server what has changed in `workspace` and open the files `open`; `again` when it
+    /// is to load everything once more in any case. `None` when it must be started again instead:
+    /// it is being stopped then.
     pub async fn sync(
         self: &Arc<Self>,
         workspace: &Arc<dyn Workspace>,
         open: Vec<String>,
+        again: bool,
     ) -> Result<Option<Held>, ErrorObject> {
-        let task = tokio::spawn(self.clone().tell(workspace.clone(), open));
+        let task = tokio::spawn(self.clone().tell(workspace.clone(), open, again));
         let lost = |_| {
             Err(errors::internal(
                 "telling the language server failed".to_owned(),
@@ -275,14 +298,15 @@ impl Session {
         self: Arc<Self>,
         workspace: Arc<dyn Workspace>,
         open: Vec<String>,
+        again: bool,
     ) -> Result<Option<Held>, ErrorObject> {
         let directory = directory(&*workspace)?;
         let _turn = self.turn.lock().await;
-        let look = self.look(directory, open).await?;
+        let look = self.look(directory, open, again).await?;
         if let Look::Same(synced) = look {
             return Ok(Some(synced));
         }
-        // Dropped, a check ends: it is about files that are no longer there.
+        // Dropped, a check ends: it is about files that are no longer there, or were not all along.
         let changed = !matches!(&look, Look::Differs(plan) if plan.same);
         let end_check = || changed.then(|| lock(&self.check).take());
         end_check();
@@ -311,16 +335,27 @@ impl Session {
     }
 
     /// Compare the workspace with what the server was told.
-    async fn look(&self, directory: &DirWorkspace, open: Vec<String>) -> Result<Look, ErrorObject> {
+    async fn look(
+        &self,
+        directory: &DirWorkspace,
+        open: Vec<String>,
+        again: bool,
+    ) -> Result<Look, ErrorObject> {
+        // While it loads, a server reads the files by itself, and later still those that are never
+        // opened.
         let answered = self.answered.load(Ordering::Relaxed);
-        let looked = SystemTime::now();
+        let reads = !answered || self.server.traits.open == Open::Never;
+        let since = reads.then(SystemTime::now);
         let (revision, files) = directory.manifest().await?;
         let synced = self.synced.clone().read_owned().await;
         if self.installed(&files, &synced.projects) != synced.installed {
             return Ok(Look::Again);
         }
+        // It would end a check with cargo.
+        let retry = again && !lock(&self.check).as_ref().is_some_and(Check::running);
         let mut changes = differences(&synced.files, &files);
-        self.touched_while_loading(&files, &mut changes);
+        let many = changes.len() > MAX_CHANGES;
+        self.touched(&files, &mut changes);
         if !changes.is_empty() {
             // What a link leads to may have changed.
             let links = files.iter().filter(|(_, (kind, _))| *kind == Kind::Link);
@@ -328,9 +363,6 @@ impl Session {
                 changes.entry(path.clone()).or_insert(Change::Changed);
             }
         }
-        // While a check goes on, others may see that something is missing, too.
-        let running = lock(&self.check).as_ref().is_some_and(Check::running);
-        let retry = !running && self.missing.swap(false, Ordering::Relaxed);
         let moved = changes.values().any(|how| *how != Change::Changed);
         let anchors = match &synced.anchors {
             Some(anchors) if !moved => anchors.clone(),
@@ -345,7 +377,7 @@ impl Session {
             |path: &&String| !synced.open.contains_key(*path) && files.contains_key(*path);
         let mut send: BTreeSet<&String> = needed.into_iter().filter(missing).collect();
         if changes.is_empty() && send.is_empty() && !retry {
-            *lock(&self.loading) = (!answered).then_some(looked);
+            *lock(&self.looked) = since;
             return Ok(Look::Same(synced));
         }
 
@@ -357,7 +389,7 @@ impl Session {
         } else {
             (synced.projects.clone(), synced.shared.clone())
         };
-        if changes.len() > MAX_CHANGES
+        if many
             || (traits.restarts && structural)
             || projects != synced.projects
             || shared != synced.shared
@@ -379,16 +411,19 @@ impl Session {
             }
             texts.insert(path.clone(), text);
         }
+        let same = synced.revision.as_ref() == Some(&revision)
+            && (changes.is_empty() || traits.open != Open::Never);
         Ok(Look::Differs(Plan {
-            same: !retry && synced.revision.as_ref() == Some(&revision),
+            same,
             retry,
             texts,
+            open,
             revision,
             files,
             changes,
             anchors,
             reloads: moved || structural || retry,
-            since: (!answered).then_some(looked),
+            since,
         }))
     }
 
@@ -428,6 +463,16 @@ impl Session {
             let params = json!({ "changes": events });
             let method = "workspace/didChangeWatchedFiles";
             connection.notify(method, params).await;
+            if self.server.traits.projects == Projects::Go {
+                // It takes these changes up only after a delay, but at once when a document is
+                // opened or closed. This one is not on disk and has no code.
+                let document = json!({
+                    "uri": self.uri(NUDGE), "languageId": "plaintext", "version": 1, "text": "",
+                });
+                let params = json!({ "textDocument": document });
+                connection.notify("textDocument/didOpen", params).await;
+                self.close(synced, NUDGE).await;
+            }
         }
         for (path, text) in &plan.texts {
             let Some(text) = text else { continue };
@@ -470,7 +515,8 @@ impl Session {
             self.saved(synced, &plan).await;
         }
         // The text the server has of a document is the one of the file, so it can be closed.
-        let kept: BTreeSet<&String> = plan.anchors.values().chain(plan.texts.keys()).collect();
+        let kept = plan.anchors.values().chain(plan.texts.keys());
+        let kept: BTreeSet<&String> = kept.chain(&plan.open).collect();
         while synced.open.len() > MAX_OPEN {
             let others = synced.open.iter().filter(|(path, _)| !kept.contains(path));
             let oldest = others.min_by_key(|(_, open)| open.used.load(Ordering::Relaxed));
@@ -480,9 +526,6 @@ impl Session {
             self.close(synced, &oldest).await;
         }
 
-        if plan.reloads {
-            self.events.signals.send_modify(Signals::settle);
-        }
         if !plan.changes.is_empty() {
             synced.changes += 1;
             synced.strays = self.strays(&plan.files, &synced.projects);
@@ -493,7 +536,7 @@ impl Session {
         synced.anchors = Some(plan.anchors);
         synced.revision = Some(plan.revision);
         synced.files = plan.files;
-        *lock(&self.loading) = plan.since;
+        *lock(&self.looked) = plan.since;
     }
 
     /// Say that the changed files were saved: some servers look only then at what a change means
@@ -520,6 +563,7 @@ impl Session {
 
     async fn close(&self, synced: &mut Synced, path: &str) {
         synced.open.remove(path);
+        synced.changes += 1;
         let params = json!({"textDocument": {"uri": self.uri(path)}});
         let connection = &self.link().connection;
         connection.notify("textDocument/didClose", params).await;
@@ -530,20 +574,17 @@ impl Session {
         self.ticks.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// While it loads, a server may read a file that is changed and changed back before anybody
-    /// looks. Until it has answered once, a file written since the last look counts as changed.
-    fn touched_while_loading(&self, files: &Files, changes: &mut BTreeMap<String, Change>) {
-        let Some(since) = *lock(&self.loading) else {
+    /// A server that reads the files by itself may read one that is changed and changed back
+    /// before anybody looks. So a file written since the last look counts as changed.
+    fn touched(&self, files: &Files, changes: &mut BTreeMap<String, Change>) {
+        let Some(looked) = *lock(&self.looked) else {
             return;
         };
-        let since = since - CLOCK;
         let read = |path: &String| {
             self.handles(path) || self.server.traits.project_files.contains(&file_name(path))
         };
         for path in files.keys().filter(|path| read(path)) {
-            let file = Path::new(&self.root).join(path);
-            let written = std::fs::metadata(file).and_then(|found| found.modified());
-            if written.is_ok_and(|written| written >= since) {
+            if written_since(&Path::new(&self.root).join(path), looked) {
                 changes.entry(path.clone()).or_insert(Change::Changed);
             }
         }
@@ -578,5 +619,28 @@ impl Session {
                 return Ok(anchors);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The time of a file comes from a clock that lags behind the one a program reads.
+    #[test]
+    fn a_file_that_is_written_right_after_a_look_was_written_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        for round in 0..200 {
+            let looked = SystemTime::now();
+            std::fs::write(&file, round.to_string()).unwrap();
+            assert!(written_since(&file, looked), "round {round}");
+        }
+        let (now, second) = (SystemTime::now(), Duration::from_secs(1));
+        assert!(!written_since(&file, now + second));
+        assert!(!written_since(&dir.path().join("gone"), now));
+        let opened = std::fs::File::options().write(true).open(&file).unwrap();
+        opened.set_modified(now + 60 * second).unwrap();
+        assert!(!written_since(&file, now));
     }
 }

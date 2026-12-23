@@ -120,7 +120,8 @@ async def my_model(call: reins.ModelCall, delta) -> reins.ChatOutput:
     return reins.ChatOutput(text=f"I was asked: {chat.messages[-1].text}")
 ```
 
-Details: [models and keys](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#models-and-keys)
+Details: [models and keys](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#models-and-keys),
+[a model of your own that calls tools](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#controllers-models-and-policies)
 
 ## Follow and steer a run
 
@@ -198,7 +199,7 @@ that the model needs: this list replaces the
 [default one](https://github.com/aryehlev/reins/blob/main/docs/reference/coding.md#options-of-the-loop).
 
 The model can also ask a language server where a name is defined and used:
-[how to set it up](https://github.com/aryehlev/reins/blob/main/adapters/lsp/README.md#use-it-from-another-language).
+[how to set it up](https://github.com/aryehlev/reins/blob/main/adapters/lsp/README.md#use-it-from-python-go-or-typescript).
 
 Details: [tools](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#tools)
 

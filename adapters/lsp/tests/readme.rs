@@ -84,10 +84,13 @@ fn arguments(spec: &ToolSpec) -> Vec<String> {
 
 #[test]
 fn the_readme_shows_the_example() {
+    // The README leaves out `main`, which only starts the function and prints.
     let example = include_str!("../examples/find_uses.rs");
     let code = example.split_once("\n\n").unwrap().1;
-    assert!(
-        blocks(README, "rust").iter().any(|block| block == code),
+    let (code, _) = code.split_once("\n#[tokio::main]\n").unwrap();
+    assert_eq!(
+        blocks(README, "rust"),
+        [code],
         "README.md does not show the code of examples/find_uses.rs"
     );
 }
@@ -95,7 +98,7 @@ fn the_readme_shows_the_example() {
 #[test]
 fn the_tables_of_tools_match_the_tools() {
     let specs = specs();
-    let shown = table(README, "## Ask with four tools");
+    let shown = table(README, "## What the tools answer");
     assert_eq!(shown.len(), specs.len());
     for (row, spec) in shown.iter().zip(&specs) {
         assert_eq!(row[0], format!("`{}`", spec.name));

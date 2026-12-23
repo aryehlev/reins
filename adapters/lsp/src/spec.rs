@@ -43,12 +43,13 @@ pub(crate) fn spec(question: Question) -> ToolSpec {
         ),
         Question::References => (
             "code.references",
-            "Find every use of the symbol on a line, its definition included, with a language \
-             server. Unlike a search it finds only this symbol, not others of the same name. It \
-             does not see uses in code that is switched off (cfg) or through untyped values. \
-             also_in names the files that contain the name although the server finds no use of \
-             this symbol in them: another symbol of that name, a comment, or a use the server \
-             cannot see. Look there before you rename or remove the symbol.",
+            "Find the uses of the symbol on a line, its definition included, with a language \
+             server. Unlike a search it finds only this symbol, not others of the same name. Uses \
+             through untyped values, in macros, included files and code that is switched off \
+             (cfg) may be missing. Ask about a method at its trait, interface or base class too. \
+             also_in has the lines with the name, or one an import gives it, that are not \
+             counted, at most 10 of a file: another symbol, a comment, or a use the server cannot \
+             see. Look there before you rename or remove the symbol.",
             json!({"path": path, "line": line, "symbol": symbol, "limit": limit}),
             json!(["path", "line", "symbol"]),
             "locations",
@@ -122,8 +123,17 @@ pub(crate) fn spec(question: Question) -> ToolSpec {
     if question == Question::References {
         output["properties"]["also_in"] = json!({
             "type": "array",
-            "items": {"type": "string"},
-            "description": "Files that contain the name but no place of the list."
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "lines": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                    "more": {"type": "boolean"}
+                },
+                "required": ["path", "lines"],
+                "additionalProperties": false
+            },
+            "description": "Lines with the name but no place of the list. more: the file has others."
         });
         output["properties"]["also_in_count"] = json!({
             "type": "integer",

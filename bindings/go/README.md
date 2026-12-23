@@ -157,7 +157,8 @@ func myModel(ctx context.Context, call reins.ModelCall, delta func(any)) (any, e
 }
 ```
 
-[Models in the reference](../../docs/reference/go.md#models-and-keys)
+In the reference: [models](../../docs/reference/go.md#models-and-keys),
+[a model of your own that calls tools](../../docs/reference/go.md#controllers-models-and-policies)
 
 ## Follow and steer a run
 
@@ -256,7 +257,7 @@ The loop runs the tool. For the model to call it too, name it in the loop's opti
 tool that the model needs: this list replaces the [default one](../../docs/reference/coding.md#options-of-the-loop).
 
 The model can also ask a language server where a name is defined and used:
-[how to set it up](../../adapters/lsp/README.md#use-it-from-another-language).
+[how to set it up](../../adapters/lsp/README.md#use-it-from-python-go-or-typescript).
 
 [Tools in the reference](../../docs/reference/go.md#tools)
 

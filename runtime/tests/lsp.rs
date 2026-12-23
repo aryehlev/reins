@@ -353,7 +353,7 @@ async fn a_run_asks_and_patches_and_asks_again() {
     let problems = run.call("code.diagnostics", json!({})).await;
     assert_eq!(problems["diagnostics"], json!([]), "{problems}");
 
-    let patch = "--- a/b/b.go\n+++ b/b/b.go\n@@ -1 +1,3 @@\n use cry\n+use gone\n+use cry\n";
+    let patch = "--- a/b/b.go\n+++ b/b/b.go\n@@ -1 +1,3 @@\n use cry\n+use lost\n+use cry\n";
     run.call("workspace.apply_patch", json!({ "patch": patch }))
         .await;
     let second = run.call("code.references", cry()).await;
@@ -361,7 +361,7 @@ async fn a_run_asks_and_patches_and_asks_again() {
     assert_ne!(first["revision"], second["revision"]);
     let problems = run.call("code.diagnostics", json!({})).await;
     let message = &problems["diagnostics"][0]["message"];
-    assert_eq!(message, "gone is not declared", "{problems}");
+    assert_eq!(message, "lost is not declared", "{problems}");
 
     // The workspace is the run's own, so nobody else needs its server.
     assert!(peer.runs().await);

@@ -108,7 +108,14 @@ to the original. (A command could: see [what is not protected](#what-is-not-prot
 
 They are members of `options` in the specification (`task.workspace.options` in the protocol). They are stored with
 the workspace, so that a workspace opened again computes the same revisions. An unknown option fails with
-`validation_failed`, `data.stage` `config`.
+`validation_failed`, `data.stage` `config`. The bindings set them like this, for a specification made with
+`disposable`:
+
+| Language | Example |
+|---|---|
+| Python | `workspace.options = {"copy_ignored": True}` |
+| Go | `workspace.Options = map[string]any{"copy_ignored": true}` |
+| TypeScript | `{ ...reins.disposable(path), options: { copy_ignored: true } }` |
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -718,7 +725,7 @@ Two more methods help before a start. Neither starts anything:
 
 - `Executor::find_program(&Command)` says which file a command would start, or why none. A name with a `/` is relative
   to the working directory. Any other is looked up on the `PATH` of the command, else of `ExecConfig::env`, else of
-  your program.
+  your program. A relative directory in it counts from the working directory of the command, except on Windows.
 - `Executor::parent_var(name)` is a variable of the parent environment, not of the one that commands get.
 
 ### The launcher
@@ -954,8 +961,10 @@ adds `data.tool`.
 - **Many runs.** A collection reads every marker of every run, which takes long in a state directory with many runs
   over large repositories. That is why `collect_garbage_if_pending` exists.
 - **Processes that leave the group.** Without a launcher, a child that calls `setsid` can outlive a command that ended
-  by itself, and your program. On Linux it ends with a command that is killed. On macOS it can always outlive the
-  command. On Linux with a launcher, and in the sandbox, it ends with the command.
+  by itself or by `SIGTERM`, and your program. On Linux it ends with a command that is killed. On macOS it can always
+  outlive the command. On Linux with a launcher, and in the sandbox, it ends with the command. On Linux this needs a
+  `/proc` of the same PID namespace. Where it shows another one (`unshare --pid` without `--mount-proc`), only the
+  process group is ended. A program that starts processes without pause can also leave some behind.
 - **The probe of the sandbox** leaves an empty directory `reins-sandbox-probe-*` in the temporary directory when your
   program is killed during it.
 - **Diffs of child runs** have at most 16 MiB (`MAX_JOINED_DIFF_BYTES`, not a setting). That is also the size of one

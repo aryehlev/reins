@@ -516,6 +516,19 @@ A **model** is a `reins.Model`, or a function as `reins.ModelFunc`; the README
 ([its members](../../protocol/README.md#77-models-and-the-canonical-chat-shapes)), and the answer a `reins.ChatOutput`.
 What it passes to `delta` is sent as a `model.delta` event.
 
+To call tools, a model returns the calls instead of a text:
+
+```go
+args, err := json.Marshal(map[string]string{"patch": patch})
+return reins.ChatOutput{
+	ToolCalls: []reins.ProposedCall{{ID: "patch_1", Name: tools.ApplyPatch, Args: args}},
+	Stop:      reins.StopToolCalls,
+}, err
+```
+
+The loop runs them and calls the model again. The last message of that call has the results: a block for each in
+`Blocks`, with `ToolUseID` (`"patch_1"` here), `Content` and `IsError`.
+
 `call.Model` and `call.Options` come from the run's binding, `call.Role` from the controller.
 
 ```go

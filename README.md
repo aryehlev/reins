@@ -116,6 +116,8 @@ would learn.
 - **Budgets.** Set a cap on steps, tokens, cost or time, and a run that reaches it stops.
 - **Everything is on record.** Each run has an ordered event log that a client can reconnect to at any point.
 - **Work can be split up.** A run can start child runs, wait for them and merge their diffs.
+- **It can look up code like an editor.** With a [language server](adapters/lsp/README.md), the model can ask where a
+  function is defined, where it is used, and what is wrong in a file.
 
 ## Write your own loop
 

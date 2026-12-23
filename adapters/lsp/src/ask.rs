@@ -25,8 +25,8 @@ use crate::session::{lock, Session};
 use crate::sync::{bytes_at, text_at, Held, UNREADABLE};
 use crate::uri;
 
-/// How many files are opened because no project that is loaded has them.
-const MAX_LOOSE: usize = 20;
+/// How many files are opened for the projects and because no project that is loaded has them.
+const MAX_LOOSE: usize = 70;
 /// What a note ends with. The tools put something else there where a search by text is no help.
 pub(crate) const INSTEAD: &str = "use workspace.search for a full answer";
 /// The end of the note about a server that may only need more time.
@@ -35,7 +35,7 @@ pub(crate) const AGAIN: &str = "ask again in a moment, or use workspace.search";
 pub(crate) const LATER: &str = "use workspace.search now, or ask again later";
 
 /// Why a question has no full answer.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Stop {
     /// It could not be answered in time or at all: the note of an answer that is not complete.
     Note(String),
@@ -54,6 +54,8 @@ pub(crate) struct Turn {
     pub synced: Held,
     pub lease: Lease,
     pub workspace: Arc<dyn Workspace>,
+    /// How long something is waited for that the server may never say.
+    pub wait: Instant,
     pub until: Instant,
 }
 
@@ -64,7 +66,8 @@ pub(crate) struct Coverage {
     changes: u64,
     /// Files in no project it has loaded.
     loose: BTreeSet<String>,
-    /// Files that must be open: it has them, or their projects, only as long as they are.
+    /// Files that were opened because they were loose: it has them, or their projects, only as long
+    /// as they are open.
     open: BTreeSet<String>,
     /// Projects it does not analyse because they are too large.
     disabled: Option<String>,
@@ -246,8 +249,12 @@ impl Turn {
     pub fn left_out(&self, what: &str) -> String {
         let session = self.session();
         let why = match session.server.traits.projects {
-            Projects::Cargo | Projects::Go => {
-                "nothing in the build includes it, or it is for another system, tag or feature"
+            Projects::Cargo => {
+                "nothing in the build includes it, or it is for another system or feature"
+            }
+            Projects::Go => {
+                "nothing in the build includes it, it is for another system or tag, or it is below \
+                 a directory named vendor"
             }
             Projects::TypeScript => "no project it has loaded includes it",
             Projects::Root | Projects::Python => "its configuration does not include it",
@@ -258,13 +265,13 @@ impl Turn {
         format!("{} left out {what}: {why}; {INSTEAD}", session.server.name)
     }
 
-    /// The files whose text is `wanted`, one that is too large to read among them: those the
-    /// server handles, then those that may hold code in its language although it does not read
-    /// them.
-    pub async fn having(
+    /// The files with what is `wanted` in their text, and one that is too large to read with
+    /// `None`: those the server handles, then those that may hold code in its language although
+    /// it does not read them.
+    pub async fn having<T>(
         &self,
-        wanted: impl Fn(&str) -> bool + Send + Sync,
-    ) -> Result<Vec<&String>, Stop> {
+        wanted: impl Fn(&str) -> Option<T> + Send + Sync,
+    ) -> Result<Vec<(&String, Option<T>)>, Stop> {
         let (session, files) = (self.session(), &self.synced.files);
         let Traits { unread, mixed, .. } = session.server.traits;
         let others = files.iter().filter(|(path, (kind, _))| {
@@ -275,16 +282,17 @@ impl Turn {
         for path in session.sources(files).chain(others.map(|(path, _)| path)) {
             let (_, digest) = &files[path];
             let bytes = bytes_at(&*self.workspace, &self.revision(), path, digest).await?;
-            let has = |bytes: Vec<u8>| match String::from_utf8(bytes) {
+            let found = bytes.map(|bytes| match String::from_utf8(bytes) {
                 Ok(text) => wanted(&text),
                 // As Latin-1, in which every byte is a character.
                 Err(error) => {
                     let bytes = error.into_bytes();
                     wanted(&bytes.into_iter().map(char::from).collect::<String>())
                 }
-            };
-            if bytes.is_none_or(has) {
-                having.push(path);
+            });
+            match found {
+                Some(None) => {}
+                found => having.push((path, found.flatten())),
             }
         }
         Ok(having)
@@ -292,9 +300,12 @@ impl Turn {
 
     /// Those of `files` that the server handles but leaves out. It is asked before the question: a
     /// Go server finds some packages only when it is asked about a file of them.
-    pub async fn missed<'f>(&self, files: &[&'f String]) -> Result<Vec<&'f String>, Stop> {
+    pub async fn missed<'f>(
+        &self,
+        files: impl Iterator<Item = &'f String>,
+    ) -> Result<Vec<&'f String>, Stop> {
         let mut missed = Vec::new();
-        for path in files.iter().copied() {
+        for path in files {
             if self.session().handles(path) && !self.covers(path).await? {
                 missed.push(path);
             }
@@ -310,10 +321,10 @@ impl Turn {
         })
     }
 
-    /// The note for every file the server handles but leaves out.
+    /// The note for every file of a build that the server handles but leaves out.
     pub async fn missed_of_all(&self) -> Result<Option<String>, Stop> {
-        let all: Vec<&String> = self.session().sources(&self.synced.files).collect();
-        Ok(self.without(&self.missed(&all).await?))
+        let all = self.session().built(&self.synced.files);
+        Ok(self.without(&self.missed(all).await?))
     }
 
     /// The revision the answer is about.
@@ -410,8 +421,18 @@ impl Turn {
         })
     }
 
+    /// The note about an import a Go server cannot find: what depends on it has no types.
+    pub fn broken(&self) -> Option<String> {
+        let name = &self.session().server.name;
+        let missing = self.session().missing()?;
+        Some(format!("{name} reports a problem ({missing}); {INSTEAD}"))
+    }
+
     /// Why the references to code in `spots` are not all there are, if so.
     pub fn apart(&self, spots: &[Spot]) -> Option<String> {
+        if let Some(broken) = self.broken() {
+            return Some(broken);
+        }
         let mut shared = spots.iter().filter_map(|spot| match &spot.file {
             File::Inside(path) => nearest(&self.synced.shared, path),
             File::Outside(_) => None,
@@ -440,7 +461,7 @@ impl Turn {
         let mut coverage = lock(&session.coverage).clone();
         let opened = |path: &String| self.synced.is_open(path);
         if coverage.changes != changes || coverage.loose.iter().any(opened) {
-            coverage = self.coverage().await?;
+            coverage = self.coverage(coverage.open).await?;
             coverage.changes = changes;
             *lock(&session.coverage) = coverage.clone();
         }
@@ -450,18 +471,20 @@ impl Turn {
     /// Ask about the open file of each project and about every other one that is in none of these.
     /// That also makes the server take what has changed in them: it does so by itself only later,
     /// and until then its answers about the whole workspace are old.
-    async fn coverage(&self) -> Result<Coverage, Stop> {
+    async fn coverage(&self, mut open: BTreeSet<String>) -> Result<Coverage, Stop> {
         let synced = &self.synced;
+        open.retain(|path| synced.files.contains_key(path));
         let mut coverage = Coverage {
             loose: self.session().sources(&synced.files).cloned().collect(),
+            open,
             ..Coverage::default()
         };
         let anchors = synced.anchors.iter().flat_map(BTreeMap::values);
         let anchors: BTreeSet<&String> = anchors.collect();
         let others = synced.files.keys().filter(|path| !anchors.contains(path));
         for path in anchors.iter().copied().chain(others) {
-            let anchor = anchors.contains(path);
-            if !synced.is_open(path) || !(anchor || coverage.loose.contains(path)) {
+            let asked = anchors.contains(path) || coverage.loose.contains(path);
+            if !(asked && synced.is_open(path)) {
                 continue;
             }
             let arguments = json!({"file": self.absolute(path), "needFileNameList": true});
@@ -476,11 +499,8 @@ impl Turn {
                     coverage.loose.remove(&path);
                 }
             }
-            if !anchor {
-                coverage.open.insert(path.clone());
-            }
         }
-        let room = MAX_LOOSE.saturating_sub(coverage.open.len());
+        let room = MAX_LOOSE.saturating_sub(anchors.len() + coverage.open.len());
         let more: Vec<String> = if coverage.loose.len() <= room {
             coverage.loose.iter().cloned().collect()
         } else {

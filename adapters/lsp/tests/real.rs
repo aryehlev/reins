@@ -7,7 +7,7 @@
 //! compared with the words in the files, at once after each change: an answer that comes too early
 //! is one that is wrong. The rounds differ in which question comes first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1141,7 +1141,8 @@ async fn real_rust_analyzer_finds_a_package_below_a_package() {
 // What is installed while nothing in the workspace changes
 
 /// The file `file` of a project with the files `files` has an error that is gone once `install`
-/// has run, which gets the directory above the workspace.
+/// has run, which gets the directory above the workspace. That is so for whatever is asked first
+/// after it, and although something else was asked before it.
 async fn what_is_installed_is_seen(
     language: &'static Language,
     env: fn(&Path) -> Value,
@@ -1149,22 +1150,30 @@ async fn what_is_installed_is_seen(
     file: &str,
     install: fn(&Path),
 ) {
-    for one_first in [true, false] {
+    for first in ["the file", "everything", "uses"] {
         let bench = Bench::with_env(language, &[""], env).await;
         for (path, text) in files {
             write(&bench.root.join(path), text);
         }
         let mut questions = [json!({}), json!({"path": file})];
-        if one_first {
+        if first == "the file" {
             questions.reverse();
         }
         let answer = bench.ask("diagnostics", questions[0].clone()).await;
         let note = answer["note"].as_str().unwrap_or_default();
         let found = !items(&answer).is_empty() || note.contains("reports a problem");
         assert!(found, "{answer:#}");
+        bench.ask("symbols", json!({"query": "late"})).await;
         let before = bench.workspace.revision().await.unwrap();
         install(bench.dir.path());
         assert_eq!(bench.workspace.revision().await.unwrap(), before);
+        if first == "uses" {
+            let Language { declared, word, .. } = *language;
+            let answer = bench.ask("references", at(declared, bench.line(declared), word));
+            let answer = answer.await;
+            assert_eq!(places(items(&answer)), bench.truth("", word), "{answer:#}");
+            assert_eq!(answer["complete"], true, "{answer:#}");
+        }
         for args in questions {
             let answer = bench.ask("diagnostics", args).await;
             assert_eq!(answer["diagnostics"], json!([]), "{answer:#}");
@@ -1433,8 +1442,8 @@ fn at(path: &str, line: usize, symbol: &str) -> Value {
 
 /// The files an answer names beside its list.
 fn also_in(answer: &Value) -> Vec<&str> {
-    let paths = answer["also_in"].as_array().into_iter().flatten();
-    paths.map(|path| path.as_str().unwrap()).collect()
+    let files = answer["also_in"].as_array().into_iter().flatten();
+    files.map(|file| file["path"].as_str().unwrap()).collect()
 }
 
 /// The answer to `args` is complete, lists `expected` and names `beside`.
@@ -1740,8 +1749,224 @@ async fn real_gopls_does_not_see_uses_behind_an_import_it_cannot_resolve() {
         ),
     ];
     let bench = with(&GO, &files).await;
-    let beside = ["b/b.go", "c/c.go"];
-    uses(&bench, at("a/a.go", 3, "Shout"), &["a/a.go:3"], &beside).await;
+    let answer = bench.ask("references", at("a/a.go", 3, "Shout")).await;
+    assert_eq!(places(items(&answer)), ["a/a.go:3".to_owned()].into());
+    assert_eq!(also_in(&answer), ["b/b.go", "c/c.go"], "{answer:#}");
+    let note = answer["note"].as_str().unwrap();
+    let said = "real reports a problem (could not import example.com/moved/a (";
+    assert!(note.starts_with(said), "{answer:#}");
+    assert_eq!(answer["complete"], false, "{answer:#}");
+    bench.end().await;
+}
+
+/// Each answer lists the `expected` places and `beside` them the lines with the name; the last word
+/// is what its note says, or nothing when it is complete.
+async fn answers(bench: &Bench, cases: &[(Value, &[&str], Value, &str)]) {
+    for (args, expected, beside, note) in cases {
+        let answer = bench.ask("references", args.clone()).await;
+        let expected = expected.iter().map(|place| (*place).to_owned()).collect();
+        assert_eq!(places(items(&answer)), expected, "{answer:#}");
+        let files = answer["also_in"].as_array().into_iter().flatten();
+        let files = files.map(|file| (file["path"].as_str().unwrap().to_owned(), &file["lines"]));
+        assert_eq!(
+            json!(files.collect::<BTreeMap<_, _>>()),
+            *beside,
+            "{answer:#}"
+        );
+        assert_eq!(answer["complete"], note.is_empty(), "{answer:#}");
+        let said = answer["note"].as_str().unwrap_or_default();
+        assert!(said.contains(note), "{said}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs typescript-language-server"]
+async fn real_typescript_follows_other_names_from_the_first_one_only() {
+    let config = TSCONFIG.replace("}}", "}, \"include\": [\"src\"]}");
+    let core =
+        "export function add(a: number) {\n  return a;\n}\nexport default function make() {}\n\
+                export const any = (x: any) => x.add();\n";
+    let files = [
+        ("tsconfig.json", &config[..]),
+        ("src/core.ts", core),
+        (
+            "src/api.ts",
+            "import {\n  add as plus,\n} from './core';\nplus(1);\nexport { plus };\n",
+        ),
+        (
+            "src/user.ts",
+            "import { plus } from '@app/api';\nplus(2);\n",
+        ),
+        ("src/same.ts", "import make from './core';\nmake();\n"),
+        ("src/other.ts", "import build from './core';\nbuild();\n"),
+    ];
+    let bench = with(&TYPESCRIPT, &files).await;
+    let add = [
+        "src/api.ts:2",
+        "src/api.ts:4",
+        "src/api.ts:5",
+        "src/core.ts:1",
+    ];
+    let user = json!({"src/user.ts": [1, 2]});
+    let beside = json!({"src/core.ts": [5], "src/user.ts": [1, 2]});
+    let make = [
+        "src/core.ts:4",
+        "src/other.ts:1",
+        "src/other.ts:2",
+        "src/same.ts:1",
+        "src/same.ts:2",
+    ];
+    let plus = "\"plus\" is another name for \"add\", given in src/api.ts:2; ask at \"add\" there";
+    let build = "\"build\" is another name for a default export, given in src/other.ts:1";
+    let cases = [
+        (at("src/core.ts", 1, "add"), &add[..], beside.clone(), ""),
+        (at("src/api.ts", 2, "add"), &add, beside, ""),
+        (at("src/api.ts", 4, "plus"), &add[..3], user, plus),
+        (at("src/core.ts", 4, "make"), &make, json!({}), ""),
+        (at("src/same.ts", 2, "make"), &make, json!({}), ""),
+        (
+            at("src/other.ts", 2, "build"),
+            &make[1..3],
+            json!({}),
+            build,
+        ),
+    ];
+    answers(&bench, &cases).await;
+
+    // It ends lines where nobody else does.
+    write(
+        &bench.root.join("src/lines.ts"),
+        "// a\u{2028}b\nconst one = 1;\n\nexport { one };\n",
+    );
+    let answer = bench.ask("definition", at("src/lines.ts", 4, "one")).await;
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.contains("also ends a line at a character"), "{note}");
+    bench.end().await;
+}
+
+#[tokio::test]
+#[ignore = "needs pyright-langserver"]
+async fn real_pyright_does_not_follow_other_names() {
+    let config = "[tool.pyright]\ninclude = [\"src\"]\nextraPaths = [\"src\"]\n";
+    let bill = "class Bill:\n    def total(self) -> int:\n        return 1\n\n\n\
+                def show(bill):\n    return bill.total()\n\n\nBill().total()\n";
+    let more =
+        "from bill import Bill\n\n\nclass More(Bill):\n    def total(self) -> int:\n        \
+                return 2\n\n\nMore().total()\n";
+    let files = [
+        ("pyproject.toml", config),
+        ("src/core.py", CHARGE),
+        ("src/api.py", "from core import charge as pay\n\npay(1)\n"),
+        ("src/user.py", "from api import pay\n\npay(2)\n"),
+        ("tests/test_pay.py", "from api import pay\n\npay(3)\n"),
+        ("src/bill.py", bill),
+        ("src/more.py", more),
+        ("src/lines.py", "# a\rfirst = 1\nsecond = first\n"),
+    ];
+    let bench = with(&PYTHON, &files).await;
+    let pay = [
+        "src/api.py:1",
+        "src/api.py:3",
+        "src/user.py:1",
+        "src/user.py:3",
+    ];
+    let tests = json!({"tests/test_pay.py": [1, 3]});
+    let beside = json!({"src/api.py": [3], "src/user.py": [1, 3], "tests/test_pay.py": [1, 3]});
+    let another =
+        "\"pay\" is another name for \"charge\", given in src/api.py:1; ask at \"charge\" there";
+    let left_out = "left out tests/test_pay.py";
+    let charge = ["src/api.py:1", "src/core.py:1"];
+    // A use through a value without a type, and those of a class below.
+    let total = json!({"src/bill.py": [7], "src/more.py": [5, 9]});
+    let cases = [
+        (
+            at("src/core.py", 1, "charge"),
+            &charge[..],
+            beside.clone(),
+            left_out,
+        ),
+        (at("src/api.py", 1, "charge"), &charge, beside, left_out),
+        (at("src/user.py", 3, "pay"), &pay, tests.clone(), another),
+        (at("src/user.py", 3, "pay"), &pay, tests, left_out),
+        (
+            at("src/bill.py", 2, "total"),
+            &["src/bill.py:2", "src/bill.py:10"],
+            total,
+            "",
+        ),
+    ];
+    answers(&bench, &cases).await;
+    let answer = bench
+        .ask("definition", at("src/lines.py", 2, "first"))
+        .await;
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.contains("also ends a line at a character"), "{note}");
+    bench.end().await;
+}
+
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_takes_another_name_for_the_first_one() {
+    let core = "pub trait Loud {\n    fn shout(&self);\n}\nimpl Loud for u8 {\n    \
+                fn shout(&self) {}\n}\npub fn charge(count: u8) -> usize {\n    count as usize\n}\n\
+                #[macro_export]\nmacro_rules! pay_twice {\n    () => {\n        \
+                $crate::core::charge(1)\n    };\n}\n";
+    let files = [
+        ("Cargo.toml", ONE_CRATE),
+        ("Cargo.lock", ONE_CRATE_LOCK),
+        ("src/lib.rs", "pub mod api;\npub mod core;\npub mod user;\n"),
+        ("src/core.rs", core),
+        ("src/api.rs", "pub use crate::core::charge as pay;\npub fn one() {\n    pay(1);\n}\n"),
+        (
+            "src/user.rs",
+            "use crate::api::pay;\nuse crate::core::Loud;\npub fn two(any: &dyn Loud) {\n    pay(2);\n    \
+             any.shout();\n}\n",
+        ),
+    ];
+    let bench = with(&RUST, &files).await;
+    let charge = ["src/api.rs:1", "src/core.rs:7"];
+    let beside = json!({"src/api.rs": [3], "src/core.rs": [13], "src/user.rs": [1, 4]});
+    let pay = json!({"src/api.rs": [3], "src/user.rs": [1, 4]});
+    let cases = [
+        (at("src/core.rs", 7, "charge"), &charge[..], beside, ""),
+        (at("src/user.rs", 4, "pay"), &charge, pay, ""),
+        (
+            at("src/core.rs", 8, "count"),
+            &["src/core.rs:7", "src/core.rs:8"],
+            json!({}),
+            "",
+        ),
+        (
+            at("src/core.rs", 5, "shout"),
+            &["src/core.rs:5"],
+            json!({"src/core.rs": [2], "src/user.rs": [5]}),
+            "",
+        ),
+    ];
+    answers(&bench, &cases).await;
+    bench.end().await;
+}
+
+#[tokio::test]
+#[ignore = "needs gopls"]
+async fn real_gopls_counts_no_method_of_an_interface_that_is_not_met() {
+    let core = "package core\n\n// Shout is heard.\nfunc Shout() {}\n\n\
+                func all(x any) { x.(interface{ Shout() }).Shout() }\n";
+    let user = "package user\n\nimport loud \"example.com/m/core\"\n\nvar Pay = loud.Shout\n";
+    let files = [
+        ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+        ("core/core.go", core),
+        ("user/user.go", user),
+    ];
+    let bench = with(&GO, &files).await;
+    let beside = json!({"core/core.go": [3, 6]});
+    let shout = ["core/core.go:4", "user/user.go:5"];
+    let loud = ["user/user.go:3", "user/user.go:5"];
+    let cases = [
+        (at("core/core.go", 4, "Shout"), &shout[..], beside, ""),
+        (at("user/user.go", 5, "loud"), &loud, json!({}), ""),
+    ];
+    answers(&bench, &cases).await;
     bench.end().await;
 }
 
@@ -1858,4 +2083,59 @@ async fn real_clangd_is_right_without_a_preset() {
         assert!(bench.root.join(".cache/clangd").is_dir());
         bench.end().await;
     }
+}
+
+/// A directory of that name that `go mod vendor` did not make is the project's, but the server
+/// does not search it. What no build takes is not checked with the rest.
+#[tokio::test]
+#[ignore = "needs gopls"]
+async fn real_gopls_names_a_vendor_directory_of_the_project() {
+    let user = "package vendor\n\nimport \"example.com/m/a\"\n\nvar V = a.Shout(\"v\")\n";
+    let broken = "package x\n\nvar X int = \"\"\n";
+    let apart = ["_old/x.go", ".made/x.go", "a/testdata/x.go"];
+    let mut files = vec![
+        ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+        (
+            "a/a.go",
+            "package a\n\nfunc Shout(text string) string { return text }\n",
+        ),
+        ("internal/vendor/v.go", user),
+    ];
+    files.extend(apart.map(|path| (path, broken)));
+    let bench = with(&GO, &files).await;
+    let answer = bench.ask("references", at("a/a.go", 3, "Shout")).await;
+    assert_eq!(also_in(&answer), ["internal/vendor/v.go"], "{answer:#}");
+    assert_eq!(answer["complete"], false, "{answer:#}");
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.contains("left out internal/vendor/v.go"), "{note}");
+
+    let answer = bench.ask("diagnostics", json!({})).await;
+    assert_eq!(answer["diagnostics"], json!([]), "{answer:#}");
+    for path in apart {
+        let answer = bench.ask("diagnostics", json!({"path": path})).await;
+        let expected = [format!("{path}:3")].into();
+        assert_eq!(places(items(&answer)), expected, "{answer:#}");
+    }
+    bench.end().await;
+}
+
+/// A crash of the compiler leaves nothing in the project.
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_works_with_a_compiler_that_crashes() {
+    // Where it finds an error.
+    let env = |_: &Path| json!({"RUSTC_BOOTSTRAP": "1", "RUSTFLAGS": "-Ztreat-err-as-bug"});
+    let bench = Bench::with_env(&RUST, &[""], env).await;
+    write(
+        &bench.root.join("b/src/lib.rs"),
+        "pub fn b() -> u8 { \"\" }\n",
+    );
+    let answer = bench.ask("diagnostics", json!({})).await;
+    let wrong = "b/src/lib.rs:1".to_owned();
+    assert_eq!(places(items(&answer)), [wrong].into(), "{answer:#}");
+    let entries = std::fs::read_dir(&bench.root).unwrap();
+    let left = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let left: Vec<String> = left.filter(|name| name.starts_with("rustc-ice")).collect();
+    assert_eq!(left, [""; 0]);
+    bench.end().await;
 }

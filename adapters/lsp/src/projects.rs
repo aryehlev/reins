@@ -192,6 +192,19 @@ pub(crate) fn unused<'a>(projects: &'a [String], files: &'a Files) -> Vec<&'a St
     having("go.mod").filter(around).collect()
 }
 
+/// Whether the Go file `path` is a copy of a dependency: `go mod vendor` and `go work vendor` write
+/// `vendor/modules.txt` beside the `go.mod` or `go.work`. Other directories of that name are code
+/// of the project.
+pub(crate) fn vendored(files: &Files, path: &str) -> bool {
+    path.match_indices("vendor/").any(|(at, _)| {
+        let dir = &path[..at];
+        let has = |name: &str| files.contains_key(&[dir, name].concat());
+        (dir.is_empty() || dir.ends_with('/'))
+            && has("vendor/modules.txt")
+            && (has("go.mod") || has("go.work"))
+    })
+}
+
 /// Whether there is a table `[workspace]`, or one in it such as `[workspace.package]`.
 fn has_workspace(manifest: &str) -> bool {
     let starts = |line: &str| {

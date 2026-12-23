@@ -141,8 +141,13 @@ static RUST_ANALYZER: Traits = Traits {
     unread: &[],
     mixed: &[],
     // A crate that is not here is reported at once instead of asked for in the network, and a
-    // toolchain the project names is not installed.
-    env: &[("CARGO_NET_OFFLINE", "true"), ("RUSTUP_AUTO_INSTALL", "0")],
+    // toolchain the project names is not installed. A compiler that crashes would write a file into
+    // the project, for which the server loads everything again, and so on.
+    env: &[
+        ("CARGO_NET_OFFLINE", "true"),
+        ("RUSTUP_AUTO_INSTALL", "0"),
+        ("RUSTC_ICE", "0"),
+    ],
     options: Some(
         r#"{
             "checkOnSave": false,

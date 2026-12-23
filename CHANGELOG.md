@@ -761,7 +761,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   parent environment) and `launch::terminate_program` (`SIGTERM` for a program, but not for its launcher).
 - `reins-lsp` (new, `adapters/lsp`): four tools that ask language servers. `code.definition`, `code.references`,
   `code.symbols` and `code.diagnostics` answer about the files of the workspace as they are, also right after a patch,
-  and say when an answer may be incomplete. `also_in` names the files that contain the name although the server finds no
+  and say when an answer may be incomplete. `also_in` lists the lines that have the name although the server finds no
   use there. There are presets for `rust-analyzer`, `gopls`, `pyright` and `typescript-language-server`, and any other
   server can be configured. The servers are not installed for you. The tools need the grants `fs.read` and `exec`,
   because a server runs code of the project ([`docs/reference/lsp.md`](docs/reference/lsp.md)). In the crate `reins` it
@@ -811,8 +811,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   scripts for the Go, Python and TypeScript bindings, measuring decision latency, time to first model output,
   cancellation delay, memory per session, usage accounting and verified task success with deterministic
   fixtures only; `bench/run.sh` runs them all.
-- CI: the job `language-servers` tests `reins-lsp` with the real language servers, in fixed versions, on Linux. `clangd`
-  is one of them, for the servers without a preset, in the version of the image.
+- CI: the job `language-servers` tests `reins-lsp` with the real language servers, in fixed versions, on Linux. `gopls`
+  is tested in two versions. `clangd` is one of the servers, for those without a preset, in the version of the image.
 
 ### Changed
 
@@ -960,6 +960,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     used a repository above the state directory. In a workspace that is a subdirectory of its repository, `git.diff`,
     `git.status`, `git.log` and `git.show` showed files and changes outside of it. They keep to the workspace now, with
     paths relative to it, and a revision must name a commit there: `HEAD:x` is refused, use `path`.
+  - `reins-tools`: on Linux without a launcher, a child in a session of its own could stay stopped for good when its
+    parent ended at the same moment, and processes of another PID namespace could be killed.
   - `reins-tools`: a check with the counts `unittest` took expected failures and unexpected successes for passed tests.
     It reports `expected_failures` now, and an unexpected success is a failed test.
   - `reins-models`: a price lost its long-context price in JSON and through `.price(..)`, so cost and cost budgets were

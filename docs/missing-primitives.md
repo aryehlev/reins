@@ -1571,8 +1571,8 @@ The review of phase 3 found these; each was fixed with a test that fails without
   ends every descendant whose parent chain reaches it, in its group or not, when the command ends, at its
   deadline and when it is cancelled, and the runtime does the same for the processes a killed worker started in
   a session of their own (see P2). By design elsewhere: macOS has no subreaper, a command run without a launcher
-  is followed on Linux only when it is killed, not when it ended by itself, and `sandbox` (its own PID namespace)
-  ends everything on Linux in any case.
+  is followed on Linux only when it is killed, not when it ended by itself or by SIGTERM, and `sandbox` (its own
+  PID namespace) ends everything on Linux in any case.
 * **The sandbox hides only the usual socket directories** (`/run`, `/var/run` and `XDG_RUNTIME_DIR`). By design:
   a socket bound on another readable path stays reachable, as section 10.12 says.
 * **A sandboxed worker whose run fails to start** no longer leaves an empty directory: the runtime removes it

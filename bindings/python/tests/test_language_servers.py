@@ -109,14 +109,15 @@ def test_the_program_in_the_readme_of_the_language_servers_runs(
     model = Model()
     run(program["ask"](str(project), reins.served_model("scripted", model), "Where is price used?"))
 
-    assert "status='completed'" in capsys.readouterr().out
+    assert capsys.readouterr().out == "completed Done.\n"
     first, second = model.requests
     offered = [tool.name for tool in first.tools or []]
-    assert set(offered) == {tools.READ, tools.SEARCH, *program["CODE"].names}
+    assert set(offered) == {tools.READ, tools.SEARCH, *program["CODE"]}
     (result,) = second.messages[-1].content
     assert not result.is_error, result.content
     answer = json.loads(result.content)
     places = [(place["path"], place["line"]) for place in answer["locations"]]
     assert places == [("order.py", 3), ("price.py", 1)]
-    assert answer["also_in"] == ["stock.py"]
+    # This server does not count an import.
+    assert answer["also_in"] == [{"path": "order.py", "lines": [1]}, {"path": "stock.py", "lines": [1]}]
     assert not answer["complete"] and "gives no sign that it has read the whole project" in answer["note"]

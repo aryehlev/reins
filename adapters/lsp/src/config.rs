@@ -301,6 +301,15 @@ impl ServerConfig {
             };
             env.insert(key.as_str().to_owned(), value);
         }
+        let given = [
+            ("/initialization_options", &self.initialization_options),
+            ("/settings", &self.settings),
+        ];
+        for (member, value) in given {
+            if value.as_ref().is_some_and(|value| !value.is_object()) {
+                return fail(member, "must be an object".to_owned());
+            }
+        }
         let mut options = traits
             .options
             .map(|text| serde_json::from_str(text).expect("the options of a preset are JSON"));
@@ -331,9 +340,11 @@ pub(crate) fn merge(base: &mut Value, over: &Value) {
     }
 }
 
-/// The part of `settings` a server asks for with `section` (`a.b`), or all of it.
+/// The part of `settings` a server asks for with `section` (`a.b`), or all of it, which some ask
+/// for with an empty name.
 pub(crate) fn section(settings: &Value, section: Option<&str>) -> Value {
     let mut found = settings;
+    let section = section.filter(|section| !section.is_empty());
     for name in section.into_iter().flat_map(|section| section.split('.')) {
         match found.get(name) {
             Some(value) => found = value,
@@ -392,7 +403,9 @@ mod tests {
         assert_eq!(options["hints"], json!({"a": true}));
         assert_eq!(section(&go.settings, Some("a.b")), 1);
         assert_eq!(section(&go.settings, Some("a.c")), Value::Null);
-        assert_eq!(section(&go.settings, None), json!({"a": {"b": 1}}));
+        for all in [None, Some("")] {
+            assert_eq!(section(&go.settings, all), json!({"a": {"b": 1}}));
+        }
         assert_eq!(zig.describe(), "zig (.zig)");
         assert_eq!(zig.options, None);
     }
@@ -437,6 +450,16 @@ mod tests {
                 json!({"x": {"preset": "gopls", "env": {"A": {"from": "API_TOKEN"}}}}),
                 "/servers/x/env/A",
                 "API_TOKEN looks like a credential",
+            ),
+            (
+                json!({"x": {"preset": "gopls", "initialization_options": []}}),
+                "/servers/x/initialization_options",
+                "must be an object",
+            ),
+            (
+                json!({"x": {"preset": "gopls", "settings": "x"}}),
+                "/servers/x/settings",
+                "must be an object",
             ),
         ] {
             let (at, what) = refused(servers);

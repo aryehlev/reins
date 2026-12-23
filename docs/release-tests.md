@@ -511,8 +511,8 @@ These are the limits of the coverage above, and the reasons for them.
    Ruby in `examples/raw` and Python in the port remain the other worker languages of the examples.
 7. **Language servers.** `adapters/lsp/tests/servers.rs` runs on every platform, with a small server that plays what
    was seen of the real ones. The real ones, in `adapters/lsp/tests/real.rs`, run in the CI job `language-servers`: on
-   Linux only, in one version each, and with small projects. `clangd` stands there for the servers without a preset
-   (`real_clangd_is_right_without_a_preset`). So these are not tested:
+   Linux only, in one version each, `gopls` in two, and with small projects. `clangd` stands there for the servers
+   without a preset (`real_clangd_is_right_without_a_preset`). So these are not tested:
    * a real server on macOS or Windows, among them the npm servers, which Windows starts through a batch file;
    * other versions of the servers, and other servers without a preset;
    * large projects, with their loading times and memory.

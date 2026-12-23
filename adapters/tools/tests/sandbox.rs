@@ -10,6 +10,12 @@ use launcher::Test;
 
 fn main() -> std::process::ExitCode {
     reins_tools::launch::dispatch();
+    #[cfg(target_os = "linux")]
+    match std::env::args().nth(1).as_deref() {
+        Some(linux::NAMESPACE) => linux::in_a_namespace(),
+        Some(linux::INNER) => linux::in_an_inner_namespace(),
+        _ => {}
+    }
     launcher::run(TESTS)
 }
 
@@ -63,6 +69,10 @@ const TESTS: &[Test] = &[
         name: "executor_tools_are_contained_at_the_probed_levels",
         run: linux::executor_tools_are_contained_at_the_probed_levels,
     },
+    Test {
+        name: "processes_of_another_namespace_in_proc_are_not_signalled",
+        run: linux::processes_of_another_namespace_in_proc_are_not_signalled,
+    },
 ];
 
 #[cfg(not(target_os = "linux"))]
@@ -71,7 +81,10 @@ const TESTS: &[Test] = &[];
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
+    use std::process::Stdio;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -79,6 +92,7 @@ mod linux {
     use reins_core::tool::Tool;
     use reins_protocol::common::IsolationLevel;
     use reins_tools::exec::ExecError;
+    use reins_tools::launch::{end_descendants, terminate_program};
     use reins_tools::launch::{Launch, Limits, Sandbox, SETUP_FAILED};
     use reins_tools::{Command, ExecConfig, ExecRule, ExecTool, Executor, Output};
 
@@ -590,7 +604,7 @@ mod linux {
         let home = outside_dir("home");
         let hidden = home.path().join("project");
         std::fs::create_dir(&hidden).unwrap();
-        let shown = outside_dir("shown");
+        let (shown, tmp) = (outside_dir("shown"), outside_dir("tmp"));
         let unshare = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("unshare"))
             .find(|path| path.is_file())
@@ -600,7 +614,7 @@ mod linux {
                 unshare: unshare.clone(),
                 writable: Vec::new(),
                 home: Some(home.path().to_owned()),
-                tmp: std::env::temp_dir(),
+                tmp: tmp.path().to_owned(),
                 any_directory,
             });
             let output = std::process::Command::new(launcher())
@@ -672,5 +686,77 @@ mod linux {
             tool.contained(),
             Some(vec![IsolationLevel::None, IsolationLevel::Process])
         );
+    }
+
+    /// The first argument of this binary as the first process of a PID namespace, and of one in it
+    /// that has the `/proc` of the first (`unshare --pid` without `--mount-proc`).
+    pub const NAMESPACE: &str = "--test-namespace";
+    pub const INNER: &str = "--test-inner-namespace";
+
+    /// Where `/proc` shows the processes of another namespace, their IDs are not signalled: they
+    /// are those of others here. Revert check: without the look at `/proc/self`, eight of the
+    /// others are killed, and the program is not told.
+    pub fn processes_of_another_namespace_in_proc_are_not_signalled() {
+        if sandboxed(None).is_none() {
+            return;
+        }
+        let status = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount-proc"])
+            .args(["--pid", "--fork", "--kill-child"])
+            .arg(launcher())
+            .arg(NAMESPACE)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    fn said(lines: &mut impl BufRead) -> String {
+        let mut line = String::new();
+        lines.read_line(&mut line).unwrap();
+        line.trim().to_owned()
+    }
+
+    /// Process IDs count from 1 in each namespace: 2 has the children 3 to 10 here.
+    pub fn in_a_namespace() -> ! {
+        let script = "for i in 1 2 3 4 5 6 7 8; do sleep 60 & done; echo ready; wait";
+        let mut parent = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_eq!(parent.id(), 2);
+        let mut lines = BufReader::new(parent.stdout.take().unwrap());
+        assert_eq!(said(&mut lines), "ready");
+        let status = std::process::Command::new("unshare")
+            .args(["--pid", "--fork", "--kill-child"])
+            .arg(launcher())
+            .arg(INNER)
+            .status()
+            .unwrap();
+        std::process::exit(status.code().unwrap_or(1))
+    }
+
+    pub fn in_an_inner_namespace() -> ! {
+        let sleep = |_| std::process::Command::new("sleep").arg("60").spawn();
+        let mut others: Vec<_> = (0..20).map(sleep).map(Result::unwrap).collect();
+        assert_eq!((others[0].id(), others[19].id()), (2, 21));
+        end_descendants(2);
+        others.retain_mut(|other| other.try_wait().unwrap().is_none());
+        assert_eq!(others.len(), 20, "others were killed");
+        // The whole group gets the signal instead.
+        let script = "trap 'echo told; exit' TERM; echo ready
+            i=0; while [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; echo not told";
+        let mut program = std::process::Command::new(launcher())
+            .args(Launch::new(Limits::default()).args())
+            .args(["sh", "-c", script])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(program.stdout.take().unwrap());
+        assert_eq!(said(&mut lines), "ready");
+        terminate_program(program.id());
+        assert_eq!(said(&mut lines), "told");
+        std::process::exit(0)
     }
 }

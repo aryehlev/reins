@@ -132,7 +132,8 @@ const model = reins.servedModel("mine", async (call) => {
 });
 ```
 
-Details: [models and keys](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#models-and-keys).
+Details: [models and keys](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#models-and-keys),
+[a model of your own that calls tools](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#controllers-models-and-policies).
 
 ## Follow and steer a run
 
@@ -222,7 +223,7 @@ that the model needs: this list replaces the
 [default one](https://github.com/aryehlev/reins/blob/main/docs/reference/coding.md#options-of-the-loop).
 
 The model can also ask a language server where a name is defined and used:
-[how to set it up](https://github.com/aryehlev/reins/blob/main/adapters/lsp/README.md#use-it-from-another-language).
+[how to set it up](https://github.com/aryehlev/reins/blob/main/adapters/lsp/README.md#use-it-from-python-go-or-typescript).
 
 Details: [tools](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#tools).
 

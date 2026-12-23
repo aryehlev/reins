@@ -1,6 +1,6 @@
 //! The four tools.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::answer::{cut_to, outline, Answer, File, Lines, Problem, Symbol};
+use crate::answer::{beside, cut_to, outline, Answer, File, Lines, Problem, Spot, Symbol};
 use crate::ask::{Stop, Turn, AGAIN, INSTEAD, LATER};
 use crate::check::{Check, Joined};
 use crate::config::{extension, Server, MAX_MS};
@@ -25,10 +25,16 @@ use crate::pool::{LanguageServers, Subject};
 use crate::preset::{Diagnostics, Open, Projects};
 use crate::spec::spec;
 use crate::sync::{directory, Files, MAX_TEXT_BYTES};
-use crate::text::{cut, find_symbol, has_word, last_part, lines, shown, to_character, word_at};
+use crate::text::{
+    cut, find_symbol, last_part, lines, mentions, shown, to_character, word_at, Mentions,
+};
 
 const DEFAULT_LIMIT: usize = 100;
 pub(crate) const MAX_LIMIT: u64 = 1000;
+/// The last line there is in the protocol.
+const MAX_LINE: u64 = i32::MAX as u64;
+/// How many names of one symbol are looked for.
+const MAX_NAMES: usize = 6;
 /// What is left of a call's deadline when the waiting ends, for the answer that says so.
 const MARGIN: Duration = Duration::from_secs(2);
 
@@ -142,13 +148,8 @@ impl CodeTool {
     async fn answer(&self, call: &ToolCall) -> Result<Answer, ErrorObject> {
         let subject = self.subject(call)?;
         let args = &call.args;
-        let limit = match args.get("limit").filter(|value| !value.is_null()) {
-            None => DEFAULT_LIMIT,
-            Some(value) => match value.as_u64() {
-                Some(limit) if (1..=MAX_LIMIT).contains(&limit) => limit as usize,
-                _ => return Err(invalid_at("limit", format!("it must be 1 to {MAX_LIMIT}"))),
-            },
-        };
+        let given = number(args, "limit", MAX_LIMIT)?;
+        let limit = given.unwrap_or(DEFAULT_LIMIT);
         let path = match string(args, "path")? {
             Some(path) => Some(reins_tools::path::normalize(path).map_err(|reason| {
                 let message = format!("the path {path:?} {reason}");
@@ -159,21 +160,16 @@ impl CodeTool {
         let answer = match (self.question, &path) {
             (Question::Definition | Question::References, path) => {
                 let path = path.as_deref().ok_or_else(|| missing("path"))?;
-                let line = args
-                    .get("line")
-                    .and_then(Value::as_u64)
-                    .filter(|line| *line > 0);
                 let target = Target {
                     path,
-                    line: usize::try_from(line.ok_or_else(|| missing("line"))?)
-                        .unwrap_or(usize::MAX),
+                    line: number(args, "line", MAX_LINE)?.ok_or_else(|| missing("line"))?,
                     symbol: string(args, "symbol")?.ok_or_else(|| missing("symbol"))?,
                 };
                 self.locations(&subject, &target, limit).await
             }
             (Question::Symbols, Some(path)) => {
-                let limit = args.get("limit").map_or(usize::MAX, |_| limit);
-                self.outline(&subject, path, limit).await
+                self.outline(&subject, path, given.unwrap_or(usize::MAX))
+                    .await
             }
             (Question::Diagnostics, Some(path)) => self.problems(&subject, path, limit).await,
             (Question::Symbols, None) => {
@@ -195,15 +191,16 @@ impl CodeTool {
             },
         };
         // A search by text finds no errors, and an outline needs no other file.
-        let instead = match (self.question, &path) {
-            (Question::Diagnostics, _) => Some("; only a check shows all errors"),
-            (Question::Symbols, Some(_)) => Some(""),
-            _ => None,
+        const SEARCH: [&str; 2] = ["use workspace.search instead", "use workspace.search"];
+        let (instead, search) = match (self.question, &path) {
+            (Question::Diagnostics, _) => ("; only a check shows all errors", &SEARCH[..]),
+            (Question::Symbols, Some(_)) => ("", &[][..]),
+            _ => return Ok(answer),
         };
-        if let (Some(note), Some(instead)) = (&mut answer.note, instead) {
-            let later = "; ask again later";
-            for (end, new) in [(INSTEAD, instead), (AGAIN, instead), (LATER, later)] {
-                *note = note.replace(&format!("; {end}"), new);
+        if let Some(note) = &mut answer.note {
+            *note = note.replace(LATER, "ask again later");
+            for end in [INSTEAD, AGAIN].iter().chain(search) {
+                *note = note.replace(&format!("; {end}"), instead);
             }
         }
         Ok(answer)
@@ -246,6 +243,7 @@ impl CodeTool {
             root,
             released: self.servers.released(owner.as_ref()),
             owner,
+            asked: now,
             wait: wait.min(until),
             until,
         })
@@ -297,8 +295,8 @@ impl CodeTool {
         };
         let wide = self.question == Question::References;
         let turn = self.servers.turn(server, subject, open, wide).await?;
-        let text = turn.content(path).await?;
-        let (line, text, byte) = target.find(&text, marks)?;
+        let content = turn.content(path).await?;
+        let (line, text, byte) = target.find(&content, marks)?;
         let character = to_character(text, byte, turn.session().link().utf8);
         let mut params = json!({
             "textDocument": turn.document(path),
@@ -311,14 +309,40 @@ impl CodeTool {
             "textDocument/definition"
         };
         let word = word_at(text, byte, marks);
-        let named = match wide && !word.is_empty() {
-            true => turn.having(|text| has_word(text, word, marks)).await?,
+        let mut named = match wide && !word.is_empty() {
+            true => turn.having(|text| mentions(text, &[word], marks)).await?,
             false => Vec::new(),
         };
-        let missed = turn.missed(&named).await?;
+        let mut missed = turn.missed(named.iter().map(|(path, _)| *path)).await?;
         let answer = turn.ask(method, params).await;
         let spots = answer.as_ref().map(|answer| turn.locations(answer));
         let mut spots = spots.unwrap_or_default();
+
+        let places: BTreeSet<_> = spots.iter().filter_map(Spot::inside).collect();
+        let (words, origins) = names(word, &named, &places);
+        if words.len() > 1 {
+            let known: BTreeSet<&String> = named.iter().map(|(path, _)| *path).collect();
+            named = turn.having(|text| mentions(text, &words, marks)).await?;
+            let paths = named.iter().map(|(path, _)| *path);
+            let new = paths.filter(|path| !known.contains(path));
+            missed.extend(turn.missed(new).await?);
+        }
+        let also_in = named.into_iter().filter_map(|(path, found)| {
+            let Some(Mentions { mut lines, .. }) = found else {
+                return Some(beside(path, None));
+            };
+            lines.retain(|line| !places.contains(&(path, *line)));
+            (!lines.is_empty()).then(|| beside(path, Some(&lines)))
+        });
+        let also_in = also_in.collect();
+        let another = match spots.iter().all(|spot| spot.inside().is_some()) {
+            true => another_name(&turn, word, &origins, &places, marks).await?,
+            false => None,
+        };
+        let mut before = lines(&content);
+        before.truncate(line);
+        before.push(&text[..byte]);
+        let moved = moved(server, &before);
         let mut note = if spots.is_empty() && !turn.covers(path).await? {
             Some(turn.left_out(path))
         } else {
@@ -336,10 +360,9 @@ impl CodeTool {
                 "{name} {what} {symbol:?} there; use workspace.search"
             ));
         }
-        let found: BTreeSet<&File> = spots.iter().map(|spot| &spot.file).collect();
-        let named = named.into_iter().cloned();
-        let also_in = named.filter(|path| !found.contains(&File::Inside(path.clone())));
-        let also_in = also_in.collect();
+        let notes: Vec<String> = [moved, another, note].into_iter().flatten().collect();
+        let note = (!notes.is_empty()).then(|| notes.join(". "));
+
         let more = cut_to(&mut spots, limit, |spot| spot);
         let mut lines = Lines::new(&turn);
         let mut items = Vec::new();
@@ -399,7 +422,7 @@ impl CodeTool {
             if (cargo || matches!(found, Err(Stop::Failed(_)))) && !turn.covers(path).await? {
                 return Err(Stop::Note(turn.left_out(path)));
             }
-            let found = found?;
+            let mut found = found?;
             let silent = turn.is_silent(path).then(|| turn.silent(path));
             let note = silent.or_else(|| turn.note(false));
             let mut answer = self.of(&turn, Vec::new(), false, note);
@@ -417,7 +440,8 @@ impl CodeTool {
                         problems.extend(report.problems.iter().filter(|(problem, _)| {
                             matches!(&problem.spot.file, File::Inside(at) if at == path)
                         }).cloned());
-                        answer.note = report.note.clone().or(answer.note);
+                        let doubt = report.doubt(&mut found);
+                        answer.note = report.note.clone().or(doubt).or(answer.note);
                     }
                 }
             }
@@ -550,6 +574,85 @@ impl CodeTool {
     }
 }
 
+/// The note for a symbol with a character in the lines `before` it at which only the server ends a
+/// line.
+fn moved(server: &Server, before: &[&str]) -> Option<String> {
+    let ends: &[char] = match server.traits.projects {
+        Projects::Python => &['\r'],
+        Projects::TypeScript => &['\r', '\u{2028}', '\u{2029}'],
+        _ => &[],
+    };
+    before.iter().any(|line| line.contains(ends)).then(|| {
+        let name = &server.name;
+        let what = "also ends a line at a character that is in this file before the symbol, so it \
+                    may have been asked about something else";
+        format!("{name} {what}; use workspace.search")
+    })
+}
+
+/// The lines that give a symbol another name, with the one it has there before.
+type Origins<'a> = BTreeMap<(&'a str, usize), String>;
+
+/// What the imports and exports among `places` call a symbol, for which `word` is looked for in the
+/// files `named`: `word` and the names that are given to it, and the lines that give it `word`.
+fn names<'a>(
+    word: &str,
+    named: &[(&'a String, Option<Mentions>)],
+    places: &BTreeSet<(&str, usize)>,
+) -> (Vec<String>, Origins<'a>) {
+    let (mut words, mut origins) = (vec![word.to_owned()], BTreeMap::new());
+    for (path, found) in named {
+        let renames = found.iter().flat_map(|found| &found.renames);
+        for (line, from, to) in renames.filter(|(line, ..)| places.contains(&(path, *line))) {
+            if to == word {
+                origins.insert((path.as_str(), *line), from.clone());
+            } else if words.len() < MAX_NAMES && !words.contains(to) {
+                words.push(to.clone());
+            }
+        }
+    }
+    (words, origins)
+}
+
+/// The note for an answer about `word` when that is another name for something, and `places` has
+/// only this name: a server that follows it also lists a place with the first name.
+async fn another_name(
+    turn: &Turn,
+    word: &str,
+    origins: &Origins<'_>,
+    places: &BTreeSet<(&str, usize)>,
+    marks: &str,
+) -> Result<Option<String>, ErrorObject> {
+    let Some(((at, line), first)) = origins.first_key_value() else {
+        return Ok(None);
+    };
+    // `module.exports = a` is a default export too.
+    let shown = match &first[..] {
+        "default" => &["default", "exports"][..],
+        first => &[first],
+    };
+    let paths: BTreeSet<&str> = places.iter().map(|(path, _)| *path).collect();
+    for path in paths {
+        let text = turn.text(path).await?.unwrap_or_default();
+        let found = mentions(&text, shown, marks).unwrap_or_default();
+        let mut found = found.lines.iter().map(|line| (path, *line));
+        if found.any(|place| places.contains(&place) && !origins.contains_key(&place)) {
+            return Ok(None);
+        }
+    }
+    let (what, there) = match &first[..] {
+        "default" => (
+            "a default export".to_owned(),
+            "where that is defined".to_owned(),
+        ),
+        _ => (format!("{first:?}"), format!("at {first:?} there")),
+    };
+    let line = line + 1;
+    Ok(Some(format!(
+        "{word:?} is another name for {what}, given in {at}:{line}; ask {there} for all uses"
+    )))
+}
+
 /// The symbols one server finds for `query`.
 async fn symbols(
     servers: &Arc<LanguageServers>,
@@ -559,9 +662,9 @@ async fn symbols(
 ) -> Result<Part, Stop> {
     let turn = servers.turn(server, subject, Vec::new(), true).await?;
     let folded = query.to_lowercase();
-    let named = turn.having(|text| text.to_lowercase().contains(&folded));
-    let named = named.await?;
-    let missed = turn.missed(&named).await?;
+    let named = turn.having(|text| text.to_lowercase().contains(&folded).then_some(()));
+    let named: Vec<&String> = named.await?.into_iter().map(|(path, _)| path).collect();
+    let missed = turn.missed(named.iter().copied()).await?;
     let most = server.traits.symbol_limit;
     type Parse = fn(&Value, &Turn) -> Option<Symbol>;
     let (answer, parse): (_, Parse) = match server.traits.projects {
@@ -673,6 +776,21 @@ fn string<'a>(args: &'a Map<String, Value>, name: &str) -> Result<Option<&'a str
         Some(_) => Err(invalid_at(
             name,
             "it must be a string that is not empty".to_owned(),
+        )),
+    }
+}
+
+/// A whole number from 1 to `most`. For a JSON schema `2.0` is one too.
+fn number(args: &Map<String, Value>, name: &str, most: u64) -> Result<Option<usize>, ErrorObject> {
+    let Some(value) = args.get(name).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let whole = value.as_f64().filter(|number| number.fract() == 0.0);
+    match whole.map(|number| number as u64) {
+        Some(number) if (1..=most).contains(&number) => Ok(Some(number as usize)),
+        _ => Err(invalid_at(
+            name,
+            format!("it must be a whole number from 1 to {most}"),
         )),
     }
 }

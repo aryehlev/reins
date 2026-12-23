@@ -210,7 +210,7 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Write what is queued, answers first: a server may wait for one before it reads on.
+/// Write what is queued.
 async fn write<W: AsyncWrite + Unpin>(
     mut input: W,
     mut ours: mpsc::Receiver<Option<Value>>,
@@ -218,7 +218,6 @@ async fn write<W: AsyncWrite + Unpin>(
 ) -> End {
     loop {
         let message = tokio::select! {
-            biased;
             Some(answer) = answers.recv() => Some(answer),
             message = ours.recv() => message.flatten(),
         };

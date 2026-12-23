@@ -488,18 +488,20 @@ class Handler(BaseHTTPRequestHandler):
             active = state["active"]
         record({"event": "active", "id": id_, "active": active})
         try:
-            self.start_stream()
-            deadline = time.monotonic() + ms / 1000.0
-            while time.monotonic() < deadline:
-                self.wfile.write(b": keepalive\n\n")
-                self.wfile.flush()
-                time.sleep(0.05)
+            try:
+                self.start_stream()
+                deadline = time.monotonic() + ms / 1000.0
+                while time.monotonic() < deadline:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            finally:
+                # Before the answer: when it is there, the client sends the next call.
+                with lock:
+                    state["active"] -= 1
             self.event(self.result(id_, text("slept")))
         except OSError:
             record({"event": "disconnect", "id": id_})
-        finally:
-            with lock:
-                state["active"] -= 1
 
 
 class Trap(BaseHTTPRequestHandler):

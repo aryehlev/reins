@@ -43,7 +43,9 @@ pub enum Kind {
     RustAnalyzer,
     /// It reads the modules with a `go.mod`, lets questions wait until it has read them, does not
     /// know a created file or one in `testdata` before it is asked about it, and leaves out files
-    /// that begin with `//go:build`.
+    /// that begin with `//go:build` and those below a directory `vendor`. It takes up what has
+    /// changed only when a document is opened or closed: the real one also does so by itself, but
+    /// later.
     Gopls,
     /// It logs how many files it has read, and has no diagnostics for a file that is not open. A
     /// file that is not among its sources is in answers only as long as it is open, and never in
@@ -74,7 +76,8 @@ pub struct Behaviour {
     pub exits: bool,
     /// Requests it exits in.
     pub exits_in: Vec<String>,
-    /// Requests it does not answer before the test says `answer`.
+    /// Requests it does not answer before the test says `answer`. With `begin` a check begins only
+    /// when the test says so, and never when it is ended before that.
     pub holds: Vec<String>,
     /// How many `textDocument/references` it refuses because the content was modified.
     pub modified: u32,
@@ -116,6 +119,11 @@ pub struct Behaviour {
     pub stale: bool,
 }
 
+/// Whether the compiler does not find the problem that [`Kind::RustAnalyzer`] finds.
+fn only_seems(problem: &Value) -> bool {
+    problem["message"].as_str().unwrap().starts_with("seems")
+}
+
 /// Requests and the capability of a server that answers them.
 const ABILITIES: [(&str, &str); 4] = [
     ("textDocument/definition", "definitionProvider"),
@@ -142,6 +150,11 @@ pub fn dispatch(args: &[String]) {
     }
 }
 
+/// `gopls` takes no file below a directory of that name for one of the project.
+fn in_vendor(path: &str) -> bool {
+    path.split('/').any(|dir| dir == "vendor")
+}
+
 fn child(port: u16) -> ! {
     // Only on Linux can a process be found that has left the group of its server.
     #[cfg(target_os = "linux")]
@@ -164,6 +177,8 @@ struct Server {
     old: BTreeMap<String, String>,
     /// Created files it does not know yet.
     unknown: BTreeSet<String>,
+    /// What it was told of changed files and has not taken up.
+    late: Vec<Value>,
     /// How many problems it last pushed for a file.
     pushed: BTreeMap<String, usize>,
     /// What it was told with `workspace/didChangeConfiguration`. It does not ask for it.
@@ -173,6 +188,8 @@ struct Server {
     read: bool,
     /// Requests that wait.
     waiting: Vec<Value>,
+    /// Whether a check was asked for that has not begun.
+    due: bool,
     /// Whether a check goes on.
     checks: bool,
     test: TcpStream,
@@ -204,11 +221,13 @@ impl Server {
             open: BTreeMap::new(),
             old: BTreeMap::new(),
             unknown: BTreeSet::new(),
+            late: Vec::new(),
             pushed: BTreeMap::new(),
             settings: Value::Null,
             loads: None,
             read: false,
             waiting: Vec::new(),
+            due: false,
             checks: false,
             test,
             input,
@@ -278,6 +297,9 @@ impl Server {
                         self.answer_waiting();
                     }
                     "check" => self.end_check(true),
+                    "begin" => self.begin_check(),
+                    // It goes on with its first file.
+                    "push" => self.push("a.toy"),
                     // Cargo cannot check the first project, and checks the others.
                     "fail" => {
                         let failed = "cargo check failed to start: (exit 101): error: no lock\n\n";
@@ -349,6 +371,11 @@ impl Server {
                     self.waiting.push(message);
                     return self.answer_waiting();
                 }
+            }
+        }
+        if ["textDocument/didOpen", "textDocument/didClose"].contains(&&method[..]) {
+            for late in std::mem::take(&mut self.late) {
+                self.changed(&late);
             }
         }
         match method.as_str() {
@@ -423,6 +450,9 @@ impl Server {
                 }
             }
             "exit" if !self.behaviour.stays => std::process::exit(0),
+            "workspace/didChangeWatchedFiles" if self.behaviour.kind == Kind::Gopls => {
+                self.late.push(params.clone());
+            }
             "workspace/didChangeWatchedFiles" => self.changed(params),
             "textDocument/didOpen" => {
                 let document = &params["textDocument"];
@@ -463,16 +493,16 @@ impl Server {
                 assert!(self.open.remove(&path).is_some(), "{path} is not open");
             }
             "rust-analyzer/runFlycheck" => {
-                self.checks = true;
-                for number in 0..self.runs() {
-                    self.progress(&format!("flycheck/{number}"), "begin");
-                }
-                if !self.behaviour.holds.contains(&method) {
-                    self.end_check(true);
+                self.due = true;
+                if !self.behaviour.holds.contains(&"begin".to_owned()) {
+                    self.begin_check();
                 }
             }
             // The real one refuses it with parameters.
-            "rust-analyzer/cancelFlycheck" if params.is_null() => self.end_check(false),
+            "rust-analyzer/cancelFlycheck" if params.is_null() => {
+                self.due = false;
+                self.end_check(false);
+            }
             _ => {}
         }
     }
@@ -510,6 +540,9 @@ impl Server {
         for change in params["changes"].as_array().unwrap() {
             let path = self.relative(&change["uri"]);
             structure |= change["type"] != 2 || path.ends_with("Cargo.toml");
+            if path == "vendor/modules.txt" && self.read {
+                self.index();
+            }
             // Before it has read the project, a change is nothing to it.
             if !self.read {
                 continue;
@@ -557,6 +590,7 @@ impl Server {
     fn has_nothing(&self) -> bool {
         let mut files = self.disk.iter();
         files.any(|(path, text)| path.ends_with(".toml") && text.contains("gone"))
+            && !self.disk.contains_key("cache/gone.go")
     }
 
     fn say_ready(&mut self, ready: bool) {
@@ -591,6 +625,20 @@ impl Server {
         );
     }
 
+    fn begin_check(&mut self) {
+        if !std::mem::take(&mut self.due) {
+            return;
+        }
+        self.checks = true;
+        for number in 0..self.runs() {
+            self.progress(&format!("flycheck/{number}"), "begin");
+        }
+        let holds = &self.behaviour.holds;
+        if !holds.contains(&"rust-analyzer/runFlycheck".to_owned()) {
+            self.end_check(true);
+        }
+    }
+
     fn end_check(&mut self, whole: bool) {
         if !std::mem::take(&mut self.checks) {
             return;
@@ -598,6 +646,7 @@ impl Server {
         let files: Vec<String> = self.code().map(|(path, _)| path.clone()).collect();
         for path in files.iter().filter(|_| whole) {
             let mut problems = self.problems(path);
+            problems.retain(|problem| !only_seems(problem));
             if self.behaviour.repeats {
                 for problem in &mut problems {
                     problem["code"] = "E1".into();
@@ -651,7 +700,9 @@ impl Server {
                 self.waiting.push(message);
             } else if self.behaviour.modified > 0 && method == "textDocument/references" {
                 self.behaviour.modified -= 1;
-                self.refuse(&message, -32801, "content modified");
+                // Or that it gave the request up, which it says of some.
+                let code = -32801 - i64::from(self.behaviour.modified % 2);
+                self.refuse(&message, code, "content modified");
             } else if self.behaviour.lacks.iter().any(|lacks| lacks == method) {
                 self.refuse(&message, -32601, &format!("Unhandled method {method}"));
             } else {
@@ -772,10 +823,19 @@ impl Server {
                         problems
                     }
                     // The rest is found by the check.
-                    Kind::RustAnalyzer => Vec::new(),
+                    Kind::RustAnalyzer => {
+                        let mut problems = self.problems(&path);
+                        problems.retain(only_seems);
+                        problems
+                    }
                     _ => self.problems(&path),
                 };
                 Ok(json!({"kind": "full", "items": items}))
+            }
+            "rust-analyzer/reloadWorkspace" => {
+                self.say_ready(false);
+                self.index();
+                Ok(Value::Null)
             }
             "experimental/parentModule" => {
                 let parents = self
@@ -787,9 +847,19 @@ impl Server {
                 let argument = &params["arguments"][0];
                 if params["command"] == "gopls.packages" {
                     let path = self.relative(&argument["Files"][0]);
-                    let package = (!self.unknown.contains(&path) && self.beside_package(&path))
-                        .then(|| json!({"Path": "m"}));
+                    let known = !self.unknown.contains(&path) && !in_vendor(&path);
+                    let package =
+                        (known && self.beside_package(&path)).then(|| json!({"Path": "m"}));
                     return Ok(json!({ "Packages": package.map(|package| [package]) }));
+                }
+                if params["command"] == "gopls.diagnose_files" {
+                    let files: Vec<String> = self.code().map(|(path, _)| path.clone()).collect();
+                    for path in files {
+                        let problems = self.problems(&path);
+                        let params = json!({"uri": self.uri(&path), "diagnostics": problems});
+                        self.tell("textDocument/publishDiagnostics", &params);
+                    }
+                    return Ok(Value::Null);
                 }
                 assert_eq!(params["command"], "gopls.list_imports");
                 let path = self.relative(&argument["URI"]);
@@ -920,7 +990,8 @@ impl Server {
                 }
             }
             if dir.is_empty() {
-                return self.open.contains_key(path).then(|| path.to_owned());
+                // All that are open without a configuration are in one.
+                return self.open.contains_key(path).then(|| "*".to_owned());
             }
         }
     }
@@ -983,7 +1054,10 @@ impl Server {
                 in_folder("Cargo.toml") && self.declared(path) && !self.unknown.contains(path)
             }
             Kind::Gopls => {
-                in_folder("go.mod") && !self.excluded(path) && !self.unknown.contains(path)
+                in_folder("go.mod")
+                    && !self.excluded(path)
+                    && !self.unknown.contains(path)
+                    && !in_vendor(path)
             }
             Kind::TypeScript => self
                 .project(path)
@@ -1071,6 +1145,8 @@ impl Server {
                     (_, "warn") if self.settings["toy"]["calm"] == true => None,
                     (_, "warn") => Some((2, "a warning".to_owned())),
                     (_, "hint") => Some((4, "a hint".to_owned())),
+                    (_, "seems") => Some((1, "seems wrong".to_owned())),
+                    (_, "looks") => Some((2, "seems odd".to_owned())),
                     _ => None,
                 };
                 if let Some((severity, message)) = problem {
@@ -1079,6 +1155,7 @@ impl Server {
                         "severity": severity, "message": message, "source": "toy",
                         "range": {"start": place, "end": place},
                     });
+                    // It stands for what is missing until it is installed.
                     if word == "gone" {
                         problem["code"] = "BrokenImport".into();
                     }
