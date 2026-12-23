@@ -197,6 +197,9 @@ The loop runs the tool. For the model to call it too, name it in the loop's opti
 that the model needs: this list replaces the
 [default one](https://github.com/aryehlev/reins/blob/main/docs/reference/coding.md#options-of-the-loop).
 
+The model can also ask a language server where a name is defined and used:
+[how to set it up](https://github.com/aryehlev/reins/blob/main/adapters/lsp/README.md#use-it-from-another-language).
+
 Details: [tools](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#tools)
 
 ## Write your own loop

@@ -668,10 +668,10 @@ Each entry was checked against the code as it stands after step 5, and against w
     (`adapters/tools/tests/launch.rs::children_in_a_new_session_die_when_the_command_ends`, `..._die_at_the_deadline`,
     `..._die_with_the_parent`; the runtime does the same when it kills a worker,
     `runtime/tests/adversarial_workers.rs::a_killed_worker_takes_along_what_it_started_in_a_session_of_its_own`);
-    without a launcher, or on macOS, which has no subreaper, such a descendant can outlive the command
-    (`adapters/tools/tests/exec.rs::children_in_a_new_session_outlive_a_command_without_a_launcher`), and
-    `sandbox` ends it in any case (section 10.12). On Windows the runtime contains its processes with job objects
-    but enforces no limits (see "Platforms and adapters in phase 3").
+    without a launcher such a descendant can outlive a command that ended by itself
+    (`adapters/tools/tests/exec.rs::children_in_a_new_session_outlive_a_command_without_a_launcher`), and on macOS,
+    which has no subreaper, any command; `sandbox` ends it in any case (section 10.12). On Windows the runtime
+    contains its processes with job objects but enforces no limits (see "Platforms and adapters in phase 3").
 
 ### P3. Only Rust can apply a verified diff (resolved in step 8)
 
@@ -1571,7 +1571,8 @@ The review of phase 3 found these; each was fixed with a test that fails without
   ends every descendant whose parent chain reaches it, in its group or not, when the command ends, at its
   deadline and when it is cancelled, and the runtime does the same for the processes a killed worker started in
   a session of their own (see P2). By design elsewhere: macOS has no subreaper, a command run without a launcher
-  is not followed, and `sandbox` (its own PID namespace) ends everything on Linux in any case.
+  is followed on Linux only when it is killed, not when it ended by itself, and `sandbox` (its own PID namespace)
+  ends everything on Linux in any case.
 * **The sandbox hides only the usual socket directories** (`/run`, `/var/run` and `XDG_RUNTIME_DIR`). By design:
   a socket bound on another readable path stays reachable, as section 10.12 says.
 * **A sandboxed worker whose run fails to start** no longer leaves an empty directory: the runtime removes it

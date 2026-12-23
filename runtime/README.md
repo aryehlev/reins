@@ -207,7 +207,7 @@ then list it in the settings:
   "lsp": {
     "servers": {
       "rust": {"preset": "rust-analyzer"},
-      "go": {"preset": "gopls", "env": {"GOFLAGS": "-tags=integration -mod=readonly"}}
+      "go": {"preset": "gopls", "env": {"GOFLAGS": "-tags=integration"}}
     }
   }
 }

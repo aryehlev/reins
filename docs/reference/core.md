@@ -582,8 +582,11 @@ matching rule decides, or `default` if none matches. Of the decisions for all ef
 then `defer`, then `allow`.
 
 A rule may select by `tool` (with `*`), `effect` and `paths` (globs, all paths of the call must match). A rule with
-`paths` does not match a call whose paths the tool cannot tell. `deadline_ms` on a `defer` rule limits how long the
-approval waits; of several, the smallest counts.
+`paths` does not match a call whose paths the tool cannot tell. So it never matches the
+[language server](lsp.md) tools `code.definition` and `code.references`: their answers show lines of other files. Name
+these in `tool` instead. It matches `code.symbols` and `code.diagnostics` when they have a `path`.
+
+`deadline_ms` on a `defer` rule limits how long the approval waits; of several, the smallest counts.
 
 A policy in code implements `Policy::decide(PolicyQuery)`, or is an `FnPolicy`. It is used for every tool call of a
 run whose policy is `{"kind": "host", "name": …}`. The engine calls `decide_within(query, deadline_ms, cancel)`, with

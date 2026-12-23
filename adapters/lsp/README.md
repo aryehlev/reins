@@ -105,6 +105,9 @@ prints this answer:
 }
 ```
 
+In a real program, give the executor a [launcher](../../docs/reference/tools.md#the-launcher). Without one, a server
+keeps running when your program is killed.
+
 ## Ask with four tools
 
 `servers.tools()` gives the agent these tools. They only read:
@@ -118,9 +121,15 @@ prints this answer:
 
 Lines count from 1, as `workspace.search` counts them. `symbol` is the name as it stands on the line.
 
-**Look at `complete`.** When it is `false`, something may be missing. `note` then says why and what to do, for example
+**Look at `complete`.** `true` means that the server has read the project, and that nothing is known to be missing. When
+it is `false`, something may be missing. `note` then says why and what to do, for example
 `rust is still loading the project; use workspace.search now, or ask again later`. When there are more entries than
 `limit`, the answer has `more: true`.
+
+**Look at `also_in` before you rename or remove something**, also when `complete` is `true`. There `code.references`
+names the files that contain the name although the server finds no use in them. Often that is a comment, or another
+thing with the same name. But it can be a use that
+[no server sees](../../docs/reference/lsp.md#complete-and-also_in).
 
 Diagnostics are a quick hint for the model. They prove nothing: use a
 [check](../../docs/reference/tools.md#checks) for that.
@@ -128,7 +137,7 @@ Diagnostics are a quick hint for the model. They prove nothing: use a
 ## Use it from another language
 
 The Go, Python and TypeScript packages drive a program called the runtime, `reins-runtime`. List the servers in its
-settings file. Runs may then use the four tools:
+settings file, here `settings.json`. Runs may then use the four tools:
 
 ```json
 {
@@ -141,6 +150,40 @@ settings file. Runs may then use the four tools:
 }
 ```
 
+Then give your agent the tools and the file. In Python:
+
+```python
+import reins
+from reins import coding, tools
+
+CODE = tools.builtin(tools.CODE_DEFINITION, tools.CODE_REFERENCES, tools.CODE_SYMBOLS, tools.CODE_DIAGNOSTICS)
+
+
+async def ask(project: str, model: reins.ModelBinding, question: str) -> None:
+    with_code = tools.combine(tools.builtin(tools.READ, tools.SEARCH), CODE)
+    effects = tools.grants(with_code)  # fs.read and exec: a server is a program
+    agent = reins.Agent(
+        model=model,
+        tools=with_code,
+        loop=coding.repair(),
+        policy=reins.static_policy(reins.ALLOW),  # without a policy, tools that need exec are denied
+        grants=effects,
+        runtime_options={"settings": "settings.json"},
+    )
+    async with agent:
+        workspace = reins.disposable(project, *effects)
+        run = await agent.start(reins.Task(question, workspace=workspace))
+        print(await run.wait())
+```
+
+`project` is the path of your project. How to make `model` is in the
+[Python README](../../bindings/python/README.md#choose-a-model).
+
+The other languages do the same, and have the names of the tools in `tools` too. The file is given
+
+- in Go, in `reins.Config`: `Runtime: reins.Options{Args: []string{"--settings", "settings.json"}}`;
+- in TypeScript, in the options of `new Agent`: `runtime: { settings: "settings.json" }`.
+
 More is in the [runtime reference](../../docs/reference/runtime.md#language-servers).
 
 ## Choose the servers
@@ -150,7 +193,7 @@ project. There are four: `rust-analyzer`, `gopls`, `pyright` and `typescript-lan
 preset says, for example the build tags for Go:
 
 ```json
-{"preset": "gopls", "env": {"GOFLAGS": "-mod=readonly -tags=integration"}}
+{"preset": "gopls", "env": {"GOFLAGS": "-tags=integration"}}
 ```
 
 For any other server, give its command and its files. Reins cannot know when such a server has loaded everything, so
@@ -160,6 +203,11 @@ its answers are never `complete`:
 {"command": ["zls"], "files": {"zig": "zig"}}
 ```
 
+- It may lack some of the four tools. The answer then says so.
+- It may keep a cache in your project, here `.zig-cache`. Put it in `.gitignore` first: else it counts as a change.
+
+The reference has [the servers that were tried](../../docs/reference/lsp.md#other-servers), with what each needs.
+
 A server starts with the first question about a directory. It stays for the next question, and ends after 10 minutes
 without one. You can change these [options](../../docs/reference/lsp.md#options).
 
@@ -167,18 +215,25 @@ without one. You can change these [options](../../docs/reference/lsp.md#options)
 
 The presets for Rust and Go work offline. A dependency that is not on your computer is not downloaded. Names from it are
 then not found, and the answer says so. Fetch the dependencies first, with `cargo fetch` or `go mod download`. Or let
-the server do it:
+the server do it, with [two variables](../../docs/reference/lsp.md#dependencies). The project needs its `Cargo.lock` or
+`go.sum` for this.
 
-```json
-{
-  "servers": {
-    "rust": {"preset": "rust-analyzer", "env": {"CARGO_NET_OFFLINE": "false"}},
-    "go": {"preset": "gopls", "env": {"GOPROXY": "https://proxy.golang.org,direct"}}
-  }
-}
-```
+## If it does not work
 
-The project needs its `Cargo.lock` or `go.sum` for this: a server never writes one.
+A tool answers `... cannot be started: ...` when the server does not start. What the server wrote is in the log: use
+`LanguageServers::with_log`, or start the runtime with `--log`.
+
+- **Run the command by hand**, in the project. A server that is well starts and waits without a word. End it with
+  Ctrl-C.
+- **It must speak over standard input and output.** Many servers need an argument for that, such as `--stdio` or
+  `start`.
+- **It gets few variables.** `PATH` and `HOME` are passed on, but not `GEM_HOME`, `JAVA_HOME` or the like. Name them:
+  `"env": {"GEM_HOME": {"from": "GEM_HOME"}}`.
+- **`did not answer initialize within ...`**: the first start may take long. Raise `init_ms`.
+- **A server that ended three times soon after its start** is not started again for a minute. A new `LanguageServers`
+  does not wait, nor does the runtime when you start it again.
+- **Answers are empty.** The server may not have found the project. Many look for a file such as
+  `compile_commands.json`.
 
 ## Limits
 
@@ -189,8 +244,8 @@ The project needs its `Cargo.lock` or `go.sum` for this: a server never writes o
 - **Code that is not built.** Servers leave out files for another system, build tag or feature, and files that nothing
   includes. An answer that may miss something because of them is not `complete`, and names one.
 - **Uses that no type shows.** A server follows types. It does not see a method call on a value without a type, as in
-  Python, nor one in a function that is switched off, as with `#[cfg(windows)]` on Linux. The answer does not say so:
-  search too when you rename or remove something.
+  Python, nor one in a function that is switched off, as with `#[cfg(windows)]` on Linux. The answer names in `also_in`
+  the files where such a use may be.
 - **Working copies.** Files that Git ignores, such as `node_modules`, are not in a disposable copy, so names from
   there are unknown in it. Set the workspace option
   [`copy_ignored`](../../docs/reference/tools.md#options) to copy them.

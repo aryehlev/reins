@@ -182,7 +182,7 @@ In the tables, `a..b` includes both ends. Times are milliseconds, sizes are byte
   "lsp": {
     "servers": {
       "rust": {"preset": "rust-analyzer"},
-      "go": {"preset": "gopls", "env": {"GOFLAGS": "-tags=integration -mod=readonly"}},
+      "go": {"preset": "gopls", "env": {"GOFLAGS": "-tags=integration"}},
       "zig": {"command": ["zls"], "files": {"zig": "zig"}}
     },
     "max_running": 4
@@ -344,7 +344,7 @@ under [Language servers](#language-servers).
 | `L.files` | object: extension → language identifier | the preset's | The files it handles, such as `{"zig": "zig"}`. Required without a preset. |
 | `L.env` | object: variable → string or `{"from": NAME}` | `{}` | Added to the environment of every command, and to the preset's variables. |
 | `L.initialization_options` | object | the preset's | Merged into the preset's, object by object. |
-| `L.settings` | object | | What the server gets when it asks for its configuration. |
+| `L.settings` | object | | What the server gets when it asks for its configuration (`workspace/configuration`). A server without a preset is also sent all of it once after its start (`workspace/didChangeConfiguration`). |
 | `lsp.init_ms` | 1..3600000 | 30000 | Time from the start of a server to its answer to `initialize`. |
 | `lsp.wait_ms` | 1..3600000 | 60000 | How long a call waits for a server that is still loading or checking. |
 | `lsp.stop_ms` | 1..3600000 | 2000 | Time to answer `shutdown`, then to exit, then to exit after SIGTERM. |
@@ -353,8 +353,7 @@ under [Language servers](#language-servers).
 
 - An extension belongs to one server. Two servers with the same one are refused, naming it.
 - `command` never goes through a shell. Whether the program is installed is not checked at the start.
-- A variable in `env` replaces the preset's of the same name. `gopls` has `GOFLAGS` set to `-mod=readonly`, so repeat
-  that in your own.
+- A variable in `env` replaces the preset's of the same name.
 - `env` must not hold secrets: a language server runs code of the project, which could read them. A name that looks like
   one, such as `API_KEY` or `GITHUB_TOKEN`, is refused, as the name of the variable and in `from`. The variable of an
   MCP server's or a principal's token is refused whatever its name (status 2).
@@ -1248,8 +1247,12 @@ Every shape and error is in the [MCP reference](mcp.md); [input requests](mcp.md
 
 With a server in `lsp.servers`, runs may name the tools `code.definition`, `code.references`, `code.symbols` and
 `code.diagnostics` of [`reins-lsp`](lsp.md). They answer about the files of the run's workspace as they are now, also
-right after `workspace.apply_patch`. They change no file of it.
+right after `workspace.apply_patch`. The servers with a preset change no file of it, with two
+[exceptions](lsp.md#dependencies). Another server may leave files there ([what to do](lsp.md#other-servers)).
 
+- **Without a server** in `lsp.servers`, `start` refuses these names: `validation_failed`, `data.path`
+  `/config/tools/<i>`, and the message names the setting. They are allowed when a host or a worker provides a tool of
+  that name.
 - **Permissions.** The tools declare `fs.read` and `exec`, because a server runs code of the project. A run or a
   workspace without the grant `exec` gets `denied`.
 - **Start.** A server starts with the first question about a workspace, not with the runtime or the run. If its program

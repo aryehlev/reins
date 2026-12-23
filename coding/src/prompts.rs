@@ -31,11 +31,18 @@ pub fn repair(offered: &[String]) -> String {
         .filter(|name| has(name))
         .collect();
     if !navigate.is_empty() {
-        lines.push(format!(
+        let mut line = format!(
             "To find where a name is defined or used, ask {}: they know the language, a text \
              search does not. When complete is false in an answer, something may be missing.",
             navigate.join(", ")
-        ));
+        );
+        if has("code.references") {
+            line.push_str(
+                " Before you rename or remove a name, look at the files in also_in too: they may \
+                 use it.",
+            );
+        }
+        lines.push(line);
     }
     match (has("workspace.apply_patch"), has("workspace.write")) {
         (true, true) => lines.push(

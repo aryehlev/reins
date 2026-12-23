@@ -36,7 +36,7 @@ the limits. The settings that give the same features to other languages are in
 | `workspace` | `DirWorkspaces` (opens workspaces), `DirWorkspacesBuilder`, `DirWorkspace`, `WorkspaceOptions`, `GitMode`, `GcReport` |
 | `tools` | One type per tool, and `Toolbox`, which builds them together |
 | `exec` | `Executor`, `ExecConfig`, `Command`, `Output`, `Captured`, `Process`, `ExecError` |
-| `launch` | The launcher: `dispatch`, `Launch`, `Limits`, `Platform`, `Sandbox`, `end_descendants` |
+| `launch` | The launcher: `dispatch`, `Launch`, `Limits`, `Platform`, `Sandbox`, `terminate_program`, `end_descendants` |
 | `profiles` | `CheckProfile`, `PassRule`, `Counts`, `Detection`, `detect`, `prefix`, `parse_counts` |
 | `verified` | `VerifiedDiff`, `VerifiedFile`, and `fetch`, which reads a run's diff from an `Engine` |
 | `artifacts` | `ArtifactSink`, `StoreArtifacts`, `JoinedDiff` |
@@ -714,10 +714,19 @@ a `Process`:
 - On Windows there is no `SIGTERM`: the program is killed after the first `grace`.
 - With a launcher on macOS, the `SIGTERM` also ends the launcher, and then the program is killed at once.
 
+Two more methods help before a start. Neither starts anything:
+
+- `Executor::find_program(&Command)` says which file a command would start, or why none. A name with a `/` is relative
+  to the working directory. Any other is looked up on the `PATH` of the command, else of `ExecConfig::env`, else of
+  your program.
+- `Executor::parent_var(name)` is a variable of the parent environment, not of the one that commands get.
+
 ### The launcher
 
 Without a launcher, which is the default, commands start directly. They keep running when your program is killed, they
-cannot have resource limits, and there is no sandbox.
+cannot have resource limits, and there is no sandbox. On Linux, a command that is killed (at its timeout, when it is
+cancelled, stopped by force or dropped) still takes along children that called `setsid`. After a command that ended by
+itself or by `SIGTERM`, they stay.
 
 A launcher is a program that calls `reins_tools::launch::dispatch()` as the first thing in `main`. Set
 `ExecConfig::launcher` to its path, usually your own binary (`std::env::current_exe()`). The runtime does this for
@@ -944,9 +953,9 @@ adds `data.tool`.
   snapshot, or a read at a revision, waits at most 10 minutes for a collection of the same root.
 - **Many runs.** A collection reads every marker of every run, which takes long in a state directory with many runs
   over large repositories. That is why `collect_garbage_if_pending` exists.
-- **Processes that leave the group.** A child that calls `setsid` can outlive its command, the launcher and your
-  program when there is no launcher, and always on macOS. On Linux with a launcher, and in the sandbox, it ends with
-  the command.
+- **Processes that leave the group.** Without a launcher, a child that calls `setsid` can outlive a command that ended
+  by itself, and your program. On Linux it ends with a command that is killed. On macOS it can always outlive the
+  command. On Linux with a launcher, and in the sandbox, it ends with the command.
 - **The probe of the sandbox** leaves an empty directory `reins-sandbox-probe-*` in the temporary directory when your
   program is killed during it.
 - **Diffs of child runs** have at most 16 MiB (`MAX_JOINED_DIFF_BYTES`, not a setting). That is also the size of one
@@ -962,7 +971,7 @@ The tests run on Linux, macOS and Windows.
 |---|---|---|---|
 | Workspaces, tools, checks, diffs | yes | yes | yes, but no new symbolic links |
 | A command ends with your program | with a launcher | with a launcher | when your program is in a job, see [below](#windows) |
-| Children that call `setsid` end too | with a launcher | no | yes, by the job |
+| Children that call `setsid` end too | with a launcher; without one when the command is killed | no | yes, by the job |
 | Resource limits, with a launcher | all | all but `memory_mb` | none |
 | Sandbox, with a launcher | where user namespaces are allowed | no | no |
 

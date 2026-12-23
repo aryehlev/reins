@@ -757,14 +757,17 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - `reins-tools`: `Executor::start` starts a program that stays, such as a server that is spoken to over its standard
   streams, with the environment, launcher, limits and isolation of every other command. The `Process` it returns gives
   the pipes, sees the program exit, and stops it: end of input, then `SIGTERM`, then a kill of everything it started.
+- `reins-tools`: `Executor::find_program` (which file a command would start), `Executor::parent_var` (a variable of the
+  parent environment) and `launch::terminate_program` (`SIGTERM` for a program, but not for its launcher).
 - `reins-lsp` (new, `adapters/lsp`): four tools that ask language servers. `code.definition`, `code.references`,
   `code.symbols` and `code.diagnostics` answer about the files of the workspace as they are, also right after a patch,
-  and say when an answer may be incomplete. There are presets for `rust-analyzer`, `gopls`, `pyright` and
-  `typescript-language-server`, and any other server can be configured. The servers are not installed for you. The
-  tools need the grants `fs.read` and `exec`, because a server runs code of the project
-  ([`docs/reference/lsp.md`](docs/reference/lsp.md)). In the crate `reins` it is the module `lsp`, behind the feature
-  `lsp`.
-- `reins-runtime`: the settings `lsp.servers` and `lsp.*`. With a server, runs may name the `code.*` tools.
+  and say when an answer may be incomplete. `also_in` names the files that contain the name although the server finds no
+  use there. There are presets for `rust-analyzer`, `gopls`, `pyright` and `typescript-language-server`, and any other
+  server can be configured. The servers are not installed for you. The tools need the grants `fs.read` and `exec`,
+  because a server runs code of the project ([`docs/reference/lsp.md`](docs/reference/lsp.md)). In the crate `reins` it
+  is the module `lsp`, behind the feature `lsp`.
+- `reins-runtime`: the settings `lsp.servers` and `lsp.*`. With a server, runs may name the `code.*` tools. Without one,
+  `start` refuses them and names the setting `lsp.servers`.
 - `reins-coding`: the repair loop offers the `code.*` tools by default when the run has them, and tells the model what
   they are for. The reviewer offers them only when it is configured to (`tools`, and `allow_effects` with `exec`).
 
@@ -808,7 +811,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   scripts for the Go, Python and TypeScript bindings, measuring decision latency, time to first model output,
   cancellation delay, memory per session, usage accounting and verified task success with deterministic
   fixtures only; `bench/run.sh` runs them all.
-- CI: the job `language-servers` tests `reins-lsp` with the real language servers, in fixed versions, on Linux.
+- CI: the job `language-servers` tests `reins-lsp` with the real language servers, in fixed versions, on Linux. `clangd`
+  is one of them, for the servers without a preset, in the version of the image.
 
 ### Changed
 
@@ -822,6 +826,12 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   not written as a browser sends it (lower case, no default port, no path).
 - `reins-tools`: the git tools fail with `tool_failed` when the workspace is outside of the work tree of its
   repository, for example inside of `.git`.
+- `reins-tools`: on Linux, a command without a launcher that is killed takes along the children that left its process
+  group.
+- `reins-mcp`, **breaking**: `Launcher` has the new members `terminate` and `end_descendants`, and no `==` any more.
+  With the launcher of `reins-tools`, a server on Linux now has its `stop_ms` after `SIGTERM`, and what it started in a
+  session of its own ends with it.
+- `reins-runtime`: a worker whose runtime is dropped takes along the processes that it started in a session of their own.
 - `reins-mcp`: a server started without a launcher that closes its input has up to 500 ms to exit by itself before it
   is killed. (`reins-runtime` starts servers through its launcher, which holds their input open.)
 - Go, Python and TypeScript: an `Agent` refuses a shared client that serves something else under a name the agent

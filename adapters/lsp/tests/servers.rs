@@ -2245,8 +2245,10 @@ async fn vendored_code_is_not_the_projects() {
 
 /// The changes a server was told of, as `number path`.
 async fn told(bench: &Bench, peer: &Peer) -> Vec<String> {
+    // Not the whole path: a drive is `C%3A` in a URI.
     let root = PathBuf::from(bench.workspace.root().unwrap());
-    let root = root.to_str().unwrap().replace(' ', "%20");
+    let root = root.file_name().unwrap().to_str().unwrap();
+    let root = format!("/{}/", root.replace(' ', "%20"));
     let told = peer.params("workspace/didChangeWatchedFiles").await;
     let changes = told
         .iter()
@@ -2254,7 +2256,7 @@ async fn told(bench: &Bench, peer: &Peer) -> Vec<String> {
     let change = |change: &Value| {
         let uri = change["uri"].as_str().unwrap();
         let path = uri.split_once(&root).map_or(uri, |(_, path)| path);
-        format!("{} {}", change["type"], path.trim_start_matches('/'))
+        format!("{} {path}", change["type"])
     };
     changes.map(change).collect()
 }

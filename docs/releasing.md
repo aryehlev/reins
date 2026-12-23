@@ -198,9 +198,9 @@ The commands below do the same by hand on the release machine; steps 1 and 8 to 
    ```
 
    **Language servers.** The tests of `reins-lsp` use a small server of their own. Those with the real servers are
-   ignored unless asked for. They need `rust-analyzer`, `gopls`, `pyright-langserver` and
-   `typescript-language-server` on the `PATH`, and take about 90 seconds. The job `language-servers` of `ci.yml` shows
-   how to install them, and the versions the tests passed with:
+   ignored unless asked for. They need `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server` and
+   `clangd` on the `PATH`, and take up to 5 minutes on a machine with 4 cores. The job `language-servers` of `ci.yml`
+   shows how to install them, and the versions the tests passed with:
 
    ```sh
    cargo test -p reins-lsp --test real -- --ignored
@@ -392,17 +392,17 @@ with `--no-verify`:
 
 | Crate | Files | Packaged size (compressed) |
 |---|---|---|
-| `reins-protocol` | 33 | 1.1 MiB (280.0 KiB) |
+| `reins-protocol` | 33 | 1.1 MiB (279.9 KiB) |
 | `reins-core` | 78 | 2.0 MiB (460.9 KiB) |
 | `reins-sys` | 9 | 29.0 KiB (10.2 KiB) |
 | `reins-models` | 73 | 534.2 KiB (125.5 KiB) |
-| `reins-tools` | 48 | 1.2 MiB (297.9 KiB) |
+| `reins-tools` | 48 | 1.2 MiB (299.9 KiB) |
 | `reins-sqlite` | 18 | 381.0 KiB (98.2 KiB) |
-| `reins-mcp` | 35 | 630.6 KiB (154.4 KiB) |
-| `reins-lsp` | 27 | 402.8 KiB (105.3 KiB) |
-| `reins-coding` | 38 | 689.7 KiB (160.2 KiB) |
-| `reins-runtime` | 74 | 1.9 MiB (454.4 KiB) |
-| `reins` | 8 | 216.0 KiB (70.9 KiB) |
+| `reins-mcp` | 35 | 636.8 KiB (155.8 KiB) |
+| `reins-lsp` | 29 | 591.3 KiB (150.5 KiB) |
+| `reins-coding` | 38 | 690.5 KiB (160.4 KiB) |
+| `reins-runtime` | 74 | 1.9 MiB (456.4 KiB) |
+| `reins` | 8 | 218.5 KiB (71.8 KiB) |
 
 It also packages and verifies `reins-bench` (9 files), which has `publish = false` and is never published;
 `bench/test_bench.py` checks what that package holds. The only warnings are `ignoring test ...` for tests that a package

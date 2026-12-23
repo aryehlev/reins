@@ -1341,6 +1341,15 @@ fn language_server_tools_are_offered_when_the_run_has_them() {
         assert!(with.system().contains(name), "{}", with.system());
         assert!(!without.system().contains(name), "{}", without.system());
     }
+    // Only an answer about uses names files in `also_in`.
+    let also_in = "Before you rename or remove a name, look at the files in also_in too";
+    assert!(with.system().contains(also_in), "{}", with.system());
+    assert!(!without.system().contains("also_in"));
+    let offered = ["workspace.read", "code.definition", "code.symbols"];
+    let some = Repair::new().tools(&known).offer(offered);
+    let some = some.build_loop().unwrap();
+    assert!(some.system().contains("code.symbols"), "{}", some.system());
+    assert!(!some.system().contains("also_in"), "{}", some.system());
 }
 
 #[test]

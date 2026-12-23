@@ -255,6 +255,9 @@ agent := reins.New(reins.Config{
 The loop runs the tool. For the model to call it too, name it in the loop's option `coding.OfferTools`, with every other
 tool that the model needs: this list replaces the [default one](../../docs/reference/coding.md#options-of-the-loop).
 
+The model can also ask a language server where a name is defined and used:
+[how to set it up](../../adapters/lsp/README.md#use-it-from-another-language).
+
 [Tools in the reference](../../docs/reference/go.md#tools)
 
 ## Write your own loop
