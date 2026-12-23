@@ -956,6 +956,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Fixed
 
+- `reins-tools`, on Windows and macOS: when two runs wrote into one new directory at the same moment, one of them could be
+  refused with "names an entry spelled differently on this file system", although the names were the same.
 - Found by reviews of the READMEs and of the code they describe:
   - `reins-tools`: the git tools showed more than the workspace. In a copy of a directory without a repository they
     used a repository above the state directory. In a workspace that is a subdirectory of its repository, `git.diff`,

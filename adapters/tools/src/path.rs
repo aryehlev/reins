@@ -503,51 +503,53 @@ pub type Listings = HashMap<PathBuf, Option<Vec<OsString>>>;
 /// spelling (`A.txt` where `a.txt` is, or that the file system resolves to an entry no listing
 /// spells the same way) is a [`Collision`]: writing it would write the other entry while the
 /// manifest recorded a new path. Missing components end the check.
+///
+/// Another writer can create an entry after its directory was listed. So a directory is listed
+/// once more before anything in it is a [`Collision`].
 pub fn spelling(root: &Path, rel: &str, listings: &mut Listings) -> Result<(), Collision> {
     let mut dir = root.to_path_buf();
     let mut done: Vec<&str> = Vec::new();
     for name in rel.split('/') {
-        let entries = listings
-            .entry(dir.clone())
-            .or_insert_with(|| {
+        let requested = OsStr::new(name);
+        let mut again = false;
+        loop {
+            let entries = listings.entry(dir.clone()).or_insert_with(|| {
                 fs::read_dir(&dir).ok().map(|entries| {
                     entries
                         .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
                         .collect()
                 })
-            })
-            .as_ref();
-        let Some(entries) = entries else {
-            return Ok(());
-        };
-        let requested = OsStr::new(name);
-        let joined = |spelled: &str| {
-            let mut path = done.join("/");
-            if !path.is_empty() {
-                path.push('/');
+            });
+            let Some(entries) = entries else {
+                return Ok(());
+            };
+            if entries.iter().any(|entry| entry == requested) {
+                break;
             }
-            path.push_str(spelled);
-            path
-        };
-        if !entries.iter().any(|entry| entry == requested) {
             let folded = fold_name(name);
             let existing = entries
                 .iter()
                 .filter_map(|entry| entry.to_str())
                 .find(|entry| fold_name(entry) == folded);
-            if let Some(existing) = existing {
+            if existing.is_none() && fs::symlink_metadata(dir.join(name)).is_err() {
+                return Ok(());
+            }
+            if again {
+                let joined = |spelled: &str| {
+                    let mut path = done.join("/");
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(spelled);
+                    path
+                };
                 return Err(Collision {
                     path: joined(name),
-                    existing: Some(joined(existing)),
+                    existing: existing.map(joined),
                 });
             }
-            if fs::symlink_metadata(dir.join(name)).is_ok() {
-                return Err(Collision {
-                    path: joined(name),
-                    existing: None,
-                });
-            }
-            return Ok(());
+            again = true;
+            listings.remove(&dir);
         }
         done.push(name);
         dir.push(name);
@@ -856,6 +858,30 @@ mod tests {
         );
         assert_eq!(fold_name("A\u{301}.TXT"), fold_name("\u{e1}.txt"));
         assert_ne!(fold_name("a.txt"), fold_name("b.txt"));
+    }
+
+    /// What another writer did after a directory was listed counts.
+    #[test]
+    fn spelling_lists_again_before_it_finds_a_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("old.txt"), "old").unwrap();
+        let mut listings = Listings::new();
+        assert_eq!(spelling(root, "new/a.txt", &mut listings), Ok(()));
+        fs::create_dir(root.join("new")).unwrap();
+        fs::rename(root.join("old.txt"), root.join("Old.txt")).unwrap();
+        assert_eq!(spelling(root, "new/a.txt", &mut listings), Ok(()));
+        let before = |name: &str| Some(vec![OsString::from(name)]);
+        listings.insert(root.to_path_buf(), before("old.txt"));
+        assert_eq!(spelling(root, "Old.txt", &mut listings), Ok(()));
+        listings.insert(root.to_path_buf(), before("old.txt"));
+        assert_eq!(
+            spelling(root, "OLD.txt", &mut listings),
+            Err(Collision {
+                path: "OLD.txt".to_owned(),
+                existing: Some("Old.txt".to_owned()),
+            })
+        );
     }
 
     #[test]
