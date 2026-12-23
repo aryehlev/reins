@@ -7,7 +7,8 @@ the [README](../../runtime/README.md).
   [standard output and standard error](#standard-output-and-standard-error)
 - [Settings](#settings): [a full example](#a-full-example), [process and storage](#process-and-storage),
   [retention](#retention), [built-in tools](#built-in-tools), [models](#models), [isolation](#isolation),
-  [process workers](#process-workers), [MCP](#mcp), [HTTP](#http), [HTTP limits](#http-limits), [children](#children),
+  [process workers](#process-workers), [MCP](#mcp), [LSP](#lsp), [HTTP](#http), [HTTP limits](#http-limits),
+  [children](#children),
   [what a host may provide](#what-a-host-may-provide), [controllers and context](#controllers-and-context),
   [observers](#observers), [artifacts and media](#artifacts-and-media), [results and evidence](#results-and-evidence)
 - [Model endpoints and keys](#model-endpoints-and-keys): [endpoints](#which-endpoints-a-run-may-name),
@@ -27,6 +28,7 @@ the [README](../../runtime/README.md).
 - [Remote workers](#remote-workers): [announce](#announce), [lease](#lease), [reply](#delta-renew-and-reply),
   [expiry](#expiry-and-cancellation), [restarts](#restarts-and-durable-leases)
 - [MCP servers](#mcp-servers)
+- [Language servers](#language-servers)
 - [Child runs](#child-runs)
 - [Storage and recovery](#storage-and-recovery): [shutdown](#shutdown), [recovery](#recovery), [takeover](#takeover),
   [run directories](#run-directories), [retention sweeper](#retention-sweeper)
@@ -90,10 +92,11 @@ The settings file is read first, wherever `--settings` stands. Flags then overri
 | 2 | Bad arguments or a bad settings file. |
 
 Status 1 covers what only shows when settings are applied: a store or state directory that cannot be opened, an
-unreadable replay file, a token file without a valid token, an MCP program that is not found, an address that cannot be
-bound, a wrong option inside `tools.checks`, a `models.replay` provider with the name of a built-in one. Status 2
-covers unknown flags, a missing value, a value for a flag that takes none, `--settings` given twice, unknown settings
-and values out of bounds.
+unreadable replay file, a token file without a valid token, an MCP program that is not found, a variable that an MCP or
+language server's `env` copies and that is not set, an address that cannot be bound, a wrong option inside
+`tools.checks`, a `models.replay` provider with the name of a built-in one. Status 2 covers unknown flags, a missing
+value, a value for a flag that takes none, `--settings` given twice, unknown settings and values out of bounds. A
+language server that is not installed stops nothing: its tools say so ([Language servers](#language-servers)).
 
 ### Standard output and standard error
 
@@ -108,6 +111,9 @@ and values out of bounds.
 - With `--log`, each line a worker writes to its standard error is forwarded as
   `reins-runtime: [the worker <name> of run <run>] <line>`, and one of an MCP server as
   `reins-runtime: [the MCP server <name>] stderr: <line>`. Without `--log` they are discarded.
+- With `--log`, a language server that exits by itself is reported in lines that start with
+  `reins-runtime: [language servers] `: its name, and the end of its standard error, at most 8 KiB. Nothing else of what
+  it writes there is kept.
 - Workers never block on standard error: it is always read. Bytes that are not UTF-8 become U+FFFD. A line over 8 KiB is
   cut (`... (<n> more bytes)`), and a last line without a line feed is still forwarded.
 - Log lines are written synchronously: with `--log`, the host must read the runtime's standard error.
@@ -173,6 +179,14 @@ In the tables, `a..b` includes both ends. Times are milliseconds, sizes are byte
     "init_ms": 10000,
     "http": {"max_concurrent": 16}
   },
+  "lsp": {
+    "servers": {
+      "rust": {"preset": "rust-analyzer"},
+      "go": {"preset": "gopls", "env": {"GOFLAGS": "-tags=integration -mod=readonly"}},
+      "zig": {"command": ["zls"], "files": {"zig": "zig"}}
+    },
+    "max_running": 4
+  },
   "http": {
     "listen": "127.0.0.1:8411",
     "principals": {
@@ -198,7 +212,7 @@ In the tables, `a..b` includes both ends. Times are milliseconds, sizes are byte
 | `state_dir` | path | a temporary directory | Where working copies are kept. Set it whenever runs must survive the process. |
 | `recover` | bool | `false` | Continue the unfinished runs of the store ([Recovery](#recovery)). |
 | `lease_ms` | > 0 | 60000 | How long a run stays owned by a process that does not renew it. |
-| `log` | bool | `false` | Diagnostics, and the standard error of workers and MCP servers, on standard error. |
+| `log` | bool | `false` | Diagnostics, and the standard error of workers and servers, on standard error. |
 | `sqlite.allow_network_filesystem` | bool | `false` | Open a SQLite file on a network or FUSE file system. |
 
 - `sqlite:<path>` uses [`reins-sqlite`](sqlite.md). The file is created if missing, but its directory must exist. Every
@@ -309,12 +323,42 @@ A server name is 1 to 64 characters of `A-Z a-z 0-9 _ -` and does not start with
   not go with `command` or `env`, and `token` does not go with `command`.
 - `token` is read when the runtime starts: trimmed, 1 to 8192 visible ASCII characters. It is sent to that server only
   and never appears in an event, error, result or log line. Its variable may not be one that leaves the process
-  elsewhere: not in `workers.allow_env_from`, `models.allow_key_env`, a `key_env`, or a server's `env` (status 2).
+  elsewhere: not in `workers.allow_env_from`, `models.allow_key_env`, a `key_env`, or the `env` of an MCP or language
+  server (status 2).
 - `env` with `{"from": NAME}` copies a variable of the runtime. No allowlist applies, because you wrote these settings,
   but the variable must be set (status 1, `mcp.servers.<name>.env.<KEY>`).
 - `scope: "run"` with `url` gives each run a link of its own, for an older server that keeps session state.
 - `elicitation` and `sampling` work with servers of the current MCP revision only. `roots` is off by default because it
   gives away an absolute path of this machine.
+
+### LSP
+
+A server name is 1 to 64 characters of `A-Z a-z 0-9 _ - .`. `L` stands for `lsp.servers.<name>`. How servers behave is
+under [Language servers](#language-servers).
+
+| Setting | Type | Default | What it does |
+|---|---|---|---|
+| `lsp.servers` | object: name → server | `{}` | The language servers. With at least one, the tools `code.*` exist. |
+| `L.preset` | `"rust-analyzer"`, `"gopls"`, `"pyright"` or `"typescript-language-server"` | | A server the runtime knows: its command, its files, and how to tell that it is ready. |
+| `L.command` | non-empty array of strings | the preset's | The program and its arguments. Required without a preset. |
+| `L.files` | object: extension → language identifier | the preset's | The files it handles, such as `{"zig": "zig"}`. Required without a preset. |
+| `L.env` | object: variable → string or `{"from": NAME}` | `{}` | Added to the environment of every command, and to the preset's variables. |
+| `L.initialization_options` | object | the preset's | Merged into the preset's, object by object. |
+| `L.settings` | object | | What the server gets when it asks for its configuration. |
+| `lsp.init_ms` | 1..3600000 | 30000 | Time from the start of a server to its answer to `initialize`. |
+| `lsp.wait_ms` | 1..3600000 | 60000 | How long a call waits for a server that is still loading or checking. |
+| `lsp.stop_ms` | 1..3600000 | 2000 | Time to answer `shutdown`, then to exit, then to exit after SIGTERM. |
+| `lsp.idle_ms` | 1..3600000 | 600000 | A server that nobody asked for this long is stopped. |
+| `lsp.max_running` | 1..64 | 4 | Servers running at once. There is one for each configured server and workspace. |
+
+- An extension belongs to one server. Two servers with the same one are refused, naming it.
+- `command` never goes through a shell. Whether the program is installed is not checked at the start.
+- A variable in `env` replaces the preset's of the same name. `gopls` has `GOFLAGS` set to `-mod=readonly`, so repeat
+  that in your own.
+- `env` must not hold secrets: a language server runs code of the project, which could read them. A name that looks like
+  one, such as `API_KEY` or `GITHUB_TOKEN`, is refused, as the name of the variable and in `from`. The variable of an
+  MCP server's or a principal's token is refused whatever its name (status 2).
+- A variable that `{"from": NAME}` copies must be set (status 1, `lsp.servers.<name>.env.<KEY>`).
 
 ### HTTP
 
@@ -345,7 +389,7 @@ named caller with its own tokens.
   belongs to one principal. Otherwise the runtime does not start (status 1). The message names the principal and the
   file or variable, never the token. Several tokens per principal allow rotation.
 - The variable of a token may not be one that leaves the process elsewhere: not in `workers.allow_env_from`,
-  `models.allow_key_env`, a `key_env`, or an MCP server's `env` or `token`.
+  `models.allow_key_env`, a `key_env`, an MCP server's `env` or `token`, or a language server's `env`.
 - A principal's name is a protocol `Name`. It is recorded as the `identity` of its answers to requests.
 - An origin is written exactly as a browser sends it, such as `https://console.example`: in lower case, without a
   default port or a trailing slash. Any other form would never match, so it is refused.
@@ -554,6 +598,7 @@ line, as `reins_models::RecordingProvider` writes it ([recording and replay](mod
   that user can. What they return travels on the wire like any tool value.
 - **Built-in tools run programs too.** `check` runs the project's own test command, such as the `test` script of a
   `package.json`, which the run itself may have edited. `exec.run` runs what `tools.exec` lists.
+- **Language servers run code of the project too,** such as build scripts and procedural macros of a Rust crate.
 - So accept workers only from parties that you would let run code as that user. Better, run the runtime as a user, or in
   a container, that holds nothing else of value.
 - On Linux the program makes itself non-dumpable at start (`PR_SET_DUMPABLE` 0), so a worker without `CAP_SYS_PTRACE`
@@ -574,7 +619,7 @@ which level:
 | `check` | `process`, or what `tools.checks.isolation` says |
 | `exec.run`, git tools | always `process` |
 | Process workers | `process`, or `sandbox` when one of their tools declares it ([Sandboxed workers](#sandboxed-workers)) |
-| MCP servers | `process` |
+| MCP servers, language servers | `process` |
 | Tools of the host and of remote workers | outside this runtime's control |
 
 - At start the runtime finds out whether the sandbox works here. It needs Linux with unprivileged user namespaces.
@@ -598,6 +643,7 @@ program. An absent member leaves the limit that the runtime itself has.
 | `open_files` | 16..1048576 | Open files |
 | `file_size_mb` | 1..1048576 | Size of a file it writes |
 
+- Language servers have no such limits. They run for hours, and some reserve far more address space than they use.
 - A worker that uses up its `cpu_seconds` is ended by the kernel, and restarted within `workers.max_restarts`.
 - A member that the platform cannot enforce is refused when the settings are loaded, such as
   `tools.limits.memory_mb: macOS cannot enforce this limit; remove it from the settings`. That is `memory_mb` on macOS,
@@ -619,7 +665,7 @@ active:
 | Kind | Sources |
 |---|---|
 | Controller | `builtin`: `one-pass`, `repair`, `coding.repair`, `coding.review`. `host`: the host. `worker`: the named worker. |
-| Tools | The host, the run's workers, the built-in tools, and MCP servers (`mcp.<server>.<tool>`). |
+| Tools | The host, the run's workers, the built-in tools, language servers (`code.*`), and MCP servers (`mcp.<server>.<tool>`). |
 | Model providers | The host, the run's workers, `anthropic`, `openai`, and those of `models.replay`. |
 | Policy | In the configuration itself, the host, or the named worker, a process or a remote one. |
 | Context builder | The engine's `default`, `coding.repo`, the host, or a worker. |
@@ -632,6 +678,7 @@ active:
   `workspace.apply_patch`, `workspace.fork`, `workspace.discard`, `git.status`, `git.diff`, `git.log`, `git.show`,
   `check`, `check.list`, and `exec.run` when `tools.exec` lists commands ([tools](tools.md#tools)). Full logs and diffs
   are stored as artifacts of the run.
+- `code.definition`, `code.references`, `code.symbols` and `code.diagnostics` exist when `lsp.servers` has a server.
 - `coding.repair` and `coding.review` come from [`reins-coding`](coding.md). They are built with exactly the run's
   tools.
 - Workspaces of the kinds `local` and `disposable` are directories, disposable copies being under `state_dir`
@@ -1196,6 +1243,28 @@ with `content` (required), `more_content`, `structured` and `structured_artifact
 
 Every shape and error is in the [MCP reference](mcp.md); [input requests](mcp.md#input-requests) are there in full.
 
+## Language servers
+
+With a server in `lsp.servers`, runs may name the tools `code.definition`, `code.references`, `code.symbols` and
+`code.diagnostics` of [`reins-lsp`](lsp.md). They answer about the files of the run's workspace as they are now, also
+right after `workspace.apply_patch`. They change no file of it.
+
+- **Permissions.** The tools declare `fs.read` and `exec`, because a server runs code of the project. A run or a
+  workspace without the grant `exec` gets `denied`.
+- **Start.** A server starts with the first question about a workspace, not with the runtime or the run. If its program
+  is not installed, the call fails with `tool_failed` and the message says so. The run goes on.
+- **One server for each workspace directory.** Runs that work directly in a directory of yours (`local`) share its
+  server, and it stays for the next run. A disposable copy and a fork each have their own.
+- **End.** A server ends when it has been idle for `lsp.idle_ms`, or to make room when `lsp.max_running` are running. In
+  a disposable copy it also ends with the run, and before `workspace.discard` or the
+  [sweeper](#retention-sweeper) deletes the directory. All end with the runtime.
+- **Environment.** No shell, the variables that every command of the built-in tools gets, and `env`. No
+  [resource limits](#resource-limits).
+- A run that pauses or is recovered loses nothing: the next question starts the server again.
+
+What each tool takes and returns, what a preset does, and every error are in the
+[language server reference](lsp.md).
+
 ## Child runs
 
 A controller that negotiated `children` may `spawn` child runs and `join` them. They run in this process, within the
@@ -1224,12 +1293,13 @@ runs are released, so that another process can take them at once. In order, the 
 1. stops the HTTP endpoint, if it serves one ([HTTP](#http-shutdown-and-recovery));
 2. stops reading, and aborts the operations and subscriptions of the connection;
 3. stops the runs and releases their leases;
-4. stops the workers and MCP servers that are left, all at the same time (below);
+4. stops the workers, MCP servers and language servers that are left, all at the same time (below);
 5. ends its requests to the host, with `cancel`;
 6. writes what is queued, for at most 5 s, and removes a temporary state directory.
 
 Step 4 takes no longer with many workers and servers than with one. One limit holds for all of them: `workers.stop_ms`,
-or twice `mcp.stop_ms` if that is more, and 2 s to kill what is left. With the defaults that is 6 s.
+or twice `mcp.stop_ms` if that is more, and 2 s to kill what is left. With the defaults that is 6 s. If `lsp.servers`
+has a server, the limit is at least three times `lsp.stop_ms` and 1 s: 7 s with the defaults.
 
 ### Recovery
 
@@ -1237,7 +1307,8 @@ A run is recovered by `recover`, by `resume`, or by another operation on a run t
 
 - The new connection serves it. If its controller is the host's, this host must provide the same name and have
   negotiated every capability the run uses. Otherwise recovery fails with `internal` and the run stays as it was.
-- Workers and MCP servers are started again. A tool, model or policy that is no longer provided is missing for the run.
+- Workers and MCP servers are started again, language servers with the next question. A tool, model or policy that is no
+  longer provided is missing for the run.
 - `recover` starts after the host's `hello`. A host that negotiated `provide` may first send what belongs to it: the
   recovery starts with its first request, or after 2 s without one. What it provides later is too late for these runs,
   but one that was not recovered can be resumed.
@@ -1276,7 +1347,8 @@ before the run's workers start.
 
 With one of the [`retention.*`](#retention) periods set, a sweep every `sweep_interval_ms`:
 
-1. deletes the working copies of runs that ended more than `workspaces_after_ms` ago;
+1. deletes the working copies of runs that ended more than `workspaces_after_ms` ago, after the language servers in
+   them have ended;
 2. removes runs that ended more than `runs_after_ms` ago, working copies first;
 3. deletes workspace objects that no run uses any more, if there may be any;
 4. gives up to `reclaim_pages` free pages back to the file system, if it removed runs. This needs a file that was

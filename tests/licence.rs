@@ -13,6 +13,7 @@ const PACKAGES: &[&str] = &[
     "adapters/tools",
     "adapters/sqlite",
     "adapters/mcp",
+    "adapters/lsp",
     "coding",
     "runtime",
     "sys",

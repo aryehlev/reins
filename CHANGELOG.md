@@ -754,6 +754,19 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   take no bytes for that long is closed, so a client that stops reading cannot keep a connection (hardening H1).
 - `reins-protocol`: `codec::MAX_NESTING_DEPTH` (128), the nesting every message and body may have; the codec
   checks it itself instead of relying on serde_json's recursion limit (127).
+- `reins-tools`: `Executor::start` starts a program that stays, such as a server that is spoken to over its standard
+  streams, with the environment, launcher, limits and isolation of every other command. The `Process` it returns gives
+  the pipes, sees the program exit, and stops it: end of input, then `SIGTERM`, then a kill of everything it started.
+- `reins-lsp` (new, `adapters/lsp`): four tools that ask language servers. `code.definition`, `code.references`,
+  `code.symbols` and `code.diagnostics` answer about the files of the workspace as they are, also right after a patch,
+  and say when an answer may be incomplete. There are presets for `rust-analyzer`, `gopls`, `pyright` and
+  `typescript-language-server`, and any other server can be configured. The servers are not installed for you. The
+  tools need the grants `fs.read` and `exec`, because a server runs code of the project
+  ([`docs/reference/lsp.md`](docs/reference/lsp.md)). In the crate `reins` it is the module `lsp`, behind the feature
+  `lsp`.
+- `reins-runtime`: the settings `lsp.servers` and `lsp.*`. With a server, runs may name the `code.*` tools.
+- `reins-coding`: the repair loop offers the `code.*` tools by default when the run has them, and tells the model what
+  they are for. The reviewer offers them only when it is configured to (`tools`, and `allow_effects` with `exec`).
 
 #### Bindings
 
@@ -764,6 +777,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   over leases), and `path_args` of `reins.ToolSpec` and `@reins.tool`.
 - TypeScript: `Client.connectHTTP`, `serveHTTP` of `reins/worker` (a remote worker over leases), and
   `path_args` of `ToolSpec`.
+- Go, Python and TypeScript: names for the `code.*` tools (`tools.CodeDefinition` in Go, `CODE_DEFINITION` in the other
+  two, and so on). No set such as `ReadOnly` holds them, because they exist only when the runtime has a language
+  server.
 
 #### Conformance, examples, documents
 
@@ -792,6 +808,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   scripts for the Go, Python and TypeScript bindings, measuring decision latency, time to first model output,
   cancellation delay, memory per session, usage accounting and verified task success with deterministic
   fixtures only; `bench/run.sh` runs them all.
+- CI: the job `language-servers` tests `reins-lsp` with the real language servers, in fixed versions, on Linux.
 
 ### Changed
 

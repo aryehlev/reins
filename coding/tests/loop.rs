@@ -1313,7 +1313,34 @@ fn only_known_default_tools_are_offered() {
         .unwrap();
     assert_eq!(lp.offered(), ["workspace.read"]);
     assert!(!lp.system().contains("apply_patch"));
+    assert!(!lp.system().contains("code."), "{}", lp.system());
     assert!(lp.system().contains("AGENTS.md"));
+}
+
+/// A run has these tools only where a language server is configured, so the model is offered them,
+/// and the prompt speaks of them, only then.
+#[test]
+fn language_server_tools_are_offered_when_the_run_has_them() {
+    let code = [
+        "code.definition",
+        "code.references",
+        "code.symbols",
+        "code.diagnostics",
+    ];
+    let mut known = specs();
+    let without = Repair::new().tools(&known).build_loop().unwrap();
+    known.extend(code.map(|name| spec(name, vec![EffectClass::FsRead, EffectClass::Exec])));
+    let with = Repair::new().tools(&known).build_loop().unwrap();
+    let added: Vec<&String> = with
+        .offered()
+        .iter()
+        .filter(|name| !without.offered().contains(name))
+        .collect();
+    assert_eq!(added, code);
+    for name in code {
+        assert!(with.system().contains(name), "{}", with.system());
+        assert!(!without.system().contains(name), "{}", without.system());
+    }
 }
 
 #[test]

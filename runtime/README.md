@@ -122,7 +122,8 @@ A typical file for a server:
 - `retention`: delete working copies a week after a run ended, and the run after 30 days.
 - `tools.checks`: run the project's tests in the sandbox (Linux only), for at most 10 minutes.
 - `tools.exec`: the commands the model may run through the tool `exec.run`. There are none by default.
-- `limits`: CPU time, file size and open files of the programs it starts. Windows refuses these.
+- `limits`: CPU time, file size and open files of the programs it starts, except language servers. Windows refuses
+  these.
 - `models.allow_endpoints`: where a run may send model requests, and which key goes there.
 - `workers.allow_env_from`: environment variables that a run may pass on to a worker.
 - `http`: serve HTTP instead of standard input and output.
@@ -196,10 +197,32 @@ List the server in the settings:
 A run then names the tools it wants, such as `mcp.tracker.search`. `effects` says what the tools can do. Without it,
 each tool counts as able to do everything, and needs every permission.
 
+## Connect a language server
+
+A language server tells the model where a name is declared and used, and what is wrong in a file. Install the server,
+then list it in the settings:
+
+```json
+{
+  "lsp": {
+    "servers": {
+      "rust": {"preset": "rust-analyzer"},
+      "go": {"preset": "gopls", "env": {"GOFLAGS": "-tags=integration -mod=readonly"}}
+    }
+  }
+}
+```
+
+A run then may use the tools `code.definition`, `code.references`, `code.symbols` and `code.diagnostics`. It needs the
+grants `fs.read` and `exec`, because a language server runs code of the project, such as build scripts.
+
+There are presets for `rust-analyzer`, `gopls`, `pyright` and `typescript-language-server`. For another server, give its
+`command` and its `files` ([language servers](../docs/reference/lsp.md)).
+
 ## What is not isolated
 
-- **By default there is no sandbox.** Tests, commands, workers and MCP servers run as the user of the runtime, and can
-  read its files and use its network. They get a clean environment, and end when the runtime ends.
+- **By default there is no sandbox.** Tests, commands, workers, MCP servers and language servers run as the user of the
+  runtime, and can read its files and use its network. They get a clean environment, and end when the runtime ends.
 - The sandbox needs Linux with user namespaces. Where it does not work, a check that asks for it fails.
 - `tools.checks` puts only checks in the sandbox. `exec.run` and git always run outside it.
 - Whoever may start runs can run code as that user, through workers or the tests of a project. So run it as a user, or

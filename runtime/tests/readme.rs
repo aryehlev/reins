@@ -380,8 +380,8 @@ fn the_json_examples_are_what_they_are_shown_as() {
         }
     }
     assert_eq!(
-        settings, 3,
-        "the README has two settings files, the reference one"
+        settings, 4,
+        "the README has three settings files, the reference one"
     );
 }
 
@@ -468,6 +468,7 @@ fn the_settings_tables_say_what_the_code_does() {
     let page = reference();
     let base = json!({
         "mcp": {"servers": {"s": {"command": ["server"]}}},
+        "lsp": {"servers": {"l": {"preset": "gopls"}}},
         "http": {"principals": {"p": {"tokens": [{"file": "p.token"}]}}},
     });
     let mut documented = BTreeSet::new();
@@ -510,6 +511,9 @@ fn the_settings_tables_say_what_the_code_does() {
             .strip_prefix("S.")
             .map(|rest| format!("mcp.servers.s.{rest}"))
             .or(name
+                .strip_prefix("L.")
+                .map(|rest| format!("lsp.servers.l.{rest}")))
+            .or(name
                 .strip_prefix("P.")
                 .map(|rest| format!("http.principals.p.{rest}")))
             .unwrap_or(name.to_owned());
@@ -529,11 +533,12 @@ fn the_settings_tables_say_what_the_code_does() {
         };
         // The first three are kept as "not given", and the engine and the MCP client know the
         // default; the servers and principals of `base` are not the default.
-        const NOT_COMPARED: [&str; 5] = [
+        const NOT_COMPARED: [&str; 6] = [
             "lease_ms",
             "mcp.servers.s.idempotent",
             "mcp.servers.s.input_rounds",
             "mcp.servers",
+            "lsp.servers",
             "http.principals",
         ];
         let compared = !NOT_COMPARED.contains(&path.as_str());

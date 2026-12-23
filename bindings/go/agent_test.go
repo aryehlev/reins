@@ -106,6 +106,30 @@ func TestTheComposedConfigurationOfThePlansSketch(t *testing.T) {
 	}
 }
 
+// TestTheLanguageServerToolsAreBuiltInButInNoSet: they run programs, and exist only when the
+// runtime's settings name a server. A set that is used without knowing the settings must not hold
+// them, or the runtime refuses the run.
+func TestTheLanguageServerToolsAreBuiltInButInNoSet(t *testing.T) {
+	code := []string{tools.CodeDefinition, tools.CodeDiagnostics, tools.CodeReferences, tools.CodeSymbols}
+	var listed []string
+	for _, name := range tools.Builtins() {
+		if strings.HasPrefix(name, "code.") {
+			listed = append(listed, name)
+		}
+	}
+	if !reflect.DeepEqual(listed, code) {
+		t.Fatalf("built-in tools %v", listed)
+	}
+	if got := tools.Grants(tools.Builtin(code...)); !reflect.DeepEqual(got, []string{"exec", "fs.read"}) {
+		t.Fatalf("grants %v", got)
+	}
+	for _, name := range code {
+		if tools.Editing().Has(name) {
+			t.Fatalf("tools.Editing() holds %s", name)
+		}
+	}
+}
+
 // TestRepairWithOnlyChecks composes coding.Repair whose only options are checks, given to the
 // loop or by the gate: the controller's options hold just the checks.
 func TestRepairWithOnlyChecks(t *testing.T) {

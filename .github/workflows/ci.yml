@@ -40,7 +40,7 @@ jobs:
           - part: engine
             packages: -p reins -p reins-protocol -p reins-core -p reins-sqlite -p reins-sys
           - part: adapters
-            packages: -p reins-models -p reins-tools -p reins-mcp -p reins-coding
+            packages: -p reins-models -p reins-tools -p reins-mcp -p reins-lsp -p reins-coding
           - part: runtime
             packages: -p reins-runtime -p reins-bench
     steps:
@@ -64,7 +64,7 @@ jobs:
       # Ignored by default on Windows, where Python is normally installed as `python`: they start `python3`.
       - name: Tests that need python3 (Windows)
         if: ${{ !cancelled() && runner.os == 'Windows' && matrix.part != 'engine' }}
-        run: cargo test --locked ${{ matrix.packages }} --no-fail-fast -- --ignored --skip live_smoke --skip live_wire --skip a_live_model --skip write_recorded --skip write_synthetic
+        run: cargo test --locked ${{ matrix.packages }} --no-fail-fast -- --ignored --skip live_smoke --skip live_wire --skip a_live_model --skip real_ --skip write_recorded --skip write_synthetic
 
   bindings:
     name: ${{ matrix.binding }}${{ matrix.node == '24' && ' with node 24' || '' }} (${{ matrix.os }})
@@ -181,6 +181,36 @@ jobs:
           go-version: "1.24"
           cache: false
       - run: cd bindings/go && go test -count=1 -race ./...
+
+  # The tests of reins-lsp with the real servers; everywhere else they are ignored. The versions are fixed, because a
+  # new release of a server may answer differently.
+  language-servers:
+    name: language servers (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.24"
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+      - name: Install the servers
+        run: |
+          # rust-analyzer is the one of the Rust toolchain. Without rust-src it would download that at its first start.
+          rustup component add rust-analyzer rust-src
+          servers="$RUNNER_TEMP/language-servers"
+          GOBIN="$servers" go install golang.org/x/tools/gopls@v0.20.0
+          npm install --prefix "$servers" --ignore-scripts --no-audit --no-fund \
+            pyright@1.1.414 typescript-language-server@6.1.0 typescript@5.9.3
+          echo "$servers" >> "$GITHUB_PATH"
+          echo "$servers/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Test
+        run: cargo test --locked -p reins-lsp --test real -- --ignored
 
   msrv:
     name: rust ${{ matrix.rust }}

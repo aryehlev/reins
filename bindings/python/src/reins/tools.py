@@ -4,7 +4,8 @@ processes into the :class:`reins.ToolSet` of an agent::
     reins.Agent(tools=tools.combine(tools.editing(), tools.host(lint)), ...)
 
 The built-in tools are those of the runtime's toolbox (docs/reference/tools.md); ``exec.run`` exists only
-when the runtime's settings list commands under ``tools.exec``. This mirrors the Go binding's ``tools`` package.
+when the runtime's settings list commands under ``tools.exec``, and the ``code.*`` tools (docs/reference/lsp.md)
+only when they name a language server under ``lsp.servers``. This mirrors the Go binding's ``tools`` package.
 """
 
 from __future__ import annotations
@@ -17,8 +18,9 @@ from .types import Effect
 
 __all__ = [
     "READ", "LIST", "SEARCH", "DIFF", "WRITE", "APPLY_PATCH", "FORK", "DISCARD", "GIT_STATUS", "GIT_DIFF",
-    "GIT_LOG", "GIT_SHOW", "CHECK", "CHECK_LIST", "EXEC_RUN", "ToolSet", "builtins", "is_builtin", "effects",
-    "builtin", "read_only", "editing", "host", "worker", "combine", "grants",
+    "GIT_LOG", "GIT_SHOW", "CHECK", "CHECK_LIST", "EXEC_RUN", "CODE_DEFINITION", "CODE_REFERENCES", "CODE_SYMBOLS",
+    "CODE_DIAGNOSTICS", "ToolSet", "builtins", "is_builtin", "effects", "builtin", "read_only", "editing", "host",
+    "worker", "combine", "grants",
 ]
 
 #: Reads a file of the workspace (fs.read).
@@ -52,6 +54,14 @@ CHECK = "check"
 CHECK_LIST = "check.list"
 #: Runs a command the runtime's settings allow (fs.read, fs.write, exec).
 EXEC_RUN = "exec.run"
+#: Finds where a symbol is defined, with a language server (fs.read, exec).
+CODE_DEFINITION = "code.definition"
+#: Finds every use of a symbol, with a language server (fs.read, exec).
+CODE_REFERENCES = "code.references"
+#: Lists the symbols of a file or finds them by name, with a language server (fs.read, exec).
+CODE_SYMBOLS = "code.symbols"
+#: The errors and warnings a language server sees; a hint, not evidence (fs.read, exec).
+CODE_DIAGNOSTICS = "code.diagnostics"
 
 _EFFECTS: dict[str, tuple[str, ...]] = {
     READ: (Effect.FS_READ,),
@@ -69,6 +79,10 @@ _EFFECTS: dict[str, tuple[str, ...]] = {
     CHECK: (Effect.FS_READ, Effect.EXEC),
     CHECK_LIST: (Effect.FS_READ,),
     EXEC_RUN: (Effect.FS_READ, Effect.FS_WRITE, Effect.EXEC),
+    CODE_DEFINITION: (Effect.FS_READ, Effect.EXEC),
+    CODE_REFERENCES: (Effect.FS_READ, Effect.EXEC),
+    CODE_SYMBOLS: (Effect.FS_READ, Effect.EXEC),
+    CODE_DIAGNOSTICS: (Effect.FS_READ, Effect.EXEC),
 }
 
 

@@ -31,6 +31,8 @@ reins-coding = { workspace = true, features = ["tools"] }
 reins-sqlite = { workspace = true }
 # The MCP servers of `mcp.servers`, whose tools runs use as `mcp.<server>.<tool>`.
 reins-mcp = { workspace = true }
+# The language servers of `lsp.servers`, behind the tools `code.*`.
+reins-lsp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -67,6 +69,12 @@ rustix = { version = "1", features = ["process"] }
 tempfile = "3.10"
 # Tests of pauses that take minutes run with the time of tokio stopped.
 tokio = { workspace = true, features = ["test-util"] }
+
+# These tests are their own language server and launcher: `main` plays them before it runs a test,
+# which the standard test harness does not allow.
+[[test]]
+name = "lsp"
+harness = false
 
 [lints]
 workspace = true

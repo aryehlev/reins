@@ -86,11 +86,16 @@ use crate::prompts;
 /// The built-in name under which [`register`](fn@crate::register) offers the loop.
 pub const REPAIR: &str = "coding.repair";
 
-/// The tools offered to the model by default, as far as their specifications are known.
-pub const DEFAULT_TOOLS: [&str; 6] = [
+/// The tools offered to the model by default, as far as their specifications are known: a run has
+/// the `code.*` tools only where a language server is configured.
+pub const DEFAULT_TOOLS: [&str; 10] = [
     "workspace.read",
     "workspace.list",
     "workspace.search",
+    "code.definition",
+    "code.references",
+    "code.symbols",
+    "code.diagnostics",
     "workspace.apply_patch",
     "check",
     "check.list",

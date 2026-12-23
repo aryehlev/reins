@@ -247,10 +247,16 @@ describe("composition", () => {
 
   test("tool sets, the built-in tools and loops", () => {
     assert.deepEqual(tools.builtins(), [...tools.builtins()].sort());
-    assert.equal(tools.builtins().length, 15);
+    assert.equal(tools.builtins().length, 19);
     // workspace.discard (protocol revision 1.4) writes: a set with it grants fs.write.
     assert.ok(tools.DISCARD === "workspace.discard" && tools.isBuiltin(tools.DISCARD));
     assert.deepEqual(tools.grants(tools.builtin(tools.FORK, tools.DISCARD)), ["fs.read", "fs.write"]);
+    // The language server tools run programs, and exist only when the settings name a server: a set
+    // that is used without knowing the settings must not hold them, or the runtime refuses the run.
+    const code = [tools.CODE_DEFINITION, tools.CODE_DIAGNOSTICS, tools.CODE_REFERENCES, tools.CODE_SYMBOLS];
+    assert.deepEqual(tools.builtins().filter((name) => name.startsWith("code.")), code);
+    assert.deepEqual(tools.grants(tools.builtin(...code)), ["exec", "fs.read"]);
+    assert.ok(!code.some((name) => tools.editing().has(name)));
     assert.ok(tools.isBuiltin(tools.EXEC_RUN) && !tools.isBuiltin("lint"));
     assert.deepEqual(tools.effects(tools.EXEC_RUN), ["fs.read", "fs.write", "exec"]);
     assert.deepEqual(tools.effects("lint"), []);

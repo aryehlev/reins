@@ -12,7 +12,9 @@
 //!   effect when the run became active (see [`crate::lease`]).
 //! * Tools named `mcp.<server>.<tool>` of a server of the settings (`mcp.servers`): the tools of
 //!   MCP servers, started when a run that names them becomes active (see [`crate::mcp`]).
-//! * Everything else: the runtime's built-in tools and model adapters.
+//! * Everything else: the runtime's built-in tools and model adapters. The tools `code.*` start
+//!   the language servers of the settings when they need them; those of a run's disposable
+//!   workspaces are stopped when the run is no longer active here.
 //!
 //! What the host serves is offered only to runs a pipe operation opens: a run that an operation
 //! over HTTP starts or recovers, and a run started over HTTP (marked in the store, see
@@ -43,6 +45,7 @@ use reins_core::policy::Policy;
 use reins_core::record::RunRecord;
 use reins_core::store::Store;
 use reins_core::tool::Tool;
+use reins_lsp::LanguageServers;
 use reins_protocol::adapter::WorkerProvides;
 use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{
@@ -270,7 +273,8 @@ impl RunWorker {
 type RunWorkers = BTreeMap<String, RunWorker>;
 
 /// What a shutdown gives workers and MCP servers beyond the time they have to exit by
-/// themselves: to be killed, and to pass on the rest of their standard error.
+/// themselves: to be killed, and to pass on the rest of their standard error. The
+/// [`LanguageServers::stop_limit`] includes such a time.
 const KILL_MARGIN: Duration = Duration::from_secs(2);
 
 /// What one `open` of a run started: its workers, the MCP servers its tools name, and the
@@ -341,6 +345,8 @@ pub(crate) struct Resolver {
     children: bool,
     /// The MCP servers of the settings.
     mcp: Arc<McpRegistry>,
+    /// The language servers of the settings.
+    lsp: Option<Arc<LanguageServers>>,
     /// The remote workers of the process.
     remote: Arc<Remote>,
     /// `observers.*`: how events reach the observers of hosts and workers.
@@ -452,6 +458,7 @@ impl Resolver {
             peer_claims: PeerClaims::Accept,
             children: true,
             mcp: Arc::new(McpRegistry::empty(log)),
+            lsp: None,
             observer_settings: ObserverSettings::default(),
             log,
             runs: Mutex::new(HashMap::new()),
@@ -489,6 +496,12 @@ impl Resolver {
     /// Serve the tools of the MCP servers of `mcp`.
     pub(crate) fn with_mcp(mut self, mcp: McpRegistry) -> Self {
         self.mcp = Arc::new(mcp);
+        self
+    }
+
+    /// Stop the language servers `servers` with the runs and with the runtime.
+    pub(crate) fn with_lsp(mut self, servers: Option<Arc<LanguageServers>>) -> Self {
+        self.lsp = servers;
         self
     }
 
@@ -818,10 +831,11 @@ impl Resolver {
         })
     }
 
-    /// Stop every worker and MCP server at the same time (the runtime is shutting down): those of
-    /// every open run, those a `close` is stopping, which are waited for, and the MCP servers
-    /// every run shares. One limit holds for all of them, so that the shutdown takes no longer
-    /// with many than with one: what is left then is killed and no longer waited for.
+    /// Stop every worker and server at the same time (the runtime is shutting down): those of
+    /// every open run, those a `close` is stopping, which are waited for, the MCP servers every
+    /// run shares and the language servers. One limit holds for all of them, so that the
+    /// shutdown takes no longer with many than with one: what is left then is killed and no
+    /// longer waited for.
     pub(crate) async fn stop_all(&self) {
         let mut opens: Vec<Arc<Opened>> = self
             .lock()
@@ -834,12 +848,17 @@ impl Resolver {
             opened.begin_stop(&mut stops);
         }
         self.mcp.begin_stop(&mut stops);
-        let limit = Duration::from_millis(self.workers.stop_ms)
+        let mut limit = Duration::from_millis(self.workers.stop_ms)
             .max(self.mcp.stop_limit())
             .saturating_add(KILL_MARGIN);
+        if let Some(servers) = &self.lsp {
+            servers.begin_stop(&mut stops);
+            limit = limit.max(servers.stop_limit());
+        }
         if tokio::time::timeout(limit, stops.join_all()).await.is_err() {
             self.log.say(format_args!(
-                "some workers or MCP servers did not end within {} ms; they are killed",
+                "some workers, MCP servers or language servers did not end within {} ms; they \
+                 are killed",
                 limit.as_millis()
             ));
         }
@@ -1247,22 +1266,27 @@ impl Extensions for Resolver {
     }
 
     async fn close(&self, run: &RunId) {
-        let opened = {
+        let (opened, last) = {
             let mut runs = self.lock();
             let opened = runs
                 .get_mut(run.as_str())
                 .and_then(|opens| opens.pop_front());
-            if runs.get(run.as_str()).is_some_and(VecDeque::is_empty) {
+            let last = runs.get(run.as_str()).is_none_or(VecDeque::is_empty);
+            if last {
                 runs.remove(run.as_str());
             }
             // Listed as closing before it is out of the other list: `stop_all` finds it in one.
             self.closing().extend(opened.clone());
-            opened
+            (opened, last)
         };
         if let Some(opened) = opened {
             opened.finish().await;
             self.closing()
                 .retain(|closing| !Arc::ptr_eq(closing, &opened));
+        }
+        // A newer activation of the run still uses its servers.
+        if let (Some(servers), true) = (&self.lsp, last) {
+            servers.release(run).await;
         }
         self.remove_empty_run_dir(run);
     }

@@ -43,7 +43,8 @@
 //!         "tools": {"create_issue": {"idempotent": false}}
 //!       }
 //!     }
-//!   }
+//!   },
+//!   "lsp": {"servers": {"rust": {"preset": "rust-analyzer"}}}
 //! }
 //! ```
 //!
@@ -180,6 +181,11 @@ pub struct Settings {
     /// MCP servers whose tools runs may use, as `mcp.<server>.<tool>`.
     #[serde(default)]
     pub mcp: McpSettings,
+    /// Language servers: with at least one, the tools `code.definition`, `code.references`,
+    /// `code.symbols` and `code.diagnostics` exist. A program that is not installed is reported
+    /// by the tools, not at the start.
+    #[serde(default)]
+    pub lsp: reins_lsp::Options,
     /// The HTTP endpoint (protocol section 11): absent (the default), the runtime serves one
     /// host on standard input and output only.
     #[serde(default)]
@@ -1441,8 +1447,9 @@ impl HttpSettings {
                     if allowed_elsewhere.contains(variable.as_str()) {
                         return Err(format!(
                             "http.principals.{name}.tokens: the variable {variable} is also allowed \
-                             to leave the process (workers.allow_env_from, models, an MCP \
-                             server's env or token); a token variable must not be"
+                             to leave the process (workers.allow_env_from, models, the env or \
+                             token of an MCP server, the env of a language server); a token \
+                             variable must not be"
                         ));
                     }
                 }
@@ -1687,7 +1694,8 @@ pub struct WorkerSettings {
     /// with `denied`, because the worker is a program the configuration chooses.
     #[serde(default)]
     pub allow_env_from: Vec<String>,
-    /// The resource limits of worker processes and of MCP servers started with a `command`.
+    /// The resource limits of worker processes and of MCP servers started with a `command`, not
+    /// of language servers.
     #[serde(default)]
     pub limits: LimitsSetting,
 }
@@ -1804,7 +1812,8 @@ pub struct McpServerSetting {
     /// Where the bearer token of a `url` server is: `{"file": PATH}` or `{"env": NAME}`, read
     /// when the runtime starts. Never from the wire or a run configuration; the variable must
     /// not also be allowed to leave the process (`workers.allow_env_from`,
-    /// `models.allow_key_env`, a `key_env` of `models.allow_endpoints`, an MCP server's `env`).
+    /// `models.allow_key_env`, a `key_env` of `models.allow_endpoints`, the `env` of an MCP or
+    /// language server).
     #[serde(default)]
     pub token: Option<reins_mcp::TokenSource>,
     /// Variables added to the baseline of protocol section 9: literals, or `{"from": NAME}` to
@@ -1979,6 +1988,11 @@ fn within<T: PartialOrd + fmt::Display>(
             bounds.end()
         ))
     }
+}
+
+/// The message of an error in `lsp`: where it is, `lsp.servers.go.command.0`, and what is wrong.
+pub(crate) fn lsp_error(error: &reins_lsp::ConfigError) -> String {
+    format!("lsp{}: {error}", error.path.replace('/', "."))
 }
 
 /// Who shares a process of an MCP server.
@@ -2313,9 +2327,10 @@ impl Settings {
                 )
             })?;
         }
+        self.lsp.check().map_err(|error| lsp_error(&error))?;
         // The variables other settings allow to leave the process, to workers, model endpoints
-        // or MCP server processes. A token variable must not be one of them, or a run
-        // configuration could have the token sent elsewhere.
+        // or server processes. A token variable must not be one of them, or a run configuration
+        // could have the token sent elsewhere, and a language server runs code of the project.
         let mut leaving: BTreeSet<&str> = self
             .workers
             .allow_env_from
@@ -2326,12 +2341,16 @@ impl Settings {
         for endpoint in &self.models.allow_endpoints {
             leaving.extend(endpoint.key_env.iter().map(String::as_str));
         }
-        for server in self.mcp.servers.values() {
-            leaving.extend(server.env.values().filter_map(|value| match value {
-                EnvValue::FromEnvironment(name) => Some(name.as_str()),
-                EnvValue::Literal(_) => None,
-            }));
-        }
+        let copied = mcp.servers.values().map(|server| &server.env);
+        let copied = copied.chain(self.lsp.servers.values().map(|server| &server.env));
+        leaving.extend(
+            copied
+                .flat_map(BTreeMap::values)
+                .filter_map(|value| match value {
+                    EnvValue::FromEnvironment(name) => Some(name.as_str()),
+                    EnvValue::Literal(_) => None,
+                }),
+        );
         for (name, server) in &mcp.servers {
             let Some(variable) = server.token_variable() else {
                 continue;
@@ -2344,8 +2363,8 @@ impl Settings {
             if leaving.contains(variable) {
                 return Err(format!(
                     "mcp.servers.{name}.token: the variable {variable} is also allowed to leave \
-                     the process (workers.allow_env_from, models or an MCP server's env); a \
-                     token variable must not be"
+                     the process (workers.allow_env_from, models or the env of an MCP or \
+                     language server); a token variable must not be"
                 ));
             }
         }
@@ -3157,6 +3176,64 @@ mod tests {
                 "{extra}: {error}"
             );
         }
+    }
+
+    /// `lsp` is checked by `reins-lsp`; the message says where the mistake is in the settings.
+    #[test]
+    fn language_servers_are_checked_naming_the_setting() {
+        let settings = |lsp: serde_json::Value| {
+            Settings::from_json(&serde_json::json!({ "lsp": lsp }).to_string())
+        };
+        let good = serde_json::json!({"servers": {
+            "go": {"preset": "gopls", "env": {"GOFLAGS": "-tags=x", "GOPATH": {"from": "GOPATH"}}},
+            "zig": {"command": ["zls"], "files": {"zig": "zig"}},
+        }, "wait_ms": 1});
+        assert_eq!(settings(good).unwrap().lsp.wait_ms, 1);
+        for (lsp, start) in [
+            (serde_json::json!({"wait_ms": 0}), "lsp.wait_ms: "),
+            (serde_json::json!({"max_running": 65}), "lsp.max_running: "),
+            (
+                serde_json::json!({"servers": {"zig": {"files": {"zig": "zig"}}}}),
+                "lsp.servers.zig.command: ",
+            ),
+            (
+                serde_json::json!({"servers": {"go": {"preset": "gopls", "command": [""]}}}),
+                "lsp.servers.go.command.0: ",
+            ),
+            (
+                serde_json::json!({"servers": {"go": {"preset": "gopls", "env": {"API_KEY": "x"}}}}),
+                "lsp.servers.go.env.API_KEY: ",
+            ),
+            (
+                serde_json::json!({"servers": {"a": {"preset": "gopls"}, "b": {"preset": "gopls"}}}),
+                "lsp.servers.b.files: ",
+            ),
+            (
+                serde_json::json!({"servers": {"go": {"preset": "go"}}}),
+                "bad settings: ",
+            ),
+            (serde_json::json!({"timeout": 1}), "bad settings: "),
+        ] {
+            let error = settings(lsp.clone()).expect_err(&lsp.to_string());
+            assert!(error.starts_with(start), "{lsp}: {error}");
+        }
+        // A language server runs code of the project: no token variable may be copied to one.
+        let copies = serde_json::json!({"servers": {
+            "go": {"preset": "gopls", "env": {"X": {"from": "SHARED"}}}
+        }});
+        let token = serde_json::json!([{"env": "SHARED"}]);
+        let mut both = serde_json::json!({
+            "lsp": copies,
+            "mcp": {"servers": {"s": {"url": "https://h.test/mcp", "token": token[0]}}},
+        });
+        let error = Settings::from_json(&both.to_string()).unwrap_err();
+        assert!(error.starts_with("mcp.servers.s.token: "), "{error}");
+        both["mcp"] = serde_json::json!({});
+        both["http"] = serde_json::json!({"principals": {"ops": {"tokens": token}}});
+        let error = Settings::from_json(&both.to_string()).unwrap_err();
+        assert!(error.starts_with("http.principals.ops.tokens: "), "{error}");
+        both["lsp"] = serde_json::json!({});
+        Settings::from_json(&both.to_string()).unwrap();
     }
 
     /// A settings file with one host principal whose token is in a file, and `extra` merged

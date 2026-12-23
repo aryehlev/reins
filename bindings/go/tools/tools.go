@@ -7,7 +7,8 @@
 //	})
 //
 // The built-in tools are those of the runtime's toolbox (docs/reference/tools.md); exec.run exists
-// only when the runtime's settings list commands under tools.exec.
+// only when the runtime's settings list commands under tools.exec, and the code.* tools
+// (docs/reference/lsp.md) only when they name a language server under lsp.servers.
 package tools
 
 import (
@@ -49,6 +50,16 @@ const (
 	CheckList = "check.list"
 	// ExecRun runs a command the runtime's settings allow (fs.read, fs.write, exec).
 	ExecRun = "exec.run"
+	// CodeDefinition finds where a symbol is defined, with a language server (fs.read, exec).
+	CodeDefinition = "code.definition"
+	// CodeReferences finds every use of a symbol, with a language server (fs.read, exec).
+	CodeReferences = "code.references"
+	// CodeSymbols lists the symbols of a file or finds them by name, with a language server
+	// (fs.read, exec).
+	CodeSymbols = "code.symbols"
+	// CodeDiagnostics are the errors and warnings a language server sees; a hint, not evidence
+	// (fs.read, exec).
+	CodeDiagnostics = "code.diagnostics"
 )
 
 // effects are the effect classes the built-in tools declare.
@@ -68,6 +79,11 @@ var effects = map[string][]string{
 	Check:      {reins.EffectFSRead, reins.EffectExec},
 	CheckList:  {reins.EffectFSRead},
 	ExecRun:    {reins.EffectFSRead, reins.EffectFSWrite, reins.EffectExec},
+
+	CodeDefinition:  {reins.EffectFSRead, reins.EffectExec},
+	CodeReferences:  {reins.EffectFSRead, reins.EffectExec},
+	CodeSymbols:     {reins.EffectFSRead, reins.EffectExec},
+	CodeDiagnostics: {reins.EffectFSRead, reins.EffectExec},
 }
 
 // Builtins are the names of every tool built into the runtime, sorted.

@@ -111,6 +111,19 @@ pub fn end_descendants(pid: u32) {
     let _ = pid;
 }
 
+/// `SIGTERM` to the process group of the launcher `pid`, but not to the launcher itself, which has
+/// no handler for it and would end before the program does. It reads `/proc`: call it off the async
+/// threads.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate_program(pid: u32) {
+    if let Some(group) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        unix::signal_members(group, rustix::process::Signal::TERM);
+    }
+}
+
 /// The options of `unshare(1)` the sandbox uses: new user, network, mount and PID namespaces;
 /// the command is PID 1 of its PID namespace, so when it exits (or `unshare` is killed:
 /// `--kill-child`) every process it started dies with it, those that left its process group
@@ -862,31 +875,44 @@ mod unix {
 
     /// Kill every process of the group `group` except the launcher (Linux, through `/proc`):
     /// the launcher cannot signal its own group without ending itself before it reports the
-    /// program's status. Each process is opened as a pidfd and checked again before it is
-    /// signalled, so a reused process ID is never hit.
+    /// program's status.
     #[cfg(target_os = "linux")]
     pub(super) fn end_leftovers(group: Pid) {
         for _ in 0..LEFTOVER_PASSES {
-            let members = group_members(group);
-            if members.is_empty() {
+            if !signal_members(group, Signal::KILL) {
                 return;
             }
-            for pid in members {
-                match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
-                    Ok(pidfd) => {
-                        if in_group(pid, group) {
-                            let _ = rustix::process::pidfd_send_signal(&pidfd, Signal::KILL);
-                        }
-                    }
-                    Err(rustix::io::Errno::NOSYS) => {
-                        if in_group(pid, group) {
-                            let _ = rustix::process::kill_process(pid, Signal::KILL);
-                        }
-                    }
-                    Err(_) => {}
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Send `signal` to every process of the group of the launcher `group` except the launcher,
+    /// and return whether there was one.
+    #[cfg(target_os = "linux")]
+    pub(super) fn signal_members(group: Pid, signal: Signal) -> bool {
+        let members = group_members(group);
+        for pid in &members {
+            signal_while(*pid, signal, || in_group(*pid, group));
+        }
+        !members.is_empty()
+    }
+
+    /// Send `signal` to the process `pid` if it is `still` the one that was meant. It is opened as
+    /// a pidfd first and asked about after that, so a reused process ID is never hit.
+    #[cfg(target_os = "linux")]
+    fn signal_while(pid: Pid, signal: Signal, still: impl Fn() -> bool) {
+        match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+            Ok(pidfd) => {
+                if still() {
+                    let _ = rustix::process::pidfd_send_signal(&pidfd, signal);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            Err(rustix::io::Errno::NOSYS) => {
+                if still() {
+                    let _ = rustix::process::kill_process(pid, signal);
+                }
+            }
+            Err(_) => {}
         }
     }
 
@@ -923,23 +949,10 @@ mod unix {
                 return;
             }
             for pid in found.into_iter().filter_map(Pid::from_raw) {
-                let still = || {
+                signal_while(pid, Signal::KILL, || {
                     stat_of(pid.as_raw_pid()).is_some_and(|stat| alive(stat.state))
                         && descends_from(pid.as_raw_pid(), root.as_raw_pid())
-                };
-                match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
-                    Ok(pidfd) => {
-                        if still() {
-                            let _ = rustix::process::pidfd_send_signal(&pidfd, Signal::KILL);
-                        }
-                    }
-                    Err(rustix::io::Errno::NOSYS) => {
-                        if still() {
-                            let _ = rustix::process::kill_process(pid, Signal::KILL);
-                        }
-                    }
-                    Err(_) => {}
-                }
+                });
             }
             if root == rustix::process::getpid() {
                 reap();
@@ -996,7 +1009,6 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     fn group_members(group: Pid) -> Vec<Pid> {
-        let me = rustix::process::getpid();
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
         };
@@ -1004,7 +1016,7 @@ mod unix {
             .flatten()
             .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
             .filter_map(Pid::from_raw)
-            .filter(|pid| *pid != me && in_group(*pid, group))
+            .filter(|pid| *pid != group && in_group(*pid, group))
             .collect()
     }
 

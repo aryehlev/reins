@@ -10,7 +10,7 @@ unreleased: phase 1, contracts, deadlines and the lease plane; phase 2, workspac
 retention and ownership; phase 3, child runs (section 1) and contained processes; phase 4, what peers see and
 serve (all in section 4). Every entry of [`missing-primitives.md`](missing-primitives.md) is resolved, or
 recorded as by design with its reason. Package names, publishing and the other release steps stay with the owner
-(section 3), and container or remote-sandbox workspaces, language servers and learning stay in section 2.
+(section 3), and container or remote-sandbox workspaces and learning stay in section 2.
 
 The plan's row:
 
@@ -175,8 +175,10 @@ the tests run on Windows and macOS in CI ([`docs/releasing.md`](releasing.md), s
   [P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker-resolved-in-step-8)).
   Retrieval itself (embeddings, search indexes) is not started.
 * **Language-specific tooling.** Check profiles are detected per directory
-  ([`docs/reference/tools.md`](reference/tools.md#checks)); language servers for symbols and diagnostics
-  (plan section 4) are not started.
+  ([`docs/reference/tools.md`](reference/tools.md#checks)). Language servers answer where a name is declared and used,
+  which symbols there are, and what is wrong in a file ([`docs/reference/lsp.md`](reference/lsp.md)), with presets for
+  Rust, Go, Python and TypeScript. The tools only read: renames, code actions and formatting by a language server are
+  not started. The servers run on the machine of the runtime, and Reins does not install them.
 * **Optional learning.** Observers receive redacted events and remote export is opt-in (protocol sections 10.13
   and 12); since phase 4 a host or a worker can serve an observer (section 7.9, P8). There is no learning
   component in the packages; [`examples/learner`](../examples/learner/README.md) shows one that is built on them.

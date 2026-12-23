@@ -9,18 +9,18 @@
 mod launcher;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reins_core::call::CancelToken;
 use reins_core::workspace::{OpenWorkspace, Workspace};
 use reins_protocol::common::{EffectClass, WorkspaceKind};
 use reins_protocol::ident::{RunId, WorkspaceId};
 use reins_tools::{Command, DirWorkspaces, ExecConfig, ExecError, Executor};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use launcher::{block_on, eventually, launcher as this_binary, Test};
@@ -31,6 +31,11 @@ const PROGRAM: &str = "--test-program";
 /// What the two processes of a tree say when they connect.
 const COMMAND: u8 = b'c';
 const CHILD: u8 = b'd';
+
+/// What a [`server`] says when it ends because its input did, or because of `SIGTERM`.
+const INPUT: u8 = b'i';
+#[cfg(unix)]
+const SIGNAL: u8 = b's';
 
 /// How long a process may take to end or to start before a test gives up on it.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -83,6 +88,35 @@ const TESTS: &[Test] = &[
         run: the_whole_tree_ends_with_its_host,
     },
     Test {
+        name: "a_started_program_is_spoken_to_over_its_standard_streams",
+        run: a_started_program_is_spoken_to_over_its_standard_streams,
+    },
+    Test {
+        name: "a_program_that_run_refuses_is_not_started_either",
+        run: a_program_that_run_refuses_is_not_started_either,
+    },
+    Test {
+        name: "what_a_started_program_leaves_behind_ends_with_it",
+        run: what_a_started_program_leaves_behind_ends_with_it,
+    },
+    Test {
+        name: "a_stopped_program_ends_when_its_input_does",
+        run: a_stopped_program_ends_when_its_input_does,
+    },
+    #[cfg(unix)]
+    Test {
+        name: "a_stopped_program_that_ignores_its_input_gets_a_signal",
+        run: a_stopped_program_that_ignores_its_input_gets_a_signal,
+    },
+    Test {
+        name: "a_stopped_program_that_ignores_everything_is_killed",
+        run: a_stopped_program_that_ignores_everything_is_killed,
+    },
+    Test {
+        name: "the_whole_tree_ends_when_a_started_program_is_dropped",
+        run: the_whole_tree_ends_when_a_started_program_is_dropped,
+    },
+    Test {
         name: "a_copy_given_up_is_over_when_its_git_command_is",
         run: a_copy_given_up_is_over_when_its_git_command_is,
     },
@@ -110,23 +144,23 @@ fn program(args: &[String]) -> ! {
         }
         // Starts a child that keeps its standard output, says so, and ends when it is told to.
         Some("tree") => {
-            // A job object made after the command started does not hold what it started before that
-            // (Windows without a launcher), so the child waits until it certainly exists.
-            std::thread::sleep(Duration::from_millis(500));
-            let child = std::process::Command::new(this_binary())
-                .args([PROGRAM, "hold", &args[1]])
-                .stdin(Stdio::null())
-                .spawn()
-                .unwrap();
+            start_child(&args[1]);
             hold(&args[1], COMMAND);
-            // Never waited for: it outlives this process.
-            drop(child);
             std::process::exit(0)
         }
         Some("hold") => {
             hold(&args[1], CHILD);
             std::process::exit(0)
         }
+        // Repeats each line it is given, and exits with 4 when there are no more.
+        Some("echo") => {
+            eprint!("on standard error");
+            for line in std::io::stdin().lock().lines() {
+                println!("echo {}", line.unwrap());
+            }
+            std::process::exit(4)
+        }
+        Some("server") => server(&args[1], args[2].as_bytes()),
         // Runs the tree as the host of an executor, until the test kills it.
         Some("host") => {
             #[cfg(windows)]
@@ -153,13 +187,70 @@ fn git(port: &str) -> ! {
     std::process::exit(1)
 }
 
-/// Connect to the test, say which process this is, and wait until the test sends something or is
-/// gone.
-fn hold(port: &str, who: u8) {
+/// A server with a child. It ends by what it heeds, the end of its input ([`INPUT`]) or `SIGTERM`
+/// ([`SIGNAL`]), and says so to the test first, after a while: it is not to be killed before that.
+/// The other one it ignores.
+fn server(port: &str, heeds: &[u8]) -> ! {
+    let (sender, heard) = std::sync::mpsc::channel();
+    #[cfg(unix)]
+    {
+        let sender = sender.clone();
+        let (ready, handled) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            block_on(async {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut signals = signal(SignalKind::terminate()).unwrap();
+                ready.send(()).unwrap();
+                while signals.recv().await.is_some() {
+                    sender.send(SIGNAL).unwrap();
+                }
+            })
+        });
+        handled.recv().unwrap();
+    }
+    std::thread::spawn(move || {
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        sender.send(INPUT).unwrap();
+    });
+    start_child(port);
+    let mut test = connect(port, COMMAND);
+    if let Some(end) = heard.iter().find(|end| heeds.contains(end)) {
+        std::thread::sleep(Duration::from_millis(300));
+        test.write_all(&[end]).unwrap();
+        drop(test);
+        std::process::exit(0)
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Start a child that holds a connection to the test. It is never waited for: it outlives this
+/// process.
+fn start_child(port: &str) {
+    // A job object made after the command started does not hold what it started before that
+    // (Windows without a launcher), so the child waits until it certainly exists.
+    std::thread::sleep(Duration::from_millis(500));
+    let child = std::process::Command::new(this_binary())
+        .args([PROGRAM, "hold", port])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child);
+}
+
+/// Connect to the test and say which process this is.
+fn connect(port: &str, who: u8) -> std::net::TcpStream {
     let port: u16 = port.parse().unwrap();
     let mut test = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     test.write_all(&[who]).unwrap();
-    let _ = test.read(&mut [0]);
+    test
+}
+
+/// Connect to the test, say which process this is, and wait until the test sends something or is
+/// gone.
+fn hold(port: &str, who: u8) {
+    let _ = connect(port, who).read(&mut [0]);
 }
 
 fn command(args: &[&str]) -> Command {
@@ -218,11 +309,18 @@ impl Tree {
     }
 
     async fn ended(self) {
-        for (who, mut connection) in [("the command", self.command), ("its child", self.child)] {
+        assert_eq!(self.last_words().await, b"");
+    }
+
+    /// Both processes have ended. What the command said before it did.
+    async fn last_words(self) -> Vec<u8> {
+        let mut words = Vec::new();
+        for (who, mut connection) in [("its child", self.child), ("the command", self.command)] {
             // The end of the stream, or a reset: either way the process is gone.
-            let gone = tokio::time::timeout(PATIENCE, connection.read(&mut [0])).await;
+            let gone = tokio::time::timeout(PATIENCE, connection.read_to_end(&mut words)).await;
             assert!(gone.is_ok(), "{who} still runs");
         }
+        words
     }
 }
 
@@ -266,30 +364,43 @@ fn a_command_gets_its_arguments_directory_and_environment() {
         .unwrap();
         let mut command = command(&args).env("EXTRA", "1");
         command.cwd = std::fs::canonicalize(dir.path()).unwrap();
-        let output = block_on(executor.run(command, &CancelToken::new())).unwrap();
+        let output = block_on(executor.run(command.clone(), &CancelToken::new())).unwrap();
         assert_eq!(output.code, Some(3), "{output:?}");
         assert!(!output.success() && !output.timed_out);
         assert_eq!(output.stderr.text(), "on standard error");
-        let report: serde_json::Value = serde_json::from_str(&output.stdout.text()).unwrap();
-        assert_eq!(report["args"], serde_json::json!(args[1..]));
-        assert_eq!(report["input"], "");
-        let cwd = std::fs::canonicalize(report["cwd"].as_str().unwrap()).unwrap();
-        assert_eq!(cwd, std::fs::canonicalize(dir.path()).unwrap());
-        // Nothing but the baseline and what was asked for; names have no case on Windows.
-        let seen: BTreeSet<String> = report["env"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|name| name.as_str().unwrap().to_uppercase())
-            .collect();
-        let mut expected: BTreeSet<String> = ["CI", "EXTRA", "HOME", "PATH"]
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
-        if cfg!(windows) {
-            expected.insert("SYSTEMROOT".to_owned());
+        let started = block_on(async {
+            let mut process = executor.start(command).await.unwrap();
+            let mut stdin = process.take_stdin().unwrap();
+            stdin.write_all(b"over a pipe").await.unwrap();
+            drop(stdin);
+            let mut stdout = String::new();
+            let mut pipe = process.take_stdout().unwrap();
+            pipe.read_to_string(&mut stdout).await.unwrap();
+            assert_eq!(process.exited().await.unwrap().code(), Some(3));
+            stdout
+        });
+        for (stdout, input) in [(output.stdout.text(), ""), (started, "over a pipe")] {
+            let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(report["args"], serde_json::json!(args[1..]));
+            assert_eq!(report["input"], input);
+            let cwd = std::fs::canonicalize(report["cwd"].as_str().unwrap()).unwrap();
+            assert_eq!(cwd, std::fs::canonicalize(dir.path()).unwrap());
+            // Nothing but the baseline and what was asked for; names have no case on Windows.
+            let seen: BTreeSet<String> = report["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| name.as_str().unwrap().to_uppercase())
+                .collect();
+            let mut expected: BTreeSet<String> = ["CI", "EXTRA", "HOME", "PATH"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
+            if cfg!(windows) {
+                expected.insert("SYSTEMROOT".to_owned());
+            }
+            assert_eq!(seen, expected, "launched: {launched}, input: {input:?}");
         }
-        assert_eq!(seen, expected, "launched: {launched}");
     }
 }
 
@@ -388,6 +499,149 @@ fn the_whole_tree_ends_with_its_host() {
         host.kill().await.unwrap();
         tree.ended().await;
     });
+}
+
+fn a_started_program_is_spoken_to_over_its_standard_streams() {
+    for launched in [true, false] {
+        block_on(async {
+            let mut process = executor(launched).start(command(&["echo"])).await.unwrap();
+            assert!(process.id().is_some());
+            // It waits for its input, which waiting for its end does not close.
+            let early = tokio::time::timeout(Duration::from_millis(100), process.exited()).await;
+            assert!(early.is_err(), "{early:?}");
+            let mut stdin = process.take_stdin().unwrap();
+            let mut stdout = BufReader::new(process.take_stdout().unwrap()).lines();
+            assert!(process.take_stdin().is_none() && process.take_stdout().is_none());
+            for word in ["one", "two"] {
+                stdin
+                    .write_all(format!("{word}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let answer = tokio::time::timeout(PATIENCE, stdout.next_line()).await;
+                assert_eq!(answer.unwrap().unwrap(), Some(format!("echo {word}")));
+            }
+            stdin.write_all(b"last").await.unwrap();
+            drop(stdin);
+            for _ in 0..2 {
+                let status = tokio::time::timeout(PATIENCE, process.exited()).await;
+                assert_eq!(status.unwrap().unwrap().code(), Some(4));
+            }
+            assert_eq!(process.id(), None);
+            // What it wrote is still there when it is gone.
+            assert_eq!(stdout.next_line().await.unwrap().unwrap(), "echo last");
+            assert_eq!(stdout.next_line().await.unwrap(), None);
+            let mut stderr = String::new();
+            let mut pipe = process.take_stderr().unwrap();
+            pipe.read_to_string(&mut stderr).await.unwrap();
+            assert_eq!(stderr, "on standard error");
+        });
+    }
+}
+
+fn a_program_that_run_refuses_is_not_started_either() {
+    let missing = Command::new(
+        vec!["reins-no-such-program".to_owned()],
+        std::env::temp_dir(),
+    );
+    let mut nowhere = command(&["echo"]);
+    nowhere.cwd = std::env::temp_dir().join("reins-no-such-directory");
+    let mut relative = command(&["echo"]);
+    relative.cwd = PathBuf::from("src");
+    let secret = command(&["echo"]).env("SERVER_API_KEY", "not-a-real-key");
+    for launched in [true, false] {
+        let executor = executor(launched);
+        for (command, problem) in [
+            (&missing, "reins-no-such-program"),
+            (&nowhere, "reins-no-such-directory does not exist"),
+            (&relative, "src does not exist"),
+            (&secret, "SERVER_API_KEY looks like a credential"),
+        ] {
+            let error = block_on(executor.start(command.clone())).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(problem), "{message}");
+            assert!(!message.contains("not-a-real-key"), "{message}");
+            assert_eq!(
+                error,
+                block_on(executor.run(command.clone(), &CancelToken::new())).unwrap_err()
+            );
+        }
+        assert_eq!(
+            block_on(executor.start(missing.clone())).unwrap_err(),
+            ExecError::NotFound("reins-no-such-program".to_owned())
+        );
+    }
+}
+
+/// The program exits by itself: its end is seen, and the child it leaves behind ends while the
+/// caller still holds the process.
+fn what_a_started_program_leaves_behind_ends_with_it() {
+    for launched in [true, false] {
+        block_on(async {
+            let (listener, port) = Tree::listen().await;
+            let mut process = executor(launched).start(tree(port)).await.unwrap();
+            let mut tree = Tree::started(&listener).await;
+            tree.command.write_all(b".").await.unwrap();
+            let status = tokio::time::timeout(PATIENCE, process.exited()).await;
+            assert_eq!(status.unwrap().unwrap().code(), Some(0));
+            tree.ended().await;
+        });
+    }
+}
+
+/// Stop a [`server`] that ends by what it `heeds`; what it said at the end.
+async fn stopped(launched: bool, heeds: &str, grace: Duration) -> Vec<u8> {
+    let (listener, port) = Tree::listen().await;
+    let command = command(&["server", &port.to_string(), heeds]);
+    let process = executor(launched).start(command).await.unwrap();
+    let tree = Tree::started(&listener).await;
+    process.stop(grace).await;
+    tree.last_words().await
+}
+
+fn a_stopped_program_ends_when_its_input_does() {
+    let started = Instant::now();
+    let both = async { tokio::join!(stopped(true, "i", PATIENCE), stopped(false, "i", PATIENCE)) };
+    assert_eq!(block_on(both), (vec![INPUT], vec![INPUT]));
+    assert!(started.elapsed() < PATIENCE, "it was waited for in vain");
+}
+
+/// Revert check: when the launcher gets the signal too, it ends at once and the program is killed
+/// before it can say anything.
+#[cfg(unix)]
+fn a_stopped_program_that_ignores_its_input_gets_a_signal() {
+    let grace = Duration::from_secs(3);
+    let both = async { tokio::join!(stopped(true, "s", grace), stopped(false, "s", grace)) };
+    let (launched, direct) = block_on(both);
+    assert_eq!(direct, [SIGNAL]);
+    // Elsewhere the launcher cannot be left out.
+    if cfg!(target_os = "linux") {
+        assert_eq!(launched, [SIGNAL]);
+    }
+}
+
+fn a_stopped_program_that_ignores_everything_is_killed() {
+    let grace = Duration::from_millis(300);
+    let both = async { tokio::join!(stopped(true, "", grace), stopped(false, "", grace)) };
+    assert_eq!(block_on(both), (vec![], vec![]));
+}
+
+/// Also when it is dropped while it is being stopped.
+fn the_whole_tree_ends_when_a_started_program_is_dropped() {
+    for (launched, stopping) in [(true, false), (false, false), (true, true), (false, true)] {
+        block_on(async {
+            let (listener, port) = Tree::listen().await;
+            let process = executor(launched).start(tree(port)).await.unwrap();
+            let tree = Tree::started(&listener).await;
+            if stopping {
+                let stop = process.stop(PATIENCE);
+                let given_up = tokio::time::timeout(Duration::from_millis(50), stop).await;
+                assert!(given_up.is_err(), "it does not read its input");
+            } else {
+                drop(process);
+            }
+            tree.ended().await;
+        });
+    }
 }
 
 /// An executor whose `git` is this binary ([`git`]), found in `dir`.

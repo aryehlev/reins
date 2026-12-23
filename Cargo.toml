@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "2"
-members = ["protocol", "core", "adapters/models", "adapters/tools", "adapters/sqlite", "adapters/mcp", "coding", "runtime", "bench", "sys"]
+members = ["protocol", "core", "adapters/models", "adapters/tools", "adapters/sqlite", "adapters/mcp", "adapters/lsp", "coding", "runtime", "bench", "sys"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +22,7 @@ reins-models = { path = "adapters/models", version = "0.1.0" }
 reins-tools = { path = "adapters/tools", version = "0.1.0" }
 reins-sqlite = { path = "adapters/sqlite", version = "0.1.0" }
 reins-mcp = { path = "adapters/mcp", version = "0.1.0" }
+reins-lsp = { path = "adapters/lsp", version = "0.1.0" }
 # Windows job objects in safe code (through win32job); empty on other platforms.
 reins-sys = { path = "sys", version = "0.1.0" }
 # Without its default feature `tools`: the facade turns it on with its own `tools` feature, so
@@ -71,8 +72,8 @@ include = ["/src/**", "/README.md", "/CHANGELOG.md", "/LICENSE", "/Cargo.toml"]
 version.workspace = true
 edition.workspace = true
 # The default feature `tools` needs Rust 1.89 (reins-tools locks files with `File::try_lock`),
-# as does the feature `sqlite` (reins-sqlite); `models` needs 1.88 (reins-models). Before a
-# release, check with `cargo +1.89.0 check --locked -p reins` and
+# as do the features `sqlite` (reins-sqlite) and `lsp` (reins-lsp, over reins-tools); `models`
+# needs 1.88 (reins-models). Before a release, check with `cargo +1.89.0 check --locked -p reins` and
 # `cargo +1.89.0 check --locked --all-features` (docs/releasing.md, section 3).
 rust-version = "1.89"
 license.workspace = true
@@ -111,6 +112,10 @@ sqlite = ["dep:reins-sqlite"]
 # (`mcp.<server>.<tool>`), with effects taken from configuration. Not a default feature: it starts
 # the server programs its configuration names, and most applications do not use MCP.
 mcp = ["dep:reins-mcp"]
+# Tools answered by language servers: definitions, references, symbols and diagnostics (`code.*`).
+# Not a default feature: it starts the server programs its configuration names, and an agent works
+# without them.
+lsp = ["dep:reins-lsp"]
 
 [dependencies]
 reins-protocol = { workspace = true, optional = true }
@@ -120,6 +125,7 @@ reins-tools = { workspace = true, optional = true }
 reins-coding = { workspace = true, optional = true }
 reins-sqlite = { workspace = true, optional = true }
 reins-mcp = { workspace = true, optional = true }
+reins-lsp = { workspace = true, optional = true }
 
 # For `examples/quickstart` and the tests that run it and the code of `coding/README.md`.
 [dev-dependencies]

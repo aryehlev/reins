@@ -53,8 +53,9 @@ reins-sys = { workspace = true }
 [dev-dependencies]
 # Temporary repositories and state directories for the tests.
 tempfile = "3.10"
-# `tests/commands.rs`: the processes of a command hold connections to the test.
-tokio = { workspace = true, features = ["net"] }
+# `tests/commands.rs`: the processes of a command hold connections to the test, and one of them
+# handles SIGTERM.
+tokio = { workspace = true, features = ["net", "signal"] }
 
 # The launcher tests are their own launcher: their `main` calls `reins_tools::launch::dispatch`
 # first, which the standard test harness does not allow.

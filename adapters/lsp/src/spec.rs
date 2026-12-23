@@ -1,0 +1,128 @@
+//! What a model and a policy are told about the tools.
+
+use reins_protocol::common::{EffectClass, IsolationLevel, JsonSchema, ToolSpec};
+use reins_protocol::ident::Name;
+use serde_json::json;
+
+use crate::tools::{Question, MAX_LIMIT};
+
+/// What every description ends with.
+const PROMISE: &str = "The answer is about the files as they are now. complete is false when \
+                       something may be missing; note says why and what to do instead.";
+
+pub(crate) fn spec(question: Question) -> ToolSpec {
+    let path = json!({"type": "string", "minLength": 1, "description": "A file of the workspace."});
+    let limit = json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT});
+    let line = json!({
+        "type": "integer",
+        "minimum": 1,
+        "description": "The line the symbol is on, counted from 1 as workspace.search does."
+    });
+    let symbol = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "The name as it stands on that line."
+    });
+    let place = json!({
+        "path": {"type": "string"},
+        "line": {"type": "integer", "minimum": 1},
+        "column": {"type": "integer", "minimum": 1},
+        "text": {"type": "string"},
+        "external": {"type": "string"}
+    });
+    let (name, about, input, required, list, item, always) = match question {
+        Question::Definition => (
+            "code.definition",
+            "Find where the symbol on a line is defined, with a language server.",
+            json!({"path": path, "line": line, "symbol": symbol}),
+            json!(["path", "line", "symbol"]),
+            "locations",
+            place,
+            json!(["line"]),
+        ),
+        Question::References => (
+            "code.references",
+            "Find every use of the symbol on a line, its definition included, with a language \
+             server. Unlike a search it finds only this symbol, not others of the same name. It \
+             does not see uses in code that is switched off (cfg) or through untyped values.",
+            json!({"path": path, "line": line, "symbol": symbol, "limit": limit}),
+            json!(["path", "line", "symbol"]),
+            "locations",
+            place,
+            json!(["line"]),
+        ),
+        Question::Symbols => (
+            "code.symbols",
+            "List the symbols a file defines (path), or find the definitions in the workspace \
+             whose name contains a text (query, ignoring case). Give exactly one of the two.",
+            json!({
+                "path": path,
+                "query": {"type": "string", "minLength": 1},
+                "limit": limit,
+            }),
+            json!([]),
+            "symbols",
+            json!({
+                "name": {"type": "string"},
+                "kind": {"type": "string"},
+                "container": {"type": "string"},
+                "path": {"type": "string"},
+                "line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1}
+            }),
+            json!(["name", "kind", "path", "line"]),
+        ),
+        Question::Diagnostics => (
+            "code.diagnostics",
+            "The errors and warnings of a file, or of the whole workspace without a path, from \
+             language servers. A hint while you work: only a check proves that the code is right.",
+            json!({"path": path, "limit": limit}),
+            json!([]),
+            "diagnostics",
+            json!({
+                "path": {"type": "string"},
+                "line": {"type": "integer", "minimum": 1},
+                "column": {"type": "integer", "minimum": 1},
+                "severity": {"enum": ["error", "warning"]},
+                "message": {"type": "string"},
+                "code": {"type": "string"},
+                "source": {"type": "string"}
+            }),
+            json!(["path", "line", "column", "severity", "message"]),
+        ),
+    };
+    let input = json!({
+        "type": "object",
+        "properties": input,
+        "required": required,
+        "additionalProperties": false,
+    });
+    let item = json!({
+        "type": "object",
+        "properties": item,
+        "required": always,
+        "additionalProperties": false,
+    });
+    let output = json!({
+        "type": "object",
+        "properties": {
+            list: {"type": "array", "items": item},
+            "complete": {"type": "boolean"},
+            "note": {"type": "string"},
+            "more": {"type": "boolean"},
+            "revision": {"type": "string"},
+        },
+        "required": [list, "complete", "revision"],
+        "additionalProperties": false,
+    });
+    ToolSpec {
+        name: Name::new(name).expect("it is a valid name"),
+        description: format!("{about} {PROMISE}"),
+        input_schema: JsonSchema::new(input).expect("it is an object"),
+        output_schema: Some(JsonSchema::new(output).expect("it is an object")),
+        effects: vec![EffectClass::FsRead, EffectClass::Exec],
+        idempotent: true,
+        isolation: Some(IsolationLevel::Process),
+        path_args: Some(vec!["/path".to_owned()]),
+    }
+}

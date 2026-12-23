@@ -68,7 +68,7 @@ mod retention;
 mod sandbox;
 
 pub use artifacts::{ArtifactSink, JoinedDiff, StoreArtifacts};
-pub use exec::{Command, ExecConfig, ExecError, Executor, Output};
+pub use exec::{Command, ExecConfig, ExecError, Executor, Output, Process};
 pub use fsutil::base64_decode;
 pub use profiles::{CheckProfile, Counts, Detection, PassRule};
 pub use tools::{CheckTool, ExecRule, ExecTool, Toolbox};

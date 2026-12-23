@@ -62,8 +62,14 @@ def test_the_composed_configuration_of_the_plans_sketch() -> None:
     assert tools.grants(tools.combine(tools.read_only(), tools.host(lint_tool))) == ["exec", "fs.read"]
     assert tools.builtins()[0] == "check" and tools.is_builtin(tools.EXEC_RUN) and tools.effects(tools.WRITE) == ["fs.write"]
     # workspace.discard (protocol revision 1.4) writes: a set with it grants fs.write.
-    assert len(tools.builtins()) == 15 and tools.DISCARD == "workspace.discard" and tools.is_builtin(tools.DISCARD)
+    assert len(tools.builtins()) == 19 and tools.DISCARD == "workspace.discard" and tools.is_builtin(tools.DISCARD)
     assert tools.grants(tools.builtin(tools.FORK, tools.DISCARD)) == ["fs.read", "fs.write"]
+    # The language server tools run programs, and exist only when the settings name a server: a set that is used
+    # without knowing the settings must not hold them, or the runtime refuses the run.
+    code = [tools.CODE_DEFINITION, tools.CODE_DIAGNOSTICS, tools.CODE_REFERENCES, tools.CODE_SYMBOLS]
+    assert [name for name in tools.builtins() if name.startswith("code.")] == code
+    assert tools.grants(tools.builtin(*code)) == ["exec", "fs.read"]
+    assert not set(code) & set(tools.editing().names)
 
 
 @pytest.mark.parametrize(

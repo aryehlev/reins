@@ -408,10 +408,14 @@ A `ToolSet` says which tools a run has and where they come from:
 | `tools.combine(*sets)` | All of them. The same tool may occur twice; two different tools with one name are an error. |
 
 `tools.READ`, `LIST`, `SEARCH`, `DIFF`, `WRITE`, `APPLY_PATCH`, `FORK`, `DISCARD`, `GIT_STATUS`, `GIT_DIFF`,
-`GIT_LOG`, `GIT_SHOW`, `CHECK`, `CHECK_LIST` and `EXEC_RUN` are the names of the built-in tools; `tools.builtins()`
-lists them, `tools.is_builtin(name)` and `tools.effects(name)` describe one. [Tools](tools.md#tools) has their
-arguments and results. `exec.run` exists only when the runtime's settings allow commands
-([running commands](tools.md#running-commands)).
+`GIT_LOG`, `GIT_SHOW`, `CHECK`, `CHECK_LIST`, `EXEC_RUN`, `CODE_DEFINITION`, `CODE_REFERENCES`, `CODE_SYMBOLS` and
+`CODE_DIAGNOSTICS` are the names of the built-in tools; `tools.builtins()` lists them, `tools.is_builtin(name)` and
+`tools.effects(name)` describe one. [Tools](tools.md#tools) has their arguments and results.
+
+Two kinds exist only when the runtime's settings ask for them, so no set above holds them: `exec.run` when the settings
+allow commands ([running commands](tools.md#running-commands)), and the `code.*` tools when they name a
+[language server](lsp.md). Add them with `tools.builtin(tools.CODE_DEFINITION, tools.CODE_REFERENCES, ...)`; without
+the setting the runtime refuses the run.
 
 `tools.grants(tool_set)` lists the effects of its built-in and host tools. It does not know the effects of a worker's
 tools: add those yourself.

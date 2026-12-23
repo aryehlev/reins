@@ -19,7 +19,8 @@ the limits. The settings that give the same features to other languages are in
 - [Checks](#checks): [detected checks](#detected-checks), [names](#names), [your own checks](#your-own-checks),
   [results](#results), [build output](#build-output)
 - [Running commands](#running-commands): [what every command gets](#what-every-command-gets),
-  [the launcher](#the-launcher), [resource limits](#resource-limits), [isolation levels](#isolation-levels),
+  [a program that stays](#a-program-that-stays), [the launcher](#the-launcher),
+  [resource limits](#resource-limits), [isolation levels](#isolation-levels),
   [the sandbox](#the-sandbox), [what is not protected](#what-is-not-protected)
 - [Verified diffs](#verified-diffs): [format](#format), [read and apply](#read-and-apply), [other diffs](#other-diffs)
 - [Errors](#errors)
@@ -34,7 +35,7 @@ the limits. The settings that give the same features to other languages are in
 |---|---|
 | `workspace` | `DirWorkspaces` (opens workspaces), `DirWorkspacesBuilder`, `DirWorkspace`, `WorkspaceOptions`, `GitMode`, `GcReport` |
 | `tools` | One type per tool, and `Toolbox`, which builds them together |
-| `exec` | `Executor`, `ExecConfig`, `Command`, `Output`, `Captured`, `ExecError` |
+| `exec` | `Executor`, `ExecConfig`, `Command`, `Output`, `Captured`, `Process`, `ExecError` |
 | `launch` | The launcher: `dispatch`, `Launch`, `Limits`, `Platform`, `Sandbox`, `end_descendants` |
 | `profiles` | `CheckProfile`, `PassRule`, `Counts`, `Detection`, `detect`, `prefix`, `parse_counts` |
 | `verified` | `VerifiedDiff`, `VerifiedFile`, and `fetch`, which reads a run's diff from an `Engine` |
@@ -695,6 +696,24 @@ a timeout of 60 seconds.
 
 A toolchain outside its usual place needs its variable in `inherit`, for example `CARGO_HOME` or `GOPATH`.
 
+### A program that stays
+
+`Executor::start(Command)` starts a server that you speak to over its standard streams. It gets the same environment,
+working directory, launcher, limits and isolation as every command, but no timeout and no output limit. The result is
+a `Process`:
+
+| Method | What it does |
+|---|---|
+| `take_stdin()`, `take_stdout()`, `take_stderr()` | Take a pipe out, each once. Read both outputs, or the program blocks when a pipe is full. |
+| `id()` | The process ID, the launcher's when there is one. `None` once `exited` has returned. |
+| `exited().await` | Wait until the program exited by itself. What it left behind in its process group is killed. |
+| `stop(grace).await` | Close its standard input and wait, send `SIGTERM` to its process group and wait again, each at most `grace`. Then kill it with everything it started. |
+
+- Drop a standard input you took before you call `stop`. Otherwise the program does not see the end of it.
+- A dropped `Process` is killed at once, with everything it started. So is one whose `stop` you give up.
+- On Windows there is no `SIGTERM`: the program is killed after the first `grace`.
+- With a launcher on macOS, the `SIGTERM` also ends the launcher, and then the program is killed at once.
+
 ### The launcher
 
 Without a launcher, which is the default, commands start directly. They keep running when your program is killed, they
@@ -909,7 +928,7 @@ The most common ones, by code. `data.stage` is `input` for arguments and `config
 | `not_found`, `data.revision` | No run over this root has seen the revision | [Revisions](#revisions-and-snapshots) |
 | `internal`, retryable | Another process holds a lock. Repeat the call. | [Opening and locks](#opening-and-locks) |
 
-`Executor::run` returns an `ExecError`. `into_error()` turns it into an `ErrorObject`, and `into_tool_error(name)`
+`Executor::run` and `start` return an `ExecError`. `into_error()` turns it into an `ErrorObject`, and `into_tool_error(name)`
 adds `data.tool`.
 
 ## Limits
@@ -986,7 +1005,8 @@ drive letter does not matter. One that needs this form is refused.
 
 **Programs.** `/` and `\` both separate directories. A name without an extension is tried with `.exe` and then `.com`,
 never with the other extensions in `PATHEXT` (`exec::resolve_windows`). A batch file (`.bat`, `.cmd`) is refused,
-because it runs in a shell: name `cmd.exe` and its arguments to run one.
+because it runs in a shell: name `cmd.exe` and its arguments to run one. When a program is not found but its name with
+`.cmd` is on the `PATH`, which is how npm installs programs, the error of `Executor::start` says so.
 
 - `npm` and `npx` are batch files, so the detected checks `npm.test` and `npm.typecheck` do not run. `python.test`
   runs only where Python is installed as `python3`. Define checks of your own.

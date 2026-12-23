@@ -13,6 +13,7 @@
 //! | [`coding`] | `reins-coding` | `coding` (default) | The default coding loop (repair), the read-only reviewer, a repository context builder and verification presets, built on the public API of `core` alone; with `tools` as well, `CodingAgent` and `ReviewAgent` over the repository tools. |
 //! | `sqlite` | `reins-sqlite` | `sqlite` | The durable store on SQLite: runs, events, effects, artifacts and leases in one file that several processes share, so that a run suspended in one process is resumed in another. Not a default feature: it compiles SQLite from C source. |
 //! | `mcp` | `reins-mcp` | `mcp` | An MCP client over stdio (revision 2026-07-28, with a fallback for earlier ones): the tools of Model Context Protocol servers as reins tools named `mcp.<server>.<tool>`, with effects taken from configuration (every class by default), deadlines, cancellation and large content stored as artifacts. Not a default feature. |
+//! | `lsp` | `reins-lsp` | `lsp` | Language servers as read-only reins tools: `code.definition`, `code.references`, `code.symbols` and `code.diagnostics`, about the files as they are now, each answer saying whether it is complete. Not a default feature. |
 //!
 //! Without default features nothing is re-exported; `default-features = false, features =
 //! ["core"]` keeps the engine without the HTTP client and the repository tools, and `features =
@@ -48,3 +49,7 @@ pub use reins_sqlite as sqlite;
 #[cfg(feature = "mcp")]
 #[doc(inline)]
 pub use reins_mcp as mcp;
+
+#[cfg(feature = "lsp")]
+#[doc(inline)]
+pub use reins_lsp as lsp;

@@ -67,6 +67,11 @@ const TESTS: &[Test] = &[
     },
     #[cfg(target_os = "linux")]
     Test {
+        name: "children_in_a_new_session_die_with_a_started_program",
+        run: unix::children_in_a_new_session_die_with_a_started_program,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
         name: "children_in_a_new_session_die_with_the_parent",
         run: unix::children_in_a_new_session_die_with_the_parent,
     },
@@ -526,6 +531,43 @@ mod unix {
         });
         let (pid, gone) = ends_within(&session, Duration::from_secs(2));
         assert!(gone, "the child in a new session {pid} outlived the call");
+    }
+
+    /// However a program that stays is ended: by `SIGTERM`, which `sleep` obeys; by `SIGKILL`, since
+    /// it was told to ignore the first (a program inherits that); or because it is dropped. Revert
+    /// checks: when the launcher gets the `SIGTERM` too, it ends without its descendants and the
+    /// child is reparented above it and survives; so it does after the `SIGKILL` without
+    /// `end_descendants` in `Running::kill`.
+    #[cfg(target_os = "linux")]
+    pub fn children_in_a_new_session_die_with_a_started_program() {
+        if !has_setsid() {
+            return;
+        }
+        for (trap, dropped) in [("", false), ("trap '' TERM;", false), ("", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let session = dir.path().join("session");
+            let script = format!(
+                "{trap} setsid sh -c 'echo $$ > session; exec sleep 600' >/dev/null 2>&1 & \
+                 exec sleep 600"
+            );
+            block_on(async {
+                let command = reins_tools::Command::new(sh(&script).to_vec(), dir.path());
+                let process = executor(Limits::default()).start(command).await.unwrap();
+                while read_pid(&session).is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                if dropped {
+                    drop(process);
+                } else {
+                    process.stop(Duration::from_millis(500)).await;
+                }
+            });
+            let (pid, gone) = ends_within(&session, Duration::from_secs(2));
+            assert!(
+                gone,
+                "the child in a new session {pid} outlived the program ({trap:?}, {dropped})"
+            );
+        }
     }
 
     /// When the launcher's parent is killed, the launcher kills every descendant before its

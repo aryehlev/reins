@@ -1,6 +1,6 @@
 //! What the runtime registers on its engine: the store, directory workspaces, the repository
-//! tools, the model adapters, the reference and coding controllers, the repository context
-//! builder and the isolation levels of this machine.
+//! tools, the tools of the language servers, the model adapters, the reference and coding
+//! controllers, the repository context builder and the isolation levels of this machine.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,11 +10,13 @@ use reins_core::reference::{OnePass, Repair};
 use reins_core::store::{MemoryStore, Store};
 use reins_core::workspace::{MemoryWorkspaces, WorkspaceProvider};
 use reins_core::{Engine, EngineBuilder};
+use reins_lsp::LanguageServers;
 use reins_models::{ReplayProvider, Router};
 use reins_tools::{CheckTool, DirWorkspaces, ExecConfig, Executor, StoreArtifacts, Toolbox};
 
+use crate::log::Log;
 use crate::resolver::Builtin;
-use crate::settings::{Settings, StoreSetting};
+use crate::settings::{lsp_error, Settings, StoreSetting};
 use crate::RuntimeError;
 
 /// The name of the repository context builder (`config.context.builder`).
@@ -116,10 +118,41 @@ pub(crate) struct Built {
     pub builder: EngineBuilder,
     /// What the resolver needs to know about the built-ins.
     pub builtin: Builtin,
-    /// The directory workspaces (for the retention sweeper).
+    /// The directory workspaces.
     pub workspaces: DirWorkspaces,
+    /// The same as the engine has them: a directory is removed only after the language servers in
+    /// it have ended.
+    pub provider: Arc<dyn WorkspaceProvider>,
+    /// The language servers, when the settings name some.
+    pub servers: Option<Arc<LanguageServers>>,
     /// The executor of the built-in tools: it knows whether the sandbox works here.
     pub executor: Arc<Executor>,
+}
+
+/// The language servers of `lsp.servers`, when there are some. Nothing is started yet.
+fn language_servers(
+    settings: &Settings,
+    launcher: Option<PathBuf>,
+) -> Result<Option<Arc<LanguageServers>>, RuntimeError> {
+    if settings.lsp.servers.is_empty() {
+        return Ok(None);
+    }
+    // Without the `tools.limits`, which are for commands that end: a server runs for hours, and
+    // the runtimes of Node.js and Go reserve far more address space than they use.
+    let executor = Executor::with_config(ExecConfig {
+        launcher,
+        ..ExecConfig::default()
+    })
+    .map_err(|error| RuntimeError::Setup(format!("lsp: {}", error.message)))?;
+    let log = Log::new(settings.log);
+    let servers =
+        LanguageServers::with_log(settings.lsp.clone(), Arc::new(executor), move |text| {
+            for line in text.lines() {
+                log.say(format_args!("[language servers] {line}"));
+            }
+        });
+    let servers = servers.map_err(|error| RuntimeError::Setup(lsp_error(&error)))?;
+    Ok(Some(servers))
 }
 
 /// The engine builder with every built-in registered, and what goes with it. `launcher` is the
@@ -158,6 +191,11 @@ pub(crate) async fn engine_builder(
                 "the workspace state directory cannot be prepared: {error}"
             ))
         })?;
+    let servers = language_servers(settings, launcher)?;
+    let mut provider: Arc<dyn WorkspaceProvider> = Arc::new(workspaces.clone());
+    if let Some(servers) = &servers {
+        provider = servers.guard(provider);
+    }
     let mut toolbox = Toolbox::new(executor.clone())
         .artifacts(StoreArtifacts::new(store.clone()))
         .exec_rules(settings.tools.exec.clone());
@@ -172,7 +210,7 @@ pub(crate) async fn engine_builder(
     builtin.builders.insert(REPO_CONTEXT.to_owned());
     let mut builder = Engine::builder()
         .store(store)
-        .workspaces(Arc::new(workspaces.clone()) as Arc<dyn WorkspaceProvider>)
+        .workspaces(provider.clone())
         .isolation(&isolation)
         .controller("one-pass", Arc::new(OnePass))
         .controller("repair", Arc::new(Repair))
@@ -192,7 +230,8 @@ pub(crate) async fn engine_builder(
         .context_items(settings.context.items())
         .artifact_limits(settings.artifacts.limits())
         .media_limits(settings.media.limits());
-    for tool in toolbox.tools() {
+    let code = servers.iter().flat_map(|servers| servers.tools());
+    for tool in toolbox.tools().into_iter().chain(code) {
         let spec = tool.spec();
         builtin.tools.insert(spec.name.as_str().to_owned(), spec);
         builder = builder.tool(tool);
@@ -224,6 +263,8 @@ pub(crate) async fn engine_builder(
         builder,
         builtin,
         workspaces,
+        provider,
+        servers,
         executor,
     })
 }

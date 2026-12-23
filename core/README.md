@@ -195,8 +195,8 @@ Choose this for long runs: a journal grows with every step and holds 1 MiB by de
 | `Observer` | tracing (it sees events without their content) | `FnObserver` |
 
 Real ones are in other crates: [models](../adapters/models/README.md),
-[tools and directories](../adapters/tools/README.md), [SQLite](../adapters/sqlite/README.md) and
-[MCP servers](../adapters/mcp/README.md).
+[tools and directories](../adapters/tools/README.md), [SQLite](../adapters/sqlite/README.md),
+[MCP servers](../adapters/mcp/README.md) and [language servers](../adapters/lsp/README.md).
 
 ## Continue after a crash
 

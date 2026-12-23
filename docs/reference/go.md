@@ -428,9 +428,14 @@ A `ToolSet` says which tools a run has and where they come from:
 | `tools.Combine(sets...)` | All of them. The same tool may occur twice; two different tools with one name are an error. |
 
 `tools.Read`, `List`, `Search`, `Diff`, `Write`, `ApplyPatch`, `Fork`, `Discard`, `GitStatus`, `GitDiff`, `GitLog`,
-`GitShow`, `Check`, `CheckList` and `ExecRun` are the names of the built-in tools; `tools.Builtins()` lists them,
-`tools.IsBuiltin(name)` and `tools.Effects(name)` describe one. [Tools](tools.md#tools) has their arguments and results.
-`exec.run` exists only when the runtime's settings allow commands ([running commands](tools.md#running-commands)).
+`GitShow`, `Check`, `CheckList`, `ExecRun`, `CodeDefinition`, `CodeReferences`, `CodeSymbols` and `CodeDiagnostics` are
+the names of the built-in tools; `tools.Builtins()` lists them, `tools.IsBuiltin(name)` and `tools.Effects(name)`
+describe one. [Tools](tools.md#tools) has their arguments and results.
+
+Two kinds exist only when the runtime's settings ask for them, so no set above holds them: `exec.run` when the settings
+allow commands ([running commands](tools.md#running-commands)), and the `code.*` tools when they name a
+[language server](lsp.md). Add them with `tools.Builtin(tools.CodeDefinition, tools.CodeReferences, ...)`; without the
+setting the runtime refuses the run.
 
 `tools.Grants(toolSet)` lists the effects of its built-in and host tools. It does not know the effects of a worker's
 tools: add those yourself. A `ToolSet` also has `Names()`, `Has(name)`, `Served()`, `Workers()`, `With(other)` and

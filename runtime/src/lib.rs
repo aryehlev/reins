@@ -120,14 +120,14 @@ pub struct RuntimeOptions {
     pub store: Option<Arc<dyn Store>>,
     /// The resident launcher (`reins_tools::launch`): a program that calls
     /// `reins_tools::launch::dispatch()` first in its `main`, usually the program itself. Every
-    /// worker, MCP server started with a `command` and command of the built-in tools is
-    /// started through it: it applies `workers.limits` or `tools.limits`, disables core dumps,
-    /// and kills the whole process group when the runtime is gone (on Windows it holds a
-    /// kill-on-close job object); on Linux it also provides the level `sandbox`. `None` (the
-    /// default, for a runtime embedded in a program that is no launcher) starts them directly:
-    /// they then outlive a runtime that is killed until they see their input end, limits are
-    /// refused, and `sandbox` is not available. The `reins-runtime` binary sets itself
-    /// (`/proc/self/exe` on Linux, `std::env::current_exe()` elsewhere).
+    /// worker, MCP server started with a `command`, language server and command of the built-in
+    /// tools is started through it: it applies `workers.limits` or `tools.limits` (none to a
+    /// language server), disables core dumps, and kills the whole process group when the runtime
+    /// is gone (on Windows it holds a kill-on-close job object); on Linux it also provides the
+    /// level `sandbox`. `None` (the default, for a runtime embedded in a program that is no
+    /// launcher) starts them directly: they then outlive a runtime that is killed until they see
+    /// their input end, limits are refused, and `sandbox` is not available. The `reins-runtime`
+    /// binary sets itself (`/proc/self/exe` on Linux, `std::env::current_exe()` elsewhere).
     pub worker_launcher: Option<std::path::PathBuf>,
     /// On Windows, put the runtime process in a kill-on-close job object when it starts
     /// (`reins_sys::job::contain_current_process`), so that every process it starts, and
@@ -452,6 +452,8 @@ impl Process {
             builder,
             builtin,
             workspaces,
+            provider,
+            servers,
             executor,
         } = builtins::engine_builder(&settings, store.clone(), &state, launcher.clone()).await?;
         let containment =
@@ -492,6 +494,7 @@ impl Process {
             .with_policy(settings.isolation.peer_claims, settings.children.enabled)
             .with_observers(settings.observers)
             .with_mcp(mcp)
+            .with_lsp(servers)
             .with_remote(remote.clone()),
         );
         let engine = builder
@@ -508,7 +511,7 @@ impl Process {
                 retention::Sweeper::new(
                     settings.retention,
                     store.clone(),
-                    Arc::new(workspaces.clone()),
+                    provider,
                     Some(workspaces),
                     clock.clone(),
                     log,
@@ -596,8 +599,8 @@ impl Process {
         }
     }
 
-    /// Shut the engine down, then stop the workers that are left and remove the temporary
-    /// state directory.
+    /// Shut the engine down, then stop the workers and servers that are left and remove the
+    /// temporary state directory.
     async fn stop_engine(mut self) {
         self.sweeper.shutdown().await;
         // What the endpoint left of it, or all of it when the endpoint never served.

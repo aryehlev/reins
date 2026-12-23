@@ -1,0 +1,421 @@
+//! What the tools return: places, symbols and problems, sorted, without duplicates, and short
+//! enough for a model.
+
+use std::collections::BTreeMap;
+
+use reins_protocol::ident::RevisionId;
+use reins_protocol::ErrorObject;
+use serde_json::{json, Value};
+
+use crate::ask::Turn;
+use crate::text::{cut, lines, shown, to_column};
+
+/// The most the items of an answer may take, as JSON. The rest of it stays below 6 KiB.
+const MAX_ITEMS_BYTES: usize = 54 * 1024;
+const MAX_MESSAGE_CHARS: usize = 1000;
+const MAX_NAME_CHARS: usize = 200;
+const MAX_NOTE_CHARS: usize = 1000;
+
+/// A file a server names. The files of the workspace come first in every answer.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum File {
+    /// By its path in the workspace.
+    Inside(String),
+    /// By its absolute path: another project, a library, an ignored file. It is never read.
+    Outside(String),
+}
+
+/// A place in a file as a server has it: from 0, the character in the units of its encoding.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Spot {
+    pub file: File,
+    pub line: usize,
+    pub character: usize,
+}
+
+fn number(value: &Value) -> usize {
+    let number = value.as_u64().unwrap_or(0);
+    usize::try_from(number).unwrap_or(usize::MAX - 1)
+}
+
+impl Spot {
+    /// `start` is a position of the protocol.
+    pub fn new(file: File, start: &Value) -> Self {
+        Self {
+            file,
+            line: number(&start["line"]),
+            character: number(&start["character"]),
+        }
+    }
+
+    /// `start` is a position of the TypeScript server, which counts from 1.
+    pub fn from_one(file: File, start: &Value) -> Self {
+        Self {
+            file,
+            line: number(&start["line"]).saturating_sub(1),
+            character: number(&start["offset"]).saturating_sub(1),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Symbol {
+    pub name: String,
+    pub kind: String,
+    pub container: Option<String>,
+    pub spot: Spot,
+    /// Counted from 0 too.
+    pub end_line: Option<usize>,
+}
+
+/// An error or a warning.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Problem {
+    /// Errors come first.
+    pub warning: bool,
+    pub spot: Spot,
+    pub message: String,
+    pub code: Option<String>,
+    pub source: Option<String>,
+}
+
+/// An answer before it is JSON.
+pub(crate) struct Answer {
+    /// The name of the list.
+    pub list: &'static str,
+    pub items: Vec<Value>,
+    pub more: bool,
+    /// Why it is not complete.
+    pub note: Option<String>,
+    pub revision: RevisionId,
+}
+
+impl Answer {
+    pub fn into_value(mut self) -> Value {
+        let mut size = 0;
+        let fitting = self.items.iter().take_while(|item| {
+            size += item.to_string().len() + 1;
+            size <= MAX_ITEMS_BYTES
+        });
+        let fitting = fitting.count();
+        self.more |= fitting < self.items.len();
+        self.items.truncate(fitting);
+        let mut value = json!({
+            self.list: self.items,
+            "complete": self.note.is_none(),
+            "revision": self.revision,
+        });
+        if let Some(note) = self.note {
+            value["note"] = cut(&note, MAX_NOTE_CHARS).into();
+        }
+        if self.more {
+            value["more"] = true.into();
+        }
+        value
+    }
+}
+
+/// Sort `items`, drop duplicates and keep `limit` of them; whether there were more.
+pub(crate) fn tidy<T: Ord>(items: &mut Vec<T>, limit: usize) -> bool {
+    items.sort();
+    items.dedup();
+    let more = items.len() > limit;
+    items.truncate(limit);
+    more
+}
+
+/// The lines of the files an answer names, each file read once.
+pub(crate) struct Lines<'a> {
+    turn: &'a Turn,
+    read: BTreeMap<String, Option<String>>,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(turn: &'a Turn) -> Self {
+        Self {
+            turn,
+            read: BTreeMap::new(),
+        }
+    }
+
+    /// The column of `spot`, from 1 and in characters, and the text of its line.
+    async fn at(&mut self, path: &str, spot: &Spot) -> Result<(usize, String), ErrorObject> {
+        if !self.read.contains_key(path) {
+            let text = self.turn.text(path).await?;
+            self.read.insert(path.to_owned(), text);
+        }
+        let text = self.read[path].as_deref().unwrap_or_default();
+        let utf8 = self.turn.session().link().utf8;
+        Ok(match lines(text).get(spot.line) {
+            Some(line) => (to_column(line, spot.character, utf8), shown(line)),
+            None => (spot.character + 1, String::new()),
+        })
+    }
+
+    pub async fn location(&mut self, spot: &Spot) -> Result<Value, ErrorObject> {
+        Ok(match &spot.file {
+            File::Outside(path) => json!({"external": path, "line": spot.line + 1}),
+            File::Inside(path) => {
+                let (column, text) = self.at(path, spot).await?;
+                json!({"path": path, "line": spot.line + 1, "column": column, "text": text})
+            }
+        })
+    }
+
+    /// `None` for a problem outside of the workspace.
+    pub async fn problem(&mut self, problem: &Problem) -> Result<Option<Value>, ErrorObject> {
+        let File::Inside(path) = &problem.spot.file else {
+            return Ok(None);
+        };
+        let (column, _) = self.at(path, &problem.spot).await?;
+        let mut value = json!({
+            "path": path,
+            "line": problem.spot.line + 1,
+            "column": column,
+            "severity": if problem.warning { "warning" } else { "error" },
+            "message": cut(&problem.message, MAX_MESSAGE_CHARS),
+        });
+        for (name, member) in [("code", &problem.code), ("source", &problem.source)] {
+            if let Some(member) = member {
+                value[name] = cut(member, MAX_NAME_CHARS).into();
+            }
+        }
+        Ok(Some(value))
+    }
+}
+
+impl Symbol {
+    /// `None` for a symbol outside of the workspace.
+    pub fn to_value(&self) -> Option<Value> {
+        let File::Inside(path) = &self.spot.file else {
+            return None;
+        };
+        let mut value = json!({
+            "name": cut(&self.name, MAX_NAME_CHARS),
+            "kind": self.kind,
+            "path": path,
+            "line": self.spot.line + 1,
+        });
+        if let Some(container) = &self.container {
+            value["container"] = cut(container, MAX_NAME_CHARS).into();
+        }
+        if let Some(end) = self.end_line {
+            value["end_line"] = (end + 1).into();
+        }
+        Some(value)
+    }
+
+    /// `SymbolInformation` or `WorkspaceSymbol`.
+    pub fn parse(item: &Value, turn: &Turn) -> Option<Self> {
+        let location = &item["location"];
+        let file = turn.file(location["uri"].as_str()?);
+        let range = &location["range"];
+        let container = item["containerName"].as_str();
+        Some(Self {
+            name: item["name"].as_str()?.to_owned(),
+            kind: kind(&item["kind"]),
+            container: container.filter(|name| !name.is_empty()).map(str::to_owned),
+            spot: Spot::new(file, &range["start"]),
+            end_line: range["end"]
+                .is_object()
+                .then(|| number(&range["end"]["line"])),
+        })
+    }
+
+    /// An item of the TypeScript server's search.
+    pub fn from_tsserver(item: &Value, turn: &Turn) -> Option<Self> {
+        let container = item["containerName"].as_str();
+        Some(Self {
+            name: item["name"].as_str()?.to_owned(),
+            kind: item["kind"].as_str().unwrap_or("symbol").to_owned(),
+            container: container.map(str::to_owned),
+            spot: Spot::from_one(turn.file_at(item["file"].as_str()?), &item["start"]),
+            end_line: Some(number(&item["end"]["line"]).saturating_sub(1)),
+        })
+    }
+}
+
+/// The symbols of an outline, `DocumentSymbol[]` or `SymbolInformation[]`, without the tree.
+pub(crate) fn outline(answer: &Value, path: &str, turn: &Turn) -> Vec<Symbol> {
+    let mut symbols = Vec::new();
+    let mut open: Vec<(&Value, Option<&str>)> = Vec::new();
+    open.extend(
+        answer
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| (item, None)),
+    );
+    while let Some((item, container)) = open.pop() {
+        if item["location"].is_object() {
+            symbols.extend(Symbol::parse(item, turn));
+            continue;
+        }
+        let Some(name) = item["name"].as_str() else {
+            continue;
+        };
+        let file = File::Inside(path.to_owned());
+        symbols.push(Symbol {
+            name: name.to_owned(),
+            kind: kind(&item["kind"]),
+            container: container.map(str::to_owned),
+            spot: Spot::new(file, &item["selectionRange"]["start"]),
+            end_line: Some(number(&item["range"]["end"]["line"])),
+        });
+        let children = item["children"].as_array().into_iter().flatten();
+        open.extend(children.map(|child| (child, Some(name))));
+    }
+    symbols.sort_by(|a, b| (&a.spot, &a.name).cmp(&(&b.spot, &b.name)));
+    symbols
+}
+
+/// The name of a `SymbolKind`.
+fn kind(value: &Value) -> String {
+    const KINDS: [&str; 26] = [
+        "file",
+        "module",
+        "namespace",
+        "package",
+        "class",
+        "method",
+        "property",
+        "field",
+        "constructor",
+        "enum",
+        "interface",
+        "function",
+        "variable",
+        "constant",
+        "string",
+        "number",
+        "boolean",
+        "array",
+        "object",
+        "key",
+        "null",
+        "enum member",
+        "struct",
+        "event",
+        "operator",
+        "type parameter",
+    ];
+    let name = number(value).checked_sub(1).and_then(|at| KINDS.get(at));
+    name.map_or("symbol", |name| *name).to_owned()
+}
+
+fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+impl Problem {
+    /// A `Diagnostic` of the protocol.
+    pub fn parse(item: &Value, file: File) -> Self {
+        Self {
+            warning: item["severity"] == 2,
+            spot: Spot::new(file, &item["range"]["start"]),
+            message: item["message"].as_str().unwrap_or_default().to_owned(),
+            code: text(&item["code"]),
+            source: text(&item["source"]),
+        }
+    }
+
+    /// An item of the TypeScript server; `None` for what is neither an error nor a warning.
+    pub fn from_tsserver(item: &Value, file: File) -> Option<Self> {
+        let category = item["category"].as_str().unwrap_or("error");
+        ["error", "warning"].contains(&category).then(|| Self {
+            warning: category == "warning",
+            spot: Spot::from_one(file, &item["start"]),
+            message: item["text"].as_str().unwrap_or_default().to_owned(),
+            code: text(&item["code"]),
+            source: Some("typescript".to_owned()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spot(file: File, line: usize) -> Spot {
+        Spot {
+            file,
+            line,
+            character: 0,
+        }
+    }
+
+    #[test]
+    fn an_answer_is_sorted_without_duplicates_and_cut() {
+        let inside = |path: &str, line| spot(File::Inside(path.to_owned()), line);
+        let outside = spot(File::Outside("/a".to_owned()), 0);
+        let mut spots = vec![
+            outside.clone(),
+            inside("b", 2),
+            inside("b", 10),
+            inside("a", 3),
+            inside("b", 2),
+        ];
+        assert!(!tidy(&mut spots, 4));
+        assert_eq!(
+            spots,
+            [inside("a", 3), inside("b", 2), inside("b", 10), outside]
+        );
+        assert!(tidy(&mut spots, 1));
+        assert_eq!(spots, [inside("a", 3)]);
+    }
+
+    #[test]
+    fn an_answer_stays_below_the_size_a_model_is_shown() {
+        let answer = |count: usize| {
+            Answer {
+                list: "locations",
+                items: vec![json!({"text": "\"é".repeat(100)}); count],
+                more: false,
+                note: Some("é".repeat(5000)),
+                revision: RevisionId::new("rev").unwrap(),
+            }
+            .into_value()
+        };
+        let small = answer(3);
+        assert_eq!(small["locations"].as_array().unwrap().len(), 3);
+        assert_eq!(small["complete"], false);
+        assert!(small.get("more").is_none());
+        let large = answer(1000);
+        assert_eq!(large["more"], true);
+        assert!(large.to_string().len() < 60 * 1024);
+        assert!(large["locations"].as_array().unwrap().len() > 100);
+    }
+
+    #[test]
+    fn errors_come_before_warnings() {
+        let item = |severity: u64, line: u64| json!({"severity": severity, "message": "m", "code": 1, "range": {"start": {"line": line}}});
+        let file = File::Inside("a".to_owned());
+        let mut problems: Vec<Problem> = [item(2, 0), item(1, 5), item(1, 1)]
+            .iter()
+            .map(|item| Problem::parse(item, file.clone()))
+            .collect();
+        tidy(&mut problems, 10);
+        let lines: Vec<usize> = problems.iter().map(|problem| problem.spot.line).collect();
+        assert_eq!(lines, [1, 5, 0]);
+        assert_eq!(problems[0].code.as_deref(), Some("1"));
+        let hint = json!({"category": "suggestion", "start": {"line": 1, "offset": 1}});
+        assert_eq!(Problem::from_tsserver(&hint, file), None);
+    }
+
+    #[test]
+    fn kinds_have_names() {
+        for (number, name) in [
+            (1, "file"),
+            (12, "function"),
+            (26, "type parameter"),
+            (0, "symbol"),
+            (27, "symbol"),
+        ] {
+            assert_eq!(kind(&json!(number)), name);
+        }
+    }
+}

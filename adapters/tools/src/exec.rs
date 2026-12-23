@@ -31,6 +31,11 @@
 //! * **cancellation** through core's [`CancelToken`]: the group is killed and the call returns
 //!   `cancelled`.
 //!
+//! [`Executor::start`] starts a program that stays, such as a server, in the same way (what
+//! follows holds for it too), and returns a [`Process`] with pipes to its standard streams. It has
+//! no timeout and no output cap: it runs until it exits, is stopped or is dropped, and nothing it
+//! started stays then, as far as said above.
+//!
 //! **The launcher.** With [`ExecConfig::launcher`] (the runtime sets it to its own binary,
 //! which calls [`crate::launch::dispatch`]), every command starts through the resident launcher
 //! ([`crate::launch`]): it ends, with everything in its group, when this process ends, however
@@ -53,7 +58,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -64,6 +69,7 @@ use reins_protocol::common::IsolationLevel;
 use reins_protocol::ErrorObject;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::OnceCell;
 
 use crate::error;
@@ -179,7 +185,7 @@ pub struct Command {
     pub argv: Vec<String>,
     /// Absolute working directory.
     pub cwd: PathBuf,
-    /// Time after which the process group is killed.
+    /// Time after which the process group is killed ([`Executor::start`] does not use it).
     pub timeout: Duration,
     /// The isolation the command requires.
     pub isolation: IsolationLevel,
@@ -598,9 +604,14 @@ impl Executor {
         env
     }
 
-    /// Run `command`. Returns its output however it exited (a non-zero code and a timeout are
-    /// outputs, not errors).
-    pub async fn run(&self, command: Command, cancel: &CancelToken) -> Result<Output, ExecError> {
+    /// Check `command` and start it with `stdin` as its standard input and its output piped: the
+    /// one way [`run`](Self::run) and [`start`](Self::start) start a program.
+    async fn spawn(
+        &self,
+        command: &Command,
+        stdin: Stdio,
+        cancel: &CancelToken,
+    ) -> Result<Running, ExecError> {
         let Some(program) = command.argv.first() else {
             return Err(ExecError::Invalid("the command is empty".to_owned()));
         };
@@ -654,7 +665,7 @@ impl Executor {
             .current_dir(crate::path::for_programs(&command.cwd))
             .env_clear()
             .envs(&env)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -672,7 +683,7 @@ impl Executor {
                     (None, std::io::ErrorKind::NotFound) => ExecError::NotFound(program.clone()),
                     (None, _) => ExecError::Io(format!("cannot start {program}: {error}")),
                 })?;
-        let mut running = Running {
+        Ok(Running {
             pid: child.id(),
             launched: self.config.launcher.is_some(),
             #[cfg(windows)]
@@ -681,8 +692,38 @@ impl Executor {
                 Some(_) => None,
             },
             child,
+            started,
             ended: false,
-        };
+        })
+    }
+
+    /// Start a program that stays: a server that is spoken to over its standard streams. It gets
+    /// what every command gets (see the module), but its standard streams are pipes and
+    /// [`Command::timeout`] is not used: it runs until it exits, is [stopped](Process::stop) or
+    /// the [`Process`] is dropped.
+    ///
+    /// Read its standard output and error, or it blocks when a pipe is full. With a launcher, a
+    /// file that was found but cannot be executed is not an error here: it is seen as an exit
+    /// with 126 ([`crate::launch`]).
+    pub async fn start(&self, command: Command) -> Result<Process, ExecError> {
+        match self
+            .spawn(&command, Stdio::piped(), &CancelToken::new())
+            .await
+        {
+            Ok(running) => Ok(Process { running }),
+            Err(ExecError::NotFound(program)) => {
+                let dirs = path_dirs(&self.environment(&command.env));
+                let batch = batch_file(&program, &dirs, &is_executable_file, cfg!(windows));
+                Err(batch.map_or(ExecError::NotFound(program), ExecError::Invalid))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Run `command`. Returns its output however it exited (a non-zero code and a timeout are
+    /// outputs, not errors).
+    pub async fn run(&self, command: Command, cancel: &CancelToken) -> Result<Output, ExecError> {
+        let mut running = self.spawn(&command, Stdio::null(), cancel).await?;
         let child = &mut running.child;
         let limit = self.config.max_output_bytes;
         let stdout = Arc::new(Mutex::new(Capture::new(limit)));
@@ -698,7 +739,7 @@ impl Executor {
                 .map(|pipe| tokio::spawn(drain(pipe, stderr.clone()))),
         ];
         enum Ended {
-            Exited(std::process::ExitStatus),
+            Exited(ExitStatus),
             TimedOut,
             Cancelled,
             Failed(String),
@@ -711,14 +752,16 @@ impl Executor {
             _ = tokio::time::sleep(command.timeout) => Ended::TimedOut,
             _ = cancel.cancelled() => Ended::Cancelled,
         };
-        if let (Some(pid), false) = (running.launcher(), matches!(ended, Ended::Exited(_))) {
-            let _ = tokio::task::spawn_blocking(move || crate::launch::end_descendants(pid)).await;
-        }
         // Whatever happened, nothing of the command's process group survives it.
-        running.end();
         let status = match &ended {
-            Ended::Exited(status) => Some(*status),
-            _ => running.child.wait().await.ok(),
+            Ended::Exited(status) => {
+                running.end();
+                Some(*status)
+            }
+            _ => {
+                running.kill().await;
+                running.child.wait().await.ok()
+            }
         };
         for reader in readers.into_iter().flatten() {
             // A process outside the group (it called setsid) may still hold a pipe: give the
@@ -731,12 +774,13 @@ impl Executor {
                 abort.abort();
             }
         }
-        let duration = started.elapsed();
+        let duration = running.started.elapsed();
         match ended {
             Ended::Cancelled => return Err(ExecError::Cancelled),
             Ended::Failed(message) => {
                 return Err(ExecError::Io(format!(
-                    "waiting for {program} failed: {message}"
+                    "waiting for {} failed: {message}",
+                    command.argv[0]
                 )))
             }
             _ => {}
@@ -764,9 +808,10 @@ impl Executor {
 }
 
 /// A command that was started. Dropped before it [ended](Self::end), because the caller of
-/// [`Executor::run`] went away, it ends as at its deadline.
+/// [`Executor::run`] went away or a [`Process`] was dropped, it ends as at its deadline.
+#[derive(Debug)]
 struct Running {
-    child: tokio::process::Child,
+    child: Child,
     pid: Option<u32>,
     /// Whether `child` is the launcher.
     launched: bool,
@@ -775,6 +820,7 @@ struct Running {
     /// launcher has no such window.
     #[cfg(windows)]
     job: Option<reins_sys::job::KillOnCloseJob>,
+    started: Instant,
     ended: bool,
 }
 
@@ -785,6 +831,28 @@ impl Running {
     /// process above it.
     fn launcher(&self) -> Option<u32> {
         self.pid.filter(|_| self.launched)
+    }
+
+    /// End the command while it runs, with everything it started.
+    async fn kill(&mut self) {
+        if let Some(pid) = self.launcher() {
+            let _ = tokio::task::spawn_blocking(move || crate::launch::end_descendants(pid)).await;
+        }
+        self.end();
+    }
+
+    /// `SIGTERM` to the command's process group. On Linux the launcher is left out: it would end
+    /// by the signal at once, not when the program has wound down, and what left the group would
+    /// go to a process above it. Elsewhere it does end, and the group with it.
+    #[cfg(unix)]
+    async fn terminate(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = self.launcher() {
+            let _ =
+                tokio::task::spawn_blocking(move || crate::launch::terminate_program(pid)).await;
+            return;
+        }
+        signal_group(self.pid, rustix::process::Signal::TERM);
     }
 
     /// End the command's process group, or its job on Windows.
@@ -808,6 +876,98 @@ impl Drop for Running {
         }
         self.end();
     }
+}
+
+/// A program that was started with [`Executor::start`] and stays. Its standard streams are pipes
+/// that can be taken out, each once.
+///
+/// Dropping it ends the program with everything it started, as at the end of
+/// [`stop`](Self::stop) but on the thread that drops it, which it holds up for some milliseconds.
+#[derive(Debug)]
+pub struct Process {
+    running: Running,
+}
+
+impl Process {
+    /// The process ID, the launcher's when there is one; `None` once [`exited`](Self::exited)
+    /// has returned.
+    pub fn id(&self) -> Option<u32> {
+        self.running.child.id()
+    }
+
+    /// The program's standard input. Dropping it closes it, which asks most servers to exit.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.running.child.stdin.take()
+    }
+
+    /// The program's standard output.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.running.child.stdout.take()
+    }
+
+    /// The program's standard error.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.running.child.stderr.take()
+    }
+
+    /// Wait until the program exited by itself, end what it left behind, and return how it exited.
+    /// What it wrote before can still be read. Cancel safe, and may be called again.
+    pub async fn exited(&mut self) -> std::io::Result<ExitStatus> {
+        if !self.running.ended {
+            until_exited(&mut self.running.child).await;
+            self.running.end();
+        }
+        self.running.child.wait().await
+    }
+
+    /// Stop the program and return when it is gone: close its standard input, wait up to `grace`
+    /// for it to exit, send `SIGTERM` to its process group (Unix) and wait up to `grace` again,
+    /// then kill it with everything it started. A standard input that was
+    /// [taken](Self::take_stdin) is closed by dropping it, before this.
+    ///
+    /// A `stop` that is given up kills at once what still runs.
+    pub async fn stop(mut self, grace: Duration) {
+        drop(self.take_stdin());
+        if tokio::time::timeout(grace, self.exited()).await.is_ok() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            self.running.terminate().await;
+            if tokio::time::timeout(grace, self.exited()).await.is_ok() {
+                return;
+            }
+        }
+        self.running.kill().await;
+        let _ = self.running.child.wait().await;
+    }
+}
+
+/// Wait until `child` has exited, without reaping it: its process ID, which names its group too,
+/// is not given to another process before the group was ended.
+async fn until_exited(child: &mut Child) {
+    let mut pause = Duration::from_millis(1);
+    while !has_exited(child) {
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn has_exited(child: &mut Child) -> bool {
+    use rustix::process::{waitid, WaitId, WaitIdOptions};
+    let Some(pid) = unix_pid(child.id()) else {
+        return true;
+    };
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    !matches!(waitid(WaitId::Pid(pid), options), Ok(None))
+}
+
+/// The handle of `child` keeps its process ID reserved. `Child::wait` would close the program's
+/// standard input first.
+#[cfg(not(unix))]
+fn has_exited(child: &mut Child) -> bool {
+    !matches!(child.try_wait(), Ok(None))
 }
 
 /// The levels of an executor, with `sandbox` when it works.
@@ -869,7 +1029,7 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, capture: Arc<Mutex<
 }
 
 #[cfg(unix)]
-fn kill_group(pid: Option<u32>, child: &mut tokio::process::Child) {
+fn kill_group(pid: Option<u32>, child: &mut Child) {
     kill_pid_group(pid);
     let _ = child.start_kill();
 }
@@ -878,25 +1038,33 @@ fn kill_group(pid: Option<u32>, child: &mut tokio::process::Child) {
 /// in its group, even after the launcher exited).
 #[cfg(unix)]
 fn kill_pid_group(pid: Option<u32>) {
-    if let Some(pid) = pid
-        .and_then(|pid| i32::try_from(pid).ok())
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    signal_group(pid, rustix::process::Signal::KILL);
+}
+
+#[cfg(unix)]
+fn signal_group(pid: Option<u32>, signal: rustix::process::Signal) {
+    if let Some(pid) = unix_pid(pid) {
+        let _ = rustix::process::kill_process_group(pid, signal);
     }
+}
+
+#[cfg(unix)]
+fn unix_pid(pid: Option<u32>) -> Option<rustix::process::Pid> {
+    pid.and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw)
 }
 
 /// Windows: terminating the launcher closes its job, which ends the command's whole tree;
 /// without a launcher the caller closed the command's own job first.
 #[cfg(not(unix))]
-fn kill_group(_pid: Option<u32>, child: &mut tokio::process::Child) {
+fn kill_group(_pid: Option<u32>, child: &mut Child) {
     let _ = child.start_kill();
 }
 
 /// A kill-on-close job holding `child` (Windows), or `None` when one cannot be made: the
 /// command then runs as before job objects, its tree not ended with it.
 #[cfg(windows)]
-fn own_job(child: &tokio::process::Child) -> Option<reins_sys::job::KillOnCloseJob> {
+fn own_job(child: &Child) -> Option<reins_sys::job::KillOnCloseJob> {
     let handle = child.raw_handle()?;
     let job = reins_sys::job::KillOnCloseJob::new().ok()?;
     job.assign_raw_handle(handle).ok()?;
@@ -904,13 +1072,13 @@ fn own_job(child: &tokio::process::Child) -> Option<reins_sys::job::KillOnCloseJ
 }
 
 #[cfg(unix)]
-fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+fn exit_signal(status: &ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
     status.signal()
 }
 
 #[cfg(not(unix))]
-fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
+fn exit_signal(_status: &ExitStatus) -> Option<i32> {
     None
 }
 
@@ -933,10 +1101,7 @@ pub(crate) fn find_program_from(
     env: &BTreeMap<OsString, OsString>,
 ) -> Result<PathBuf, ExecError> {
     let not_found = || ExecError::NotFound(program.to_owned());
-    let dirs: Vec<PathBuf> = env
-        .get(&OsString::from("PATH"))
-        .map(|path| std::env::split_paths(path).collect())
-        .unwrap_or_default();
+    let dirs = path_dirs(env);
     if cfg!(windows) {
         return resolve_windows(program, cwd, &dirs, &|path| is_executable_file(path))?
             .ok_or_else(not_found);
@@ -951,6 +1116,36 @@ pub(crate) fn find_program_from(
         .map(|dir| dir.join(program))
         .find(|candidate| is_executable_file(candidate))
         .ok_or_else(not_found)
+}
+
+/// The directories of `PATH` in `env`.
+fn path_dirs(env: &BTreeMap<OsString, OsString>) -> Vec<PathBuf> {
+    env.get(&OsString::from("PATH"))
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default()
+}
+
+/// What to do about `program`, which was not found, when it is a batch file on `PATH`: on Windows
+/// (`windows`) npm installs the program `x` as `x.cmd`. A pure function like [`resolve_windows`].
+fn batch_file(
+    program: &str,
+    path_dirs: &[PathBuf],
+    exists: &dyn Fn(&Path) -> bool,
+    windows: bool,
+) -> Option<String> {
+    if !windows || program.contains(['/', '\\']) {
+        return None;
+    }
+    let batch = path_dirs
+        .iter()
+        .map(|dir| dir.join(format!("{program}.cmd")))
+        .find(|candidate| exists(candidate))?;
+    Some(format!(
+        "{program} is a batch file here ({}), which runs through cmd.exe, a shell; name the \
+         program it starts (such as node and its script), or cmd.exe, and the arguments \
+         explicitly",
+        batch.display()
+    ))
 }
 
 /// The extensions a Windows program name without one is tried with, in order: what
@@ -1167,6 +1362,27 @@ mod tests {
             windows_candidates(".hidden").unwrap(),
             [".hidden.exe", ".hidden.com"]
         );
+    }
+
+    /// npm installs a server as `x.cmd` beside a shell script `x`: not found as `x`, and why.
+    #[test]
+    fn a_program_that_is_a_batch_file_on_windows_says_what_to_do() {
+        let dirs = [PathBuf::from("/path/a"), PathBuf::from("/path/npm")];
+        let shim = dirs[1].join("some-server.cmd");
+        let exists = |path: &Path| path == shim;
+        let message = batch_file("some-server", &dirs, &exists, true).unwrap();
+        for part in [&*shim.to_string_lossy(), "cmd.exe", "node and its script"] {
+            assert!(message.contains(part), "{message}");
+        }
+        for program in [
+            "other",
+            "some-server.cmd",
+            r".\some-server",
+            "/path/npm/some-server",
+        ] {
+            assert_eq!(batch_file(program, &dirs, &exists, true), None, "{program}");
+        }
+        assert_eq!(batch_file("some-server", &dirs, &exists, false), None);
     }
 
     /// WIN-TOOLS: the Windows baseline adds what Windows programs need to start (Winsock fails

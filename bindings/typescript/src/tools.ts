@@ -4,7 +4,8 @@
 //     new Agent({ tools: tools.combine(tools.editing(), tools.host(lint)), ... })
 //
 // The built-in tools are those of the runtime (docs/reference/tools.md, "Tools"); exec.run exists only
-// when the runtime's settings list commands under tools.exec.
+// when the runtime's settings list commands under tools.exec, and the code.* tools
+// (docs/reference/lsp.md) only when they name a language server under lsp.servers.
 
 import { ToolSet, builtinTools, hostTools, workerTools } from "./agent.ts";
 import type { Worker } from "./config.ts";
@@ -44,6 +45,14 @@ export const CHECK = "check";
 export const CHECK_LIST = "check.list";
 /** Runs a command the runtime's settings allow (fs.read, fs.write, exec). */
 export const EXEC_RUN = "exec.run";
+/** Finds where a symbol is defined, with a language server (fs.read, exec). */
+export const CODE_DEFINITION = "code.definition";
+/** Finds every use of a symbol, with a language server (fs.read, exec). */
+export const CODE_REFERENCES = "code.references";
+/** Lists the symbols of a file or finds them by name, with a language server (fs.read, exec). */
+export const CODE_SYMBOLS = "code.symbols";
+/** The errors and warnings a language server sees; a hint, not evidence (fs.read, exec). */
+export const CODE_DIAGNOSTICS = "code.diagnostics";
 
 const EFFECTS: ReadonlyMap<string, readonly string[]> = new Map([
   [READ, [Effect.FSRead]],
@@ -61,6 +70,10 @@ const EFFECTS: ReadonlyMap<string, readonly string[]> = new Map([
   [CHECK, [Effect.FSRead, Effect.Exec]],
   [CHECK_LIST, [Effect.FSRead]],
   [EXEC_RUN, [Effect.FSRead, Effect.FSWrite, Effect.Exec]],
+  [CODE_DEFINITION, [Effect.FSRead, Effect.Exec]],
+  [CODE_REFERENCES, [Effect.FSRead, Effect.Exec]],
+  [CODE_SYMBOLS, [Effect.FSRead, Effect.Exec]],
+  [CODE_DIAGNOSTICS, [Effect.FSRead, Effect.Exec]],
 ]);
 
 /** The names of every tool built into the runtime, sorted. */

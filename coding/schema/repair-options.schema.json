@@ -18,7 +18,7 @@
       "type": "string"
     },
     "tools": {
-      "description": "Names of the tools offered to the model. Each must have a known specification. Default: workspace.read, workspace.list, workspace.search, workspace.apply_patch, check and check.list, as far as they are known.",
+      "description": "Names of the tools offered to the model. Each must have a known specification. Default: workspace.read, workspace.list, workspace.search, code.definition, code.references, code.symbols, code.diagnostics, workspace.apply_patch, check and check.list, as far as they are known.",
       "type": "array",
       "items": {"$ref": "#/$defs/Name"},
       "uniqueItems": true

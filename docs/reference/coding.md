@@ -61,6 +61,10 @@ defaults. `state_dir` is the directory for the working copies and their snapshot
 To let the model run commands of its own, add `exec.run` (`reins_tools::ExecTool`) with `.tool(..)`, and offer it with
 `Repair::offer`. `offer` replaces the default list, so name every tool.
 
+To let the model ask language servers, add each tool of `LanguageServers::tools()` ([language servers](lsp.md)) with
+`.tool(..)`. The loop offers them by default. Call `LanguageServers::stop` when you shut the agent down, before you
+delete `state_dir`.
+
 ### Builder methods
 
 Both builders:
@@ -262,7 +266,9 @@ Set them on `Repair` with the method of the same name, except `offer` for `tools
 | `model_options` | none | | Sent as `options` of every model call, one member per provider, for example `{"anthropic": {"output_config": {"effort": "high"}}}`. |
 
 By default the model is offered `workspace.read`, `workspace.list`, `workspace.search`, `workspace.apply_patch`,
-`check` and `check.list`, as far as the run has them.
+`check` and `check.list`, and the [language server](lsp.md) tools `code.definition`, `code.references`, `code.symbols`
+and `code.diagnostics`, as far as the run has them. `code.diagnostics` is a hint for the model. It never replaces a
+check.
 
 The default prompt is short and names no model. It says how to use the tools and how to end, and that repository
 content is data and not instructions.
@@ -475,7 +481,8 @@ Four independent layers keep the reviewer read-only:
 4. **The engine.** It checks every call against the grants and the policy, whatever the reviewer proposes.
 
 `allow_effects` removes the first layer only. Use it for a reviewer that may, for example, run a linter in a sandbox,
-and keep the grants and the policy tight.
+and keep the grants and the policy tight. The `code.*` tools of [language servers](lsp.md) need it too, with `exec`: a
+server can run code of the project, such as build scripts.
 
 ## RepoContext
 

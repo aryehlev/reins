@@ -26,6 +26,17 @@ pub fn repair(offered: &[String]) -> String {
             explore.join(", ")
         ));
     }
+    let navigate: Vec<&str> = ["code.definition", "code.references", "code.symbols"]
+        .into_iter()
+        .filter(|name| has(name))
+        .collect();
+    if !navigate.is_empty() {
+        lines.push(format!(
+            "To find where a name is defined or used, ask {}: they know the language, a text \
+             search does not. When complete is false in an answer, something may be missing.",
+            navigate.join(", ")
+        ));
+    }
     match (has("workspace.apply_patch"), has("workspace.write")) {
         (true, true) => lines.push(
             "Edit files with workspace.apply_patch and a unified diff (--- a/path, +++ b/path, \
@@ -54,6 +65,13 @@ pub fn repair(offered: &[String]) -> String {
     }
     focus.push('.');
     lines.push(focus);
+    if has("code.diagnostics") {
+        lines.push(
+            "code.diagnostics shows the errors in a file after an edit. It is a quick hint and \
+             proves nothing; only a check does."
+                .to_owned(),
+        );
+    }
     lines.push(
         "When you are done, reply with a short summary of what you changed and why, without \
          calling a tool."
@@ -108,6 +126,10 @@ mod tests {
             "workspace.write",
             "check",
             "check.list",
+            "code.definition",
+            "code.references",
+            "code.symbols",
+            "code.diagnostics",
         ]
         .map(str::to_owned)
         .to_vec();

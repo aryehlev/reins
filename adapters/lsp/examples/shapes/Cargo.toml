@@ -1,0 +1,9 @@
+# The project that `../find_uses.rs` asks about. It is a workspace of its own, so that it is no part
+# of the one around it.
+[workspace]
+
+[package]
+name = "shapes"
+version = "0.1.0"
+edition = "2021"
+publish = false

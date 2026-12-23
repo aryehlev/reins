@@ -1,0 +1,44 @@
+[package]
+name = "reins-lsp"
+description = "Reins language server adapter: definitions, references, symbols and diagnostics from language servers as Reins tools."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+# As reins-tools, whose executor starts the servers and whose workspaces they read.
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+reins-protocol = { workspace = true }
+reins-core = { workspace = true }
+# Starting a server (`Executor::start`), and what changed since it was told (`DirWorkspace`).
+reins-tools = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+# Whether a file is still the one of a revision.
+sha2 = { workspace = true }
+# A server's pipes: the workspace's tokio plus `process` and `io-util`.
+tokio = { workspace = true, features = ["process", "io-util"] }
+
+[dev-dependencies]
+# The directories of the tests.
+tempfile = "3.10"
+# `tests/servers.rs`: the processes of a server hold connections to the test.
+tokio = { workspace = true, features = ["net", "test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The child of the test server leaves its session.
+rustix = { version = "1", features = ["process"] }
+
+# The tests are their own launcher and their own language server: `main` calls
+# `reins_tools::launch::dispatch` first, which the standard test harness does not allow.
+[[test]]
+name = "servers"
+harness = false
+
+[lints]
+workspace = true

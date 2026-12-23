@@ -170,7 +170,7 @@ crates.io and PyPI are other projects.**
 # the runtime, needed by every language except Rust
 cargo install --locked --git https://github.com/aryehlev/reins reins-runtime
 
-# Rust (add --features sqlite,mcp for the SQLite store and MCP servers)
+# Rust (add --features sqlite,mcp,lsp for the SQLite store, MCP servers and language servers)
 cargo add reins --git https://github.com/aryehlev/reins
 # Go
 go get github.com/aryehlev/reins/bindings/go@main
@@ -209,6 +209,7 @@ Each package has a README to start with, and a reference page with every setting
 | Tools and workspaces | [`adapters/tools/`](adapters/tools/README.md) | [tools](docs/reference/tools.md) |
 | SQLite store | [`adapters/sqlite/`](adapters/sqlite/README.md) | [SQLite](docs/reference/sqlite.md) |
 | MCP servers | [`adapters/mcp/`](adapters/mcp/README.md) | [MCP](docs/reference/mcp.md) |
+| Language servers | [`adapters/lsp/`](adapters/lsp/README.md) | [language servers](docs/reference/lsp.md) |
 
 The [protocol](protocol/README.md) is specified in full, with [schemas](protocol/schema), [fixtures](protocol/fixtures)
 and an [OpenAPI description](protocol/openapi.yaml). There are also [benchmarks](docs/benchmarks.md).

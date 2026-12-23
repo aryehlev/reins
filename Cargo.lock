@@ -1121,6 +1121,7 @@ version = "0.1.0"
 dependencies = [
  "reins-coding",
  "reins-core",
+ "reins-lsp",
  "reins-mcp",
  "reins-models",
  "reins-protocol",
@@ -1171,6 +1172,22 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "reins-lsp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "reins-core",
+ "reins-protocol",
+ "reins-tools",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
 ]
 
@@ -1231,6 +1248,7 @@ dependencies = [
  "hyper-util",
  "reins-coding",
  "reins-core",
+ "reins-lsp",
  "reins-mcp",
  "reins-models",
  "reins-protocol",

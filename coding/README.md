@@ -195,6 +195,12 @@ let agent = CodingAgent::builder(model, copies)
     .await?;
 ```
 
+## Find code with a language server
+
+By default the model finds code by searching for text. If you have a language server for the project, such as
+rust-analyzer or gopls, the model can also ask it for definitions, uses and errors. See
+[`reins-lsp`](../adapters/lsp/README.md); add its tools to the builder with `.tool(..)`.
+
 ## Use the loop in an agent of your own
 
 `Repair` also works with tools and workspaces that you choose. The [tools crate](../adapters/tools/README.md) shows how

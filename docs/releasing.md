@@ -16,6 +16,7 @@ commit; no automation here holds credentials or publishes anything.
 | `reins-tools` | crates.io | `adapters/tools/` | cargo | |
 | `reins-sqlite` | crates.io | `adapters/sqlite/` | cargo | Compiles SQLite from C source: users need a C compiler. |
 | `reins-mcp` | crates.io | `adapters/mcp/` | cargo | |
+| `reins-lsp` | crates.io | `adapters/lsp/` | cargo | Starts language servers, which its users install themselves. |
 | `reins-coding` | crates.io | `coding/` | cargo | |
 | `reins-runtime` | crates.io (library and the binary `reins-runtime`) | `runtime/` | cargo | The bindings start this binary; users install it with `cargo install reins-runtime --locked` (needs a C compiler, for SQLite). |
 | `reins` (facade) | crates.io | repository root | cargo | Packs `src/`, `README.md`, `CHANGELOG.md` only (its `include` list). The name is taken on crates.io: see section 2. |
@@ -36,9 +37,9 @@ ships it. The last completed revision is 1.3
 (the HTTP binding, remote workers and `path_args` of step 7; revision 1.2 before it). The minimum Rust versions
 the manifests declare are 1.85 for `reins-protocol`, `reins-core` and `reins-sys` (the workspace's `rust-version`);
 1.88 for `reins-models` and `reins-mcp`, whose HTTP client needs it in the versions of the lock file; and 1.89 for
-`reins-tools`, `reins-sqlite`, `reins-coding`, `reins-runtime`, `reins-bench` and the facade, because `reins-tools`
-and `reins-sqlite` lock files with the standard library (`File::try_lock`). CI checks each of them with its toolchain
-and the lock file of the repository.
+`reins-tools`, `reins-sqlite`, `reins-lsp`, `reins-coding`, `reins-runtime`, `reins-bench` and the facade, because
+`reins-tools` and `reins-sqlite` lock files with the standard library (`File::try_lock`). CI checks each of them with
+its toolchain and the lock file of the repository.
 
 ## 2. Prerequisites only the owner can meet
 
@@ -57,7 +58,7 @@ TypeScript packages check that the licence is in what they ship.
 1. **Names.** Checked read-only on 2026-12-21:
    - crates.io: `reins` is taken by an unrelated crate (version 0.0.1). `reins-protocol`, `reins-core`,
      `reins-sys`, `reins-models`, `reins-tools`, `reins-sqlite`, `reins-mcp`, `reins-coding` and
-     `reins-runtime` are free.
+     `reins-runtime` are free. `reins-lsp` is newer than this check and was not looked up.
    - PyPI: `reins` is taken by an unrelated project (version 0.1.0).
    - npm: `reins` is free.
 
@@ -101,8 +102,8 @@ Run from the repository root of a clean checkout of the release commit on `main`
 nothing). Every step must pass; a red step is fixed in a commit before the release, never skipped.
 
 **CI does most of it.** `.github/workflows/ci.yml` runs on every push: the tests of every crate and binding on Linux,
-Windows and macOS (steps 3 to 5), the minimum Rust versions, the Linux sandbox tests, the Go race detector, Python
-3.10 and Node.js 24, and steps 2, 6 (the check of the matrix) and 7. It holds no secret, calls no model provider and
+Windows and macOS (steps 3 to 5), the minimum Rust versions, the Linux sandbox tests, `reins-lsp` with the real language
+servers, the Go race detector, Python 3.10 and Node.js 24, and steps 2, 6 (the check of the matrix) and 7. It holds no secret, calls no model provider and
 publishes nothing. The run of the release commit must be green:
 
 ```sh
@@ -166,7 +167,7 @@ The commands below do the same by hand on the release machine; steps 1 and 8 to 
    cargo +1.85.0 check --locked -p reins-protocol -p reins-core -p reins-sys
    cargo +1.85.0 check --locked -p reins-sys --target x86_64-pc-windows-msvc
    cargo +1.88.0 check --locked -p reins-models -p reins-mcp
-   cargo +1.89.0 check --locked -p reins-tools -p reins-sqlite -p reins-coding -p reins
+   cargo +1.89.0 check --locked -p reins-tools -p reins-sqlite -p reins-lsp -p reins-coding -p reins
    cargo +1.89.0 check --locked --workspace --all-features
    rm -rf /tmp/reins-msrv; unset CARGO_TARGET_DIR
    ```
@@ -194,6 +195,15 @@ The commands below do the same by hand on the release machine; steps 1 and 8 to 
    ```sh
    REINS_REQUIRE_SANDBOX=1 cargo test -p reins-tools --test sandbox
    REINS_REQUIRE_SANDBOX=1 cargo test -p reins-runtime --test containment
+   ```
+
+   **Language servers.** The tests of `reins-lsp` use a small server of their own. Those with the real servers are
+   ignored unless asked for. They need `rust-analyzer`, `gopls`, `pyright-langserver` and
+   `typescript-language-server` on the `PATH`, and take about 90 seconds. The job `language-servers` of `ci.yml` shows
+   how to install them, and the versions the tests passed with:
+
+   ```sh
+   cargo test -p reins-lsp --test real -- --ignored
    ```
 
 4. **Go** (Go 1.24 or later; the tests build `reins-runtime` themselves):
@@ -323,8 +333,8 @@ allow uploading a file name twice), so every command runs once.
    depends on no crate of the workspace, so it may also go first; `reins-tools`, `reins-mcp` and `reins-runtime`
    depend on it for Windows targets); `reins-models`, `reins-sqlite`, `reins-tools` (any order among them);
    `reins-mcp` (since phase 3 of step 8 it depends on `reins-models`, and has `reins-tools` as a
-   dev-dependency); `reins-coding` (it depends on `reins-tools` and has `reins-models` as a dev-dependency, so
-   both must be published first); then `reins` and `reins-runtime`.
+   dev-dependency); `reins-lsp` (it depends on `reins-tools`); `reins-coding` (it depends on `reins-tools` and
+   has `reins-models` as a dev-dependency, so both must be published first); then `reins` and `reins-runtime`.
 2. **Python.** Build in a virtual environment, from the clean checkout. The build writes `build/` and
    `src/reins.egg-info` into `bindings/python`; the last command removes them:
 
@@ -376,21 +386,23 @@ Toolchains: cargo and rustc 1.97.0; Python 3.12.3 with `build` 1.6.1 and, in the
 setuptools 84.2.1; Node.js 22.23.5 with npm 10.9.9; Go 1.24.7.
 
 **`cargo package --workspace --allow-dirty`**, on a fresh target directory: every crate packaged and verified in
-3 min 36 s, the crates that depend on unpublished members against a local overlay registry that cargo builds from the
-packages themselves.
+4 min 30 s on a machine with 4 cores, the crates that depend on unpublished members against a local overlay registry
+that cargo builds from the packages themselves. The sizes are of 2026-12-23, with `reins-lsp`, from the same command
+with `--no-verify`:
 
 | Crate | Files | Packaged size (compressed) |
 |---|---|---|
 | `reins-protocol` | 33 | 1.1 MiB (280.0 KiB) |
 | `reins-core` | 78 | 2.0 MiB (460.9 KiB) |
 | `reins-sys` | 9 | 29.0 KiB (10.2 KiB) |
-| `reins-models` | 73 | 534.2 KiB (125.4 KiB) |
-| `reins-tools` | 48 | 1.2 MiB (293.0 KiB) |
+| `reins-models` | 73 | 534.2 KiB (125.5 KiB) |
+| `reins-tools` | 48 | 1.2 MiB (297.9 KiB) |
 | `reins-sqlite` | 18 | 381.0 KiB (98.2 KiB) |
 | `reins-mcp` | 35 | 630.6 KiB (154.4 KiB) |
-| `reins-coding` | 38 | 687.3 KiB (159.5 KiB) |
-| `reins-runtime` | 73 | 1.9 MiB (447.0 KiB) |
-| `reins` | 8 | 214.6 KiB (70.5 KiB) |
+| `reins-lsp` | 27 | 402.8 KiB (105.3 KiB) |
+| `reins-coding` | 38 | 689.7 KiB (160.2 KiB) |
+| `reins-runtime` | 74 | 1.9 MiB (454.4 KiB) |
+| `reins` | 8 | 216.0 KiB (70.9 KiB) |
 
 It also packages and verifies `reins-bench` (9 files), which has `publish = false` and is never published;
 `bench/test_bench.py` checks what that package holds. The only warnings are `ignoring test ...` for tests that a package
@@ -411,7 +423,8 @@ CARGO_TARGET_DIR=/tmp/reins-package cargo package --workspace --allow-dirty
 **`cargo publish --workspace --dry-run --allow-dirty`**: the same packaging and verification (`reins-bench` is
 skipped), then `Uploading` for `reins-protocol`, `reins-sys`, `reins-core`, `reins-models`, `reins-sqlite`, `reins-tools`, `reins-coding`, `reins-mcp`, `reins`, `reins-runtime`, in this order, each followed by
 `warning: aborting upload due to dry run`; exit status 0. A dry run does not check name ownership, so it does not
-show that `reins` is taken (section 2).
+show that `reins` is taken (section 2). `reins-lsp` came after this run. It depends on `reins-tools`, and `reins` and
+`reins-runtime` depend on it, so cargo uploads it between them.
 
 **Minimum Rust versions**: checked by CI on every push (section 1).
 
@@ -452,8 +465,8 @@ licence `Apache-2.0` (text in `LICENSE`, copied into every package directory), r
 
 * `Cargo.toml` (`[workspace.package]`, inherited by every crate): version, edition, `rust-version` 1.85,
   licence, repository, keywords, categories (`development-tools`). Each crate sets `description` and
-  `readme`; `reins-models` and `reins-mcp` set `rust-version` 1.88; `reins-tools`, `reins-sqlite`, `reins-runtime`,
-  `reins-coding`, `reins-bench` and the facade set 1.89 (section 1). `reins-protocol`, the facade and `reins-bench` have `include` lists.
+  `readme`; `reins-models` and `reins-mcp` set `rust-version` 1.88; `reins-tools`, `reins-sqlite`, `reins-lsp`,
+  `reins-runtime`, `reins-coding`, `reins-bench` and the facade set 1.89 (section 1). `reins-protocol`, the facade and `reins-bench` have `include` lists.
 * `bindings/python/pyproject.toml`: `license` as an SPDX expression and `license-files` (setuptools 77 or later), keywords,
   classifiers (development status alpha, Linux, macOS, Windows, typed), project URLs (home page, repository, documentation,
   changelog). `requires-python = ">=3.10"`, no dependencies.
