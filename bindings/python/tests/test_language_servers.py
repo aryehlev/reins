@@ -23,11 +23,12 @@ README = ROOT / "adapters" / "lsp" / "README.md"
 SERVER = '''
 import json, re, sys
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
 def path(uri):
-    return Path(url2pathname(urlparse(uri).path))
+    # Not `url2pathname` alone: it does not know the drive in `/c%3A/Users`.
+    return Path(url2pathname(unquote(urlparse(uri).path)))
 
 def references(root, uri, place):
     line = path(uri).read_text(encoding="utf-8").splitlines()[place["line"]]

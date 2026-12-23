@@ -94,8 +94,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ matrix.node }}
+      # With REINS_RUNTIME no test builds it again: on macOS cargo replaces the file each time, also when nothing has
+      # changed, and it is gone for a moment while another test starts it.
       - name: Build the runtime
-        run: cargo build --locked -p reins-runtime --bin reins-runtime
+        run: |
+          cargo build --locked -p reins-runtime --bin reins-runtime
+          echo "REINS_RUNTIME=$GITHUB_WORKSPACE/target/debug/reins-runtime${{ runner.os == 'Windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
       # Every binding compares its script journals with the Python helper, which imports pytest.
       - name: Python packages
         run: python -m pip install --quiet pytest jsonschema setuptools build
