@@ -19,8 +19,6 @@ reins-tools = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
-# Whether a file is still the one of a revision.
-sha2 = { workspace = true }
 # A server's pipes: the workspace's tokio plus `process` and `io-util`.
 tokio = { workspace = true, features = ["process", "io-util"] }
 
@@ -31,7 +29,7 @@ tempfile = "3.10"
 tokio = { workspace = true, features = ["net", "test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-# The child of the test server leaves its session.
+# The child of the test server leaves its session, and the harness of the tests can end a process.
 rustix = { version = "1", features = ["process"] }
 
 # The tests are their own launcher and their own language server: `main` calls

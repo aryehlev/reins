@@ -120,6 +120,11 @@ const TESTS: &[Test] = &[
         name: "a_copy_given_up_is_over_when_its_git_command_is",
         run: a_copy_given_up_is_over_when_its_git_command_is,
     },
+    // Which file a program name leads to.
+    Test {
+        name: "a_program_is_looked_up_where_its_command_looks",
+        run: a_program_is_looked_up_where_its_command_looks,
+    },
 ];
 
 /// What this binary does as a command.
@@ -730,5 +735,67 @@ fn a_copy_given_up_is_over_when_its_git_command_is() {
             let gone = tokio::task::spawn_blocking(move || eventually(PATIENCE, || !left.exists()));
             assert!(gone.await.unwrap(), "the copy stayed");
         });
+    }
+}
+
+/// The `PATH` of the command counts, else the one of the configuration, else the one of the parent.
+fn a_program_is_looked_up_where_its_command_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    // This binary under another name in several directories.
+    let places = ["command", "config", "parent", "bin"].map(|place| {
+        let bin = dir.path().join(place);
+        std::fs::create_dir(&bin).unwrap();
+        let file = bin.join(format!("reins-tool{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(this_binary(), &file).unwrap();
+        file
+    });
+    let [of_command, of_config, of_parent, of_dir] = &places;
+    let path = |file: &Path| {
+        let bin = file.parent().unwrap().to_str().unwrap().to_owned();
+        BTreeMap::from([("PATH".to_owned(), bin)])
+    };
+    let executor = |launched: bool, env: BTreeMap<String, String>, parent: &Path| {
+        let mut parent = path(parent);
+        if let Ok(value) = std::env::var("SystemRoot") {
+            parent.insert("SystemRoot".to_owned(), value);
+        }
+        Executor::with_config(ExecConfig {
+            launcher: launched.then(this_binary),
+            env,
+            parent_env: Some(parent),
+            ..ExecConfig::default()
+        })
+        .unwrap()
+    };
+    let command = |program: &str| {
+        let argv = [program, PROGRAM, "report"].map(str::to_owned);
+        Command::new(argv.to_vec(), dir.path())
+    };
+    for launched in [true, false] {
+        let plain = executor(launched, BTreeMap::new(), of_parent);
+        let configured = executor(launched, path(of_config), of_parent);
+        let mut own = command("reins-tool");
+        own.env = path(of_command);
+        let found = |executor: &Executor, command: &Command| {
+            let found = executor.find_program(command)?;
+            // The file that was found is there to be started.
+            let output = block_on(executor.run(command.clone(), &CancelToken::new())).unwrap();
+            assert_eq!(output.code, Some(3), "{}", output.stderr.text());
+            Ok(found.canonicalize().unwrap())
+        };
+        let file = |path: &Path| Ok::<_, ExecError>(path.canonicalize().unwrap());
+        assert_eq!(found(&configured, &own), file(of_command));
+        assert_eq!(found(&configured, &command("reins-tool")), file(of_config));
+        assert_eq!(found(&plain, &own), file(of_command));
+        assert_eq!(found(&plain, &command("reins-tool")), file(of_parent));
+        // A name with a `/` is not looked up: it is relative to the working directory.
+        assert_eq!(found(&plain, &command("bin/reins-tool")), file(of_dir));
+
+        let nowhere = executor(launched, BTreeMap::new(), dir.path());
+        let missing = nowhere.find_program(&command("reins-tool")).unwrap_err();
+        assert_eq!(missing, ExecError::NotFound("reins-tool".to_owned()));
+        let empty = Command::new(Vec::new(), dir.path());
+        let empty = nowhere.find_program(&empty).unwrap_err();
+        assert!(matches!(empty, ExecError::Invalid(_)), "{empty:?}");
     }
 }

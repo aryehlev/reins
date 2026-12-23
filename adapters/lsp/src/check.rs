@@ -2,36 +2,40 @@
 //! question about everything is a task of the session: it may take minutes, a call that comes
 //! later joins it, and a change of the files ends it.
 
-use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use reins_core::workspace::Workspace;
 use reins_protocol::ident::RevisionId;
 use reins_protocol::{ErrorCode, ErrorObject};
-use reins_tools::objects::Kind;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::answer::{File, Lines, Problem};
-use crate::ask::{Stop, Turn};
+use crate::ask::{Stop, Turn, INSTEAD};
 use crate::events::{is_problem, Signals, When};
 use crate::pool::Lease;
 use crate::preset::{Diagnostics, Open};
 use crate::session::lock;
+use crate::sync::{MAX_OPEN, MAX_PROJECTS, UNREADABLE};
 
 /// How many files are asked about one by one.
 const MAX_FILES: usize = 200;
 /// How many of them under one hold on the state, which keeps changes waiting.
 const BATCH: usize = 10;
-/// A server may be silent about a file that is as clean as it was; longer than this after a change
-/// is not waited.
+/// The same for a server that pushes what it finds. It may say nothing of a clean file, so they
+/// are waited for together. All of them can be open at the same time.
+const PUSH_BATCH: usize = MAX_OPEN - 10;
+/// A server may be silent about a file that is as clean as it was; longer than this after a
+/// change, or after it pushed something for another file, is not waited.
 const PUSH_LIMIT: Duration = Duration::from_secs(5);
 /// A push may be followed by a better one that soon.
 const PUSH_QUIET: Duration = Duration::from_secs(1);
-/// How long `cargo check` may take to begin when the server is not well and may not start it.
+/// How long after the first run of `cargo check` the one of another project may begin, and how long
+/// the first may take when the server is not well and may not start it.
 const CHECK_START: Duration = Duration::from_secs(1);
 
 /// The problems of everything the server handles, with what an answer shows of them.
@@ -61,8 +65,11 @@ impl Drop for Check {
 /// A run of `cargo check` that was asked for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Run {
-    /// How many runs have begun in all once this one has begun for every project.
-    begun: u64,
+    /// How many runs had begun in all before it.
+    before: u64,
+    /// How many begin, one for each project. The server may have fewer: a package can belong to a
+    /// workspace beside it.
+    projects: u64,
     asked: Instant,
 }
 
@@ -70,13 +77,17 @@ impl Run {
     /// Whether it has begun everywhere, or nothing begins because the server is not well.
     fn has_begun(self, signals: &Signals, now: Instant) -> When {
         let status = signals.status.as_ref();
-        if signals.checks >= self.begun {
-            When::Now
+        let begun = signals.checks - self.before;
+        let last = if begun >= self.projects {
+            return When::Now;
+        } else if begun > 0 {
+            signals.began
         } else if status.is_some_and(|status| status.trouble.is_some() || status.check.is_some()) {
-            When::from(signals.heard.max(self.asked) + CHECK_START, now)
+            signals.heard
         } else {
-            When::Event
-        }
+            return When::Event;
+        };
+        When::from(last.max(self.asked) + CHECK_START, now)
     }
 
     fn has_ended(self, signals: &Signals, now: Instant) -> When {
@@ -88,11 +99,33 @@ impl Run {
     }
 }
 
+/// When it is no longer waited for what a server pushes for the file `path` after `since`.
+fn pushed(signals: &Signals, path: &str, since: Instant, now: Instant) -> When {
+    match signals.pushed.get(path) {
+        Some(pushed) if pushed.at >= since => When::from(pushed.at + PUSH_QUIET, now),
+        _ => {
+            let last = signals.pushed.values().map(|pushed| pushed.at).max();
+            When::from(last.map_or(since, |last| last.max(since)) + PUSH_LIMIT, now)
+        }
+    }
+}
+
 impl Check {
+    /// Whether it ended without an outcome: whoever waits for it would be told so for ever.
+    fn given_up(&self) -> bool {
+        self.outcome.has_changed().is_err() && self.outcome.borrow().is_none()
+    }
+
+    /// Whether it goes on.
+    pub fn running(&self) -> bool {
+        self.outcome.has_changed().is_ok() && self.outcome.borrow().is_none()
+    }
+
     /// Join the check of the state `turn` is about, or start it. It is given up after `limit`.
     fn join(turn: &Turn, limit: Duration) -> watch::Receiver<Outcome> {
         // The state cannot change while the turn holds it, and a change drops the check.
         let mut check = lock(&turn.session().check);
+        check.take_if(|check| check.given_up());
         let check = check.get_or_insert_with(|| {
             let (sender, outcome) = watch::channel(None);
             let work = Work {
@@ -191,14 +224,10 @@ impl Work {
         };
         let session = turn.session().clone();
         let traits = session.server.traits;
-        let handled = |path: &&String| {
-            session.server.language(path).is_some()
-                && matches!(turn.synced.files.get(*path), Some((kind, _)) if *kind != Kind::Link)
-        };
-        let changed: BTreeSet<&String> = turn.synced.changed.iter().filter(handled).collect();
-        let others = turn.synced.files.keys().filter(handled);
-        let others = others.filter(|path| !changed.contains(path));
-        let mut files: Vec<String> = changed.iter().copied().chain(others).cloned().collect();
+        let changed = |path: &String| turn.synced.changed.contains(path);
+        let sources = session.sources(&turn.synced.files).cloned();
+        let (mut files, others): (Vec<String>, Vec<String>) = sources.partition(changed);
+        files.extend(others);
         let left_out = files.len().saturating_sub(MAX_FILES);
         files.truncate(MAX_FILES);
         drop(turn);
@@ -207,12 +236,19 @@ impl Work {
             && traits.diagnostics != Diagnostics::TsServer;
         let mut problems = Vec::new();
         let mut failed: Option<(usize, String)> = None;
-        for batch in files.chunks(BATCH) {
+        let pushes = session.pushes();
+        let mut silent = Vec::new();
+        for batch in files.chunks(if pushes { PUSH_BATCH } else { BATCH }) {
             let open = if opens { batch.to_vec() } else { Vec::new() };
             let Some(turn) = self.hold(open).await? else {
                 return Ok(None);
             };
             for path in batch {
+                if opens && !turn.synced.is_open(path) {
+                    let first = || (0, format!("{path}: it {UNREADABLE}"));
+                    failed.get_or_insert_with(first).0 += 1;
+                    continue;
+                }
                 match turn.problems(path).await {
                     Ok(found) => problems.extend(found),
                     Err(Stop::Failed(error)) if session.end().is_none() => {
@@ -221,21 +257,32 @@ impl Work {
                     }
                     Err(stop) => return Err(stop),
                 }
+                if turn.is_silent(path) {
+                    silent.push(path);
+                }
             }
         }
         let Some(turn) = self.hold(Vec::new()).await? else {
             return Ok(None);
         };
-        let left_out = match (left_out, turn.note(true)) {
+        let silent = silent.first().map(|first| match silent.len() {
+            1 => turn.silent(first),
+            count => turn.silent(&format!("{count} files, such as {first}")),
+        });
+        let failed = failed
+            .map(|(count, first)| format!("{count} files could not be checked, such as {first}"));
+        // What is said of every server without a preset says less than these.
+        let said = failed.clone().or(silent).filter(|_| traits.unknown());
+        let left_out = match (left_out, said.or_else(|| turn.note(true))) {
             (0, Some(note)) => Some(note),
-            (0, None) => turn.missed(|_| true).await?,
+            // The answer about an open file is one about its code in any case.
+            (0, None) if opens => None,
+            (0, None) => turn.missed_of_all().await?,
             (count, _) => {
                 let what = "files were left out; ask about them with path";
                 Some(format!("{count} {what}"))
             }
         };
-        let failed = failed
-            .map(|(count, first)| format!("{count} files could not be checked, such as {first}"));
         Ok(Some(Report {
             problems,
             note: None,
@@ -254,17 +301,22 @@ impl Work {
             // It was about files that have changed since. It can be cut short once it has begun:
             // the server says nothing of one that is replaced before that, and what it says next
             // could be about either.
-            self.wait(|signals, now| run.has_begun(signals, now))
-                .await?;
-            connection
-                .notify("rust-analyzer/cancelFlycheck", json!({}))
-                .await;
-            self.wait(|signals, now| run.has_ended(signals, now))
-                .await?;
+            let over = async {
+                self.wait(|signals, now| run.has_begun(signals, now))
+                    .await?;
+                // Refused when it has parameters.
+                connection
+                    .notify("rust-analyzer/cancelFlycheck", Value::Null)
+                    .await;
+                self.wait(|signals, now| run.has_ended(signals, now)).await
+            };
+            let over = over.await;
+            *last = None;
+            over?;
         }
-        let begun = session.events.signals.borrow().checks;
         let run = Run {
-            begun: begun + projects.clamp(1, crate::sync::MAX_PROJECTS) as u64,
+            before: session.events.signals.borrow().checks,
+            projects: projects.clamp(1, MAX_PROJECTS) as u64,
             asked: Instant::now(),
         };
         let params = json!({"textDocument": null});
@@ -276,19 +328,20 @@ impl Work {
         // No other await in between: a check that is given up has asked for it and noted it, or
         // neither.
         *last = Some(run);
-        self.wait(|signals, now| run.has_ended(signals, now))
-            .await?;
+        let ended = self.wait(|signals, now| run.has_ended(signals, now)).await;
+        // Also when it is given up, so that the next one does not wait for it too.
         *last = None;
         drop(last);
+        ended?;
 
         let Some(turn) = self.hold(Vec::new()).await? else {
             return Ok(None);
         };
         // The last push may come after the end of the run, but before the answer to a question.
-        let handled = |path: &&String| session.server.language(path).is_some();
-        if let Some(path) = turn.synced.files.keys().find(handled) {
+        if let Some(path) = session.sources(&turn.synced.files).next() {
             let params = json!({"textDocument": turn.document(path)});
-            turn.ask("textDocument/documentSymbol", params).await?;
+            // Refused when no project could be loaded.
+            turn.try_to("textDocument/documentSymbol", params).await?;
         }
         let pushed = session.events.signals.borrow().pushed.clone();
         let mut found = Vec::new();
@@ -307,6 +360,9 @@ impl Work {
             let now = status.and_then(|status| status.check.clone());
             now.or(signals.unchecked.clone())
         };
+        if failed.is_some() || session.trouble().is_some() {
+            session.missing.store(true, Ordering::Relaxed);
+        }
         let note = if let Some(failed) = failed {
             let what = "only what the server finds by itself is listed";
             Some(format!("cargo check could not run ({failed}); {what}"))
@@ -317,7 +373,7 @@ impl Work {
             None
         };
         let left_out = match turn.note(true) {
-            None => turn.missed(|_| true).await?,
+            None => turn.missed_of_all().await?,
             note => note,
         };
         Ok(Some(Report {
@@ -347,7 +403,6 @@ impl Turn {
         let session = self.session();
         let mut found = Vec::new();
         let file = File::Inside(path.to_owned());
-        let offered = || session.link().pulls || !session.events.signals.borrow().pulls.is_empty();
         match session.server.traits.diagnostics {
             Diagnostics::TsServer => {
                 for command in ["syntacticDiagnosticsSync", "semanticDiagnosticsSync"] {
@@ -358,16 +413,24 @@ impl Turn {
                     found.extend(items.filter_map(problem));
                 }
             }
-            Diagnostics::Offered if !offered() => {
+            Diagnostics::Offered if session.pushes() => {
                 let items = self.pushed(path).await?;
                 found.extend(items.iter().map(|item| Problem::parse(item, file.clone())));
             }
             _ => {
+                if session.trouble().is_some() {
+                    // It may refuse the question because of it.
+                    session.missing.store(true, Ordering::Relaxed);
+                }
                 let params = json!({"textDocument": self.document(path)});
                 let answer = self.ask("textDocument/diagnostic", params).await?;
                 let items = answer["items"].as_array().into_iter().flatten();
                 let items = items.filter(|item| is_problem(item));
                 found.extend(items.map(|item| Problem::parse(item, file.clone())));
+                let broken = |problem: &Problem| problem.code.as_deref() == Some("BrokenImport");
+                if found.iter().any(broken) {
+                    session.missing.store(true, Ordering::Relaxed);
+                }
             }
         }
         Ok(self.shown(found).await?)
@@ -379,19 +442,40 @@ impl Turn {
         let session = self.session();
         let since = self.synced.sent(path).unwrap_or(session.born);
         let at = self.absolute(path);
-        let pushed = |signals: &Signals, now: Instant| match signals.pushed.get(&at) {
-            Some(pushed) if pushed.at >= since => When::from(pushed.at + PUSH_QUIET, now),
-            _ => When::from(since + PUSH_LIMIT, now),
-        };
+        let pushed = |signals: &Signals, now: Instant| pushed(signals, &at, since, now);
         let name = &session.server.name;
         let waited = session.events.wait(self.until, pushed).await;
         waited.map_err(|end| end.into_error(name))?;
+        session.answered.store(true, Ordering::Relaxed);
         let signals = session.events.signals.borrow();
         Ok(signals
             .pushed
             .get(&at)
             .map(|pushed| pushed.items.clone())
             .unwrap_or_default())
+    }
+
+    /// Whether the server has pushed nothing for the file `path` since it was last told something.
+    pub fn is_silent(&self, path: &str) -> bool {
+        let session = self.session();
+        if !session.pushes() {
+            return false;
+        }
+        let signals = session.events.signals.borrow();
+        let pushed = signals.pushed.get(&self.absolute(path));
+        pushed.is_none_or(|pushed| Some(pushed.at) < self.synced.sent(path))
+    }
+
+    /// The note for `what` the server [is silent](Self::is_silent) about.
+    pub fn silent(&self, what: &str) -> String {
+        let name = &self.session().server.name;
+        let what = match self.synced.told {
+            Some(_) => {
+                format!("since the last change about {what}, so what is listed may be older")
+            }
+            None => format!("about {what}, so there may be errors that are not listed"),
+        };
+        format!("{name} has said nothing {what}; {INSTEAD}")
     }
 
     /// The problems of files of the workspace, with what an answer shows of each.
@@ -404,5 +488,38 @@ impl Turn {
             }
         }
         Ok(shown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{Events, Pushed};
+
+    #[test]
+    fn a_server_that_pushes_is_waited_for_while_it_works() {
+        let events = Events::new(Value::Null);
+        let since = Instant::now();
+        let second = Duration::from_secs(1);
+        let when = |path| {
+            let signals = events.signals.borrow();
+            pushed(&signals, path, since, since)
+        };
+        let push = |path: &str, at| {
+            let items = Vec::new();
+            events.signals.send_modify(|signals| {
+                signals.pushed.insert(path.to_owned(), Pushed { at, items });
+            });
+        };
+        assert_eq!(when("a"), When::At(since + PUSH_LIMIT));
+        // What was pushed before the change does not count.
+        let long_ago = since.checked_sub(second).unwrap();
+        push("a", long_ago);
+        assert_eq!(when("a"), When::At(since + PUSH_LIMIT));
+        // It goes through the files one after the other.
+        push("b", since + 4 * second);
+        assert_eq!(when("a"), When::At(since + 4 * second + PUSH_LIMIT));
+        push("a", since + 6 * second);
+        assert_eq!(when("a"), When::At(since + 6 * second + PUSH_QUIET));
     }
 }

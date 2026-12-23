@@ -3,6 +3,7 @@
 //! their directory is removed, and at the end.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
-use crate::ask::{Stop, Turn};
+use crate::ask::{Stop, Turn, LATER};
 use crate::config::{ConfigError, Options, Server};
 use crate::connection::End;
 use crate::session::{lock, Session, Setup};
@@ -50,8 +51,10 @@ pub struct LanguageServers {
 struct State {
     sessions: BTreeMap<Key, Entry>,
     early: BTreeMap<Key, Early>,
-    /// Workspaces that are being removed.
-    closing: Vec<(RunId, WorkspaceId)>,
+    /// Workspaces that are being removed; without an ID all of the run.
+    closing: Vec<(RunId, Option<WorkspaceId>)>,
+    /// The runs that have questions, with what is set when the run is released.
+    released: BTreeMap<RunId, Weak<AtomicBool>>,
     stopped: bool,
     /// Stops idle servers; there is one while a server runs.
     timer: Option<AbortHandle>,
@@ -95,6 +98,8 @@ pub(crate) struct Subject {
     pub root: String,
     /// See [`Session::owner`].
     pub owner: Option<(RunId, WorkspaceId)>,
+    /// Set when the run is released: no server is started for this question any more.
+    pub released: Arc<AtomicBool>,
     /// How long a server that is not ready is waited for.
     pub wait: Instant,
     /// How long an answer is waited for.
@@ -168,13 +173,8 @@ impl LanguageServers {
         executor: Arc<Executor>,
         log: Option<Log>,
     ) -> Result<Arc<Self>, ConfigError> {
-        let parent = &executor.config().parent_env;
-        let environment = |name: &str| match parent {
-            Some(variables) => variables.get(name).map(Into::into),
-            None => std::env::var_os(name),
-        };
         Ok(Arc::new(Self {
-            servers: options.resolve(&environment)?,
+            servers: options.resolve(&|name| executor.parent_var(name))?,
             executor,
             log,
             options,
@@ -192,9 +192,31 @@ impl LanguageServers {
         crate::tools::all(self)
     }
 
-    /// Stop the servers of the disposable workspaces of `run`, and wait until they are gone.
+    /// Stop the servers of the disposable workspaces of `run`, and wait until they are gone. The
+    /// questions about these workspaces that have no answer yet fail.
     pub async fn release(&self, run: &RunId) {
+        let asked = lock(&self.state).released.remove(run);
+        if let Some(released) = asked.and_then(|asked| asked.upgrade()) {
+            released.store(true, Ordering::Relaxed);
+            // Some may wait for a server to make room.
+            self.changed.notify_waiters();
+        }
         self.stop_where(|owner| owner.0 == *run).await;
+    }
+
+    /// [`Subject::released`] of a new question about a workspace of `owner`.
+    pub(crate) fn released(&self, owner: Option<&(RunId, WorkspaceId)>) -> Arc<AtomicBool> {
+        let Some((run, _)) = owner else {
+            return Arc::default();
+        };
+        let runs = &mut lock(&self.state).released;
+        runs.retain(|_, released| released.strong_count() > 0);
+        let asked = runs.get(run).and_then(Weak::upgrade);
+        asked.unwrap_or_else(|| {
+            let released = Arc::default();
+            runs.insert(run.clone(), Arc::downgrade(&released));
+            released
+        })
     }
 
     /// Stop every server, and answer no further question. The tasks added to `stops` end when the
@@ -281,8 +303,7 @@ impl LanguageServers {
             let told = tokio::time::timeout_at(subject.wait, told).await;
             let Ok(told) = told else {
                 let what = "is busy with another question";
-                let note = format!("{} {what}; use workspace.search, or ask again", server.name);
-                return Err(Stop::Note(note));
+                return Err(Stop::Note(format!("{} {what}; {LATER}", server.name)));
             };
             let Some(synced) = told? else { continue };
             let turn = Turn {
@@ -291,7 +312,7 @@ impl LanguageServers {
                 workspace: subject.workspace.clone(),
                 until: subject.until,
             };
-            // The server may load again because of what it was told.
+            // The server may load again because of what it was told, or has not read it yet.
             session.ready(subject.wait).await?;
             if wide {
                 let loose = turn.loose().await?;
@@ -331,7 +352,7 @@ impl LanguageServers {
                 let most = self.options.max_running;
                 return Err(Stop::Note(format!(
                     "{most} language servers are running and busy, and no more may run at the \
-                     same time; use workspace.search, or ask again later"
+                     same time; {LATER}"
                 )));
             }
         }
@@ -350,7 +371,10 @@ impl LanguageServers {
             return Err(failed("the language servers were stopped".to_owned()));
         }
         if let Some(owner) = &subject.owner {
-            if state.closing.contains(owner) {
+            let closing = |(run, id): &(RunId, Option<WorkspaceId>)| {
+                *run == owner.0 && id.as_ref().is_none_or(|id| *id == owner.1)
+            };
+            if subject.released.load(Ordering::Relaxed) || state.closing.iter().any(closing) {
                 return Err(errors::not_found(
                     "workspace",
                     "workspace",
@@ -417,7 +441,7 @@ impl LanguageServers {
     fn bury(&self, key: &Key, session: &Session) {
         let mut state = lock(&self.state);
         state.sessions.remove(key);
-        if let Some(End::Exited | End::Fault(_) | End::Start(_)) = session.end() {
+        if let Some(End::Exited | End::Fault(_) | End::Start(_) | End::Mute(_)) = session.end() {
             let early = state.early.entry(key.clone()).or_default();
             early.ended(session.born.elapsed(), Instant::now());
         }
@@ -476,11 +500,12 @@ struct Guard {
     workspaces: Arc<dyn WorkspaceProvider>,
 }
 
-/// While it lives, no server is started for the workspace.
-struct Closing<'a>(&'a LanguageServers, (RunId, WorkspaceId));
+/// While it lives, no server is started for the workspace, or for those of the run without an ID.
+struct Closing<'a>(&'a LanguageServers, (RunId, Option<WorkspaceId>));
 
 impl<'a> Closing<'a> {
-    fn new(servers: &'a LanguageServers, workspace: (RunId, WorkspaceId)) -> Self {
+    fn new(servers: &'a LanguageServers, run: &RunId, id: Option<&WorkspaceId>) -> Self {
+        let workspace = (run.clone(), id.cloned());
         lock(&servers.state).closing.push(workspace.clone());
         Self(servers, workspace)
     }
@@ -502,13 +527,14 @@ impl WorkspaceProvider for Guard {
     }
 
     async fn discard(&self, run: &RunId, id: &WorkspaceId) -> Result<(), ErrorObject> {
-        let workspace = (run.clone(), id.clone());
-        let closing = Closing::new(&self.servers, workspace);
-        self.servers.stop_where(|owner| *owner == closing.1).await;
+        let _closing = Closing::new(&self.servers, run, Some(id));
+        let belongs = |owner: &(RunId, WorkspaceId)| (&owner.0, &owner.1) == (run, id);
+        self.servers.stop_where(belongs).await;
         self.workspaces.discard(run, id).await
     }
 
     async fn release_run(&self, run: &RunId) -> Result<bool, ErrorObject> {
+        let _closing = Closing::new(&self.servers, run, None);
         self.servers.release(run).await;
         self.workspaces.release_run(run).await
     }

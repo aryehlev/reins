@@ -31,6 +31,15 @@ const TESTS: &[Test] = &[
         name: "a_launched_server_that_exits_while_starting_says_how",
         run: linux::a_launched_server_that_exits_while_starting_says_how,
     },
+    // What a server gets when it is stopped, and what is left of it.
+    Test {
+        name: "a_launched_server_that_is_told_to_end_has_time_to_save",
+        run: linux::a_launched_server_that_is_told_to_end_has_time_to_save,
+    },
+    Test {
+        name: "a_launched_server_that_is_killed_leaves_no_child",
+        run: linux::a_launched_server_that_is_killed_leaves_no_child,
+    },
 ];
 
 #[cfg(not(target_os = "linux"))]
@@ -132,7 +141,7 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use reins_mcp::{Launcher, McpOptions, McpServer, ServerConfig};
-    use reins_tools::launch::{Launch, Limits};
+    use reins_tools::launch::{end_descendants, terminate_program, Launch, Limits};
     use serde_json::{json, Value};
 
     use super::harness::PARENT;
@@ -149,6 +158,16 @@ mod linux {
     /// The fixture server `fx`, recording in `dir`, started through this binary as launcher
     /// with `limits`; `extra` are more arguments of the fixture.
     fn launched(dir: &str, limits: Limits, extra: &[&str]) -> Arc<McpServer> {
+        launched_with(dir, limits, extra, |_| {})
+    }
+
+    /// [`launched`] with other options.
+    fn launched_with(
+        dir: &str,
+        limits: Limits,
+        extra: &[&str],
+        tweak: impl FnOnce(&mut McpOptions),
+    ) -> Arc<McpServer> {
         let mut command = vec![
             json!("python3"),
             json!(support::fixture().to_str().unwrap()),
@@ -162,7 +181,10 @@ mod linux {
         options.launcher = Some(Launcher {
             program: std::env::current_exe().unwrap(),
             args: Launch::new(limits).args(),
+            terminate: Some(terminate_program),
+            end_descendants: Some(end_descendants),
         });
+        tweak(&mut options);
         McpServer::new("fx", config, options).unwrap()
     }
 
@@ -277,5 +299,79 @@ mod linux {
             std::future::pending::<()>().await;
         });
         unreachable!("the parent waits until it is killed")
+    }
+
+    /// The process ID of a child that the server started in a session of its own.
+    async fn detached_child(server: &Arc<McpServer>) -> i32 {
+        let tool = server.tool("spawn_child").unwrap();
+        let value = support::invoke(&tool, json!({"detached": true}))
+            .await
+            .unwrap();
+        let answer = value["content"][0]["text"].as_str().unwrap();
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        answer["child"].as_i64().unwrap() as i32
+    }
+
+    /// Fail when `pid` runs on, and end it then.
+    fn ends(pid: i32, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ended(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = !ended(pid);
+        if survived {
+            kill(pid);
+        }
+        assert!(!survived, "{what} ran on");
+    }
+
+    /// The end of its input does not end this server; `SIGTERM` does, after it has saved its state.
+    /// The launcher must not get that signal: it has no handler for it and ends at once, the adapter
+    /// takes that for the end of the server, and kills what is left of its group.
+    pub fn a_launched_server_that_is_told_to_end_has_time_to_save() {
+        if !support::python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().to_str().unwrap();
+        let args = ["--linger", "--save-on-term"];
+        let child = block_on(async {
+            let server = launched_with(record, Limits::default(), &args, |options| {
+                options.stop_ms = 2_000;
+            });
+            server.start().await.unwrap();
+            let child = detached_child(&server).await;
+            assert!(!ended(child));
+            server.stop().await;
+            child
+        });
+        ends(child, "the server's child in a session of its own");
+        assert!(dir.path().join("saved").exists(), "the state was not saved");
+    }
+
+    /// A server that ignores both is killed, and so is one whose adapter goes away with its runtime:
+    /// what it started in a session of its own goes first, while the launcher still has it.
+    pub fn a_launched_server_that_is_killed_leaves_no_child() {
+        if !support::python() {
+            return;
+        }
+        for stopped in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let record = dir.path().to_str().unwrap();
+            let args = ["--linger", "--ignore-term"];
+            let (server, child) = block_on(async {
+                let server = launched(record, Limits::default(), &args);
+                server.start().await.unwrap();
+                let child = detached_child(&server).await;
+                assert!(!ended(child));
+                let pid = rlimit(&server).await["pid"].as_i64().unwrap() as i32;
+                if stopped {
+                    server.stop().await;
+                }
+                (pid, child)
+            });
+            ends(child, "the server's child in a session of its own");
+            ends(server, "the server");
+        }
     }
 }

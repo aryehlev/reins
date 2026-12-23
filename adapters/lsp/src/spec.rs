@@ -21,7 +21,8 @@ pub(crate) fn spec(question: Question) -> ToolSpec {
     let symbol = json!({
         "type": "string",
         "minLength": 1,
-        "description": "The name as it stands on that line."
+        "description": "The name as it stands on that line. Its first place there as a whole word \
+                        counts; for a later one put what is directly before it in front: \"= name\"."
     });
     let place = json!({
         "path": {"type": "string"},
@@ -44,7 +45,10 @@ pub(crate) fn spec(question: Question) -> ToolSpec {
             "code.references",
             "Find every use of the symbol on a line, its definition included, with a language \
              server. Unlike a search it finds only this symbol, not others of the same name. It \
-             does not see uses in code that is switched off (cfg) or through untyped values.",
+             does not see uses in code that is switched off (cfg) or through untyped values. \
+             also_in names the files that contain the name although the server finds no use of \
+             this symbol in them: another symbol of that name, a comment, or a use the server \
+             cannot see. Look there before you rename or remove the symbol.",
             json!({"path": path, "line": line, "symbol": symbol, "limit": limit}),
             json!(["path", "line", "symbol"]),
             "locations",
@@ -103,7 +107,7 @@ pub(crate) fn spec(question: Question) -> ToolSpec {
         "required": always,
         "additionalProperties": false,
     });
-    let output = json!({
+    let mut output = json!({
         "type": "object",
         "properties": {
             list: {"type": "array", "items": item},
@@ -115,6 +119,20 @@ pub(crate) fn spec(question: Question) -> ToolSpec {
         "required": [list, "complete", "revision"],
         "additionalProperties": false,
     });
+    if question == Question::References {
+        output["properties"]["also_in"] = json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Files that contain the name but no place of the list."
+        });
+        output["properties"]["also_in_count"] = json!({
+            "type": "integer",
+            "description": "How many such files there are, when not all are listed."
+        });
+    }
+    // The places of a symbol are in files that the arguments do not name, so a rule with `paths`
+    // must not take the path for all that the call touches.
+    let whole = matches!(question, Question::Symbols | Question::Diagnostics);
     ToolSpec {
         name: Name::new(name).expect("it is a valid name"),
         description: format!("{about} {PROMISE}"),
@@ -123,6 +141,6 @@ pub(crate) fn spec(question: Question) -> ToolSpec {
         effects: vec![EffectClass::FsRead, EffectClass::Exec],
         idempotent: true,
         isolation: Some(IsolationLevel::Process),
-        path_args: Some(vec!["/path".to_owned()]),
+        path_args: whole.then(|| vec!["/path".to_owned()]),
     }
 }

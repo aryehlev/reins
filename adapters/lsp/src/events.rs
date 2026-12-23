@@ -22,8 +22,14 @@ use crate::uri;
 const QUIET: Duration = Duration::from_millis(500);
 /// How long a server may take to say that a change makes it load again. Observed: up to 55 ms.
 const SETTLE: Duration = Duration::from_millis(300);
+/// How many settings a server may ask for at once: each may be all there are.
+const MAX_ITEMS: usize = 1000;
+/// How much of what a server reports is kept: files with diagnostics, work and registrations.
+const MAX_KEPT: usize = 50_000;
 /// How rust-analyzer says that `cargo check` could not run.
 const CHECK_FAILED: &str = "cargo check failed to start:";
+/// How the lines begin that say what else is wrong. They may come after that.
+const OTHERS: [&str; 2] = ["\nFailed to ", "\nWorkspace `"];
 
 /// Where a session is.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -58,21 +64,24 @@ pub(crate) struct Signals {
     /// The process is gone and its directory removed.
     pub gone: bool,
     pub status: Option<Status>,
-    /// How many source files it has logged to have found.
-    pub found: Option<usize>,
+    /// Whether it has logged that it found its source files.
+    pub found: bool,
     /// The tokens of the work that goes on.
     pub work: BTreeSet<String>,
-    /// How many runs of `cargo check` have begun.
+    /// How many runs of `cargo check` have begun, and when the last one did.
     pub checks: u64,
+    pub began: Instant,
     /// Why the last one that could not run could not. The status forgets it when the one of
     /// another project ends well.
     pub unchecked: Option<String>,
-    /// When the last work began, went on or ended.
+    /// When the last work began, went on or ended, or could begin because of a first file.
     pub heard: Instant,
     /// Not ready before this, whatever it says.
     pub settles: Option<Instant>,
-    /// The registrations of `textDocument/diagnostic`.
-    pub pulls: BTreeSet<String>,
+    /// How many questions of [`Session::hear`](crate::session::Session::hear) have no answer.
+    pub unheard: usize,
+    /// The requests it registered to answer after its start, by the ID of the registration.
+    pub registered: BTreeMap<String, String>,
     /// By absolute path.
     pub pushed: BTreeMap<String, Pushed>,
 }
@@ -102,12 +111,12 @@ impl Signals {
     /// When the server can be asked.
     pub fn ready(&self, ready: Ready, now: Instant) -> When {
         let quiet = match (ready, &self.status) {
-            _ if self.stage != Stage::Up => return When::Event,
+            _ if self.stage != Stage::Up || self.unheard > 0 => return When::Event,
             (Ready::Status, None) => return When::Event,
             (Ready::Status | Ready::Quiet, Some(status)) if !status.quiescent => {
                 return When::Event
             }
-            (Ready::Log, _) if self.found.is_none() => return When::Event,
+            (Ready::Log, _) if !self.found => return When::Event,
             (Ready::Quiet, None) if !self.work.is_empty() => return When::Event,
             (Ready::Quiet, None) => Some(self.heard + QUIET),
             _ => None,
@@ -120,6 +129,11 @@ impl Signals {
     /// count until it had time to say so.
     pub fn settle(&mut self) {
         self.settles = Some(Instant::now() + SETTLE);
+    }
+
+    /// Whether the server registered to answer `method`.
+    pub fn answers(&self, method: &str) -> bool {
+        self.registered.values().any(|answered| answered == method)
     }
 
     /// Whether a run of `cargo check` goes on.
@@ -149,13 +163,15 @@ impl Events {
             stage: Stage::Starting,
             gone: false,
             status: None,
-            found: None,
+            found: false,
             work: BTreeSet::new(),
             checks: 0,
+            began: Instant::now(),
             unchecked: None,
             heard: Instant::now(),
             settles: None,
-            pulls: BTreeSet::new(),
+            unheard: 0,
+            registered: BTreeMap::new(),
             pushed: BTreeMap::new(),
         };
         Self {
@@ -204,14 +220,16 @@ impl Events {
                     .is_none_or(|health| health == "ok");
                 let message = params["message"].as_str().unwrap_or("no reason given");
                 let (message, check) = match message.split_once(CHECK_FAILED) {
-                    // What cargo said comes last.
                     Some((before, said)) => {
+                        let others = OTHERS.iter().filter_map(|start| said.find(start));
+                        let (said, after) = said.split_at(others.min().unwrap_or(said.len()));
+                        // What cargo itself said comes last.
                         let said = said.rsplit("error: ").next().unwrap_or(said);
-                        (before, said.split("help: ").next())
+                        (format!("{before}{after}"), said.split("help: ").next())
                     }
-                    None => (message, None),
+                    None => (message.to_owned(), None),
                 };
-                let message = one_line(message);
+                let message = one_line(&message);
                 let status = Status {
                     quiescent: params["quiescent"].as_bool().unwrap_or(true),
                     trouble: (!well && !(message.is_empty() && check.is_some())).then_some(message),
@@ -229,9 +247,8 @@ impl Events {
                 });
             }
             "window/logMessage" => {
-                if let Some(found) = params["message"].as_str().and_then(source_files) {
-                    self.signals
-                        .send_modify(|signals| signals.found = Some(found));
+                if params["message"].as_str().is_some_and(is_found) {
+                    self.signals.send_modify(|signals| signals.found = true);
                 }
             }
             "textDocument/publishDiagnostics" => {
@@ -259,7 +276,10 @@ impl Events {
             signals.heard = Instant::now();
             match kind {
                 "begin" => {
-                    signals.checks += u64::from(is_check(&token));
+                    if is_check(&token) {
+                        signals.checks += 1;
+                        signals.began = signals.heard;
+                    }
                     signals.work.insert(token);
                 }
                 "end" => {
@@ -270,19 +290,29 @@ impl Events {
         });
     }
 
+    /// Whether the server has reported more than is kept.
+    pub fn overflows(&self) -> bool {
+        let signals = self.signals.borrow();
+        signals.pushed.len() + signals.work.len() + signals.registered.len() > MAX_KEPT
+    }
+
     /// The answer to a request of the server, or a code and a message. The server only ever
     /// changes what it holds in memory: edits are refused.
     pub fn asked(&self, method: &str, params: &Value) -> Result<Value, (i64, &'static str)> {
-        let registrations = |member: &str| -> Vec<String> {
+        let registrations = |member: &str| -> Vec<(String, String)> {
             let items = params[member].as_array().into_iter().flatten();
+            let method = |item: &Value| item["method"].as_str().map(str::to_owned);
             items
-                .filter(|item| item["method"] == "textDocument/diagnostic")
-                .map(|item| item["id"].to_string())
+                .filter_map(|item| Some((item["id"].to_string(), method(item)?)))
                 .collect()
         };
         match method {
             "workspace/configuration" => {
-                let items = params["items"].as_array().into_iter().flatten();
+                let items = params["items"].as_array();
+                if items.is_some_and(|items| items.len() > MAX_ITEMS) {
+                    return Err((-32602, "it asks for too many settings at once"));
+                }
+                let items = items.into_iter().flatten();
                 let setting = |item: &Value| {
                     let mut value = section(&self.settings, item["section"].as_str());
                     let folder = item["scopeUri"].as_str();
@@ -298,7 +328,7 @@ impl Events {
             "client/registerCapability" => {
                 let added = registrations("registrations");
                 self.signals
-                    .send_modify(|signals| signals.pulls.extend(added));
+                    .send_modify(|signals| signals.registered.extend(added));
                 Ok(Value::Null)
             }
             "client/unregisterCapability" => {
@@ -306,7 +336,9 @@ impl Events {
                 let mut removed = registrations("unregisterations");
                 removed.extend(registrations("unregistrations"));
                 self.signals.send_modify(|signals| {
-                    signals.pulls.retain(|id| !removed.contains(id));
+                    for (id, _) in &removed {
+                        signals.registered.remove(id);
+                    }
                 });
                 Ok(Value::Null)
             }
@@ -330,14 +362,11 @@ pub(crate) fn is_problem(item: &Value) -> bool {
     item["severity"].as_u64().is_none_or(|level| level <= 2)
 }
 
-/// The number in pyright's `Found 12 source files` and `No source files found`.
-fn source_files(message: &str) -> Option<usize> {
-    if message.starts_with("No source files found") {
-        return Some(0);
-    }
-    let (number, rest) = message.strip_prefix("Found ")?.split_once(' ')?;
-    rest.starts_with("source file")
-        .then(|| number.parse().ok())?
+/// Whether it is pyright's `Found 12 source files` or `No source files found`.
+fn is_found(message: &str) -> bool {
+    let number = message.strip_prefix("Found ").unwrap_or_default();
+    let number = number.trim_start_matches(|c: char| c.is_ascii_digit());
+    message.starts_with("No source files found") || number.starts_with(" source file")
 }
 
 #[cfg(test)]
@@ -404,8 +433,13 @@ mod tests {
         assert_eq!(said(failed.to_owned()), (None, no_lock.clone()));
         assert_eq!(
             said(format!("a\n{failed}")),
-            (Some("a".to_owned()), no_lock)
+            (Some("a".to_owned()), no_lock.clone())
         );
+        // What it knows is not all when it could not load the project either.
+        let metadata = "Failed to read Cargo metadata with dependencies for `/w/Cargo.toml`: x";
+        let (trouble, check) = said(format!("{failed}{metadata}\n\nWorkspace `w` is old\n\n"));
+        assert_eq!(trouble.unwrap(), format!("{metadata} Workspace `w` is old"));
+        assert_eq!(check, no_lock);
     }
 
     #[test]
@@ -435,16 +469,15 @@ mod tests {
     #[test]
     fn the_log_line_of_pyright_makes_it_ready() {
         for (message, found) in [
-            ("Found 12 source files", Some(12)),
-            ("Found 1 source file", Some(1)),
-            ("No source files found.", Some(0)),
-            ("Found no configuration", None),
-            ("Loading", None),
+            ("Found 12 source files", true),
+            ("Found 1 source file", true),
+            ("No source files found.", true),
+            ("Found no configuration", false),
+            ("Loading", false),
         ] {
             let events = events();
             events.told("window/logMessage", &json!({ "message": message }));
-            assert_eq!(events.signals.borrow().found, found, "{message}");
-            assert_eq!(ready(&events, Ready::Log, 0), found.is_some());
+            assert_eq!(ready(&events, Ready::Log, 0), found, "{message}");
         }
     }
 
@@ -457,6 +490,12 @@ mod tests {
             ask("workspace/configuration", items).unwrap(),
             json!([{"level": 1}, null, {"python": {"analysis": {"level": 1}}}])
         );
+        let many = |count: usize| {
+            let items = json!({"items": vec![json!({}); count]});
+            ask("workspace/configuration", items).map(|answer| answer.as_array().unwrap().len())
+        };
+        assert_eq!(many(1000), Ok(1000));
+        assert_eq!(many(1001).unwrap_err().0, -32602);
         let edit = ask("workspace/applyEdit", json!({})).unwrap();
         assert_eq!(edit["applied"], false);
         assert_eq!(
@@ -482,6 +521,7 @@ mod tests {
         .unwrap();
         let old = json!({"unregisterations": [pull("1")]});
         ask("client/unregisterCapability", old).unwrap();
-        assert_eq!(events.signals.borrow().pulls.len(), 1);
+        assert!(events.signals.borrow().answers("textDocument/diagnostic"));
+        assert_eq!(events.signals.borrow().registered.len(), 1);
     }
 }

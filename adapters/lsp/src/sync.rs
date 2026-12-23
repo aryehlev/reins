@@ -14,27 +14,32 @@ use reins_core::error::errors;
 use reins_core::workspace::Workspace;
 use reins_protocol::ident::{Digest, RevisionId};
 use reins_protocol::ErrorObject;
-use reins_tools::objects::{digest_of_hex, Kind};
+use reins_tools::objects::Kind;
 use reins_tools::DirWorkspace;
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
 use tokio::sync::OwnedRwLockReadGuard;
 use tokio::time::Instant;
 
+use crate::check::Check;
 use crate::events::Signals;
-use crate::preset::{Open, Projects};
-use crate::projects::{descriptions, directories, file_name, nearest, representatives, shared};
-use crate::session::{lock, Session};
-use crate::text::without_mark;
+use crate::installed::Installed;
+use crate::preset::{Open, Projects, Ready};
+use crate::projects::{
+    descriptions, directories, file_name, nearest, parent, representatives, shared,
+};
+use crate::session::{lock, Edits, Session};
+use crate::text::{end_of, without_mark};
 
 /// How many projects of one workspace a server is told of.
 pub(crate) const MAX_PROJECTS: usize = 50;
 /// The largest file whose text is read, and sent to a server.
 pub(crate) const MAX_TEXT_BYTES: u64 = 2 << 20;
+/// What a file is whose text is not read.
+pub(crate) const UNREADABLE: &str = "is larger than 2 MiB or not UTF-8 text";
 /// With more changes than this at once, starting the server again is quicker than telling it.
 const MAX_CHANGES: usize = 500;
 /// How many documents stay open.
-const MAX_OPEN: usize = 100;
+pub(crate) const MAX_OPEN: usize = 100;
 /// How much earlier than the clock the time of a change may be.
 const CLOCK: Duration = Duration::from_millis(20);
 
@@ -55,19 +60,16 @@ pub(crate) struct Synced {
     pub shared: BTreeSet<String>,
     /// The handled files outside of every project.
     pub strays: Vec<String>,
-    /// How many files the server handles there were when it was started.
-    pub at_start: usize,
     /// The handled files that have changed since.
     pub changed: BTreeSet<String>,
-    /// When the server was last told something.
+    /// When the server was last told of a change.
     pub told: Option<Instant>,
-    /// Counts the times files came or went.
-    pub structure: u64,
+    /// Counts the times the files were not what they had been.
+    pub changes: u64,
     /// The file that is kept open for each project, so that the server keeps the project loaded.
     pub anchors: Option<BTreeMap<String, String>>,
     open: HashMap<String, Document>,
-    /// When packages were last installed, as far as the directories tell.
-    installed: Vec<Option<SystemTime>>,
+    installed: Installed,
 }
 
 /// An open document.
@@ -78,11 +80,17 @@ struct Document {
     used: AtomicU64,
     /// When the server was last given its text.
     sent: Option<Instant>,
+    /// The [end](end_of) of that text.
+    end: Option<(usize, usize)>,
 }
 
 impl Synced {
     pub fn is_open(&self, path: &str) -> bool {
         self.open.contains_key(path)
+    }
+
+    pub fn has_open(&self) -> bool {
+        !self.open.is_empty()
     }
 
     /// When the server was last told something that may change the diagnostics of `path`.
@@ -138,6 +146,8 @@ struct Plan {
     anchors: BTreeMap<String, String>,
     /// Whether the server may load its projects again.
     reloads: bool,
+    /// Whether it is told to, because something was [missing](Session::missing).
+    retry: bool,
     /// The next value of [`Session::loading`].
     since: Option<SystemTime>,
 }
@@ -157,15 +167,20 @@ pub(crate) async fn text_at(
     path: &str,
     digest: &Digest,
 ) -> Result<Option<String>, ErrorObject> {
+    let bytes = bytes_at(workspace, revision, path, digest).await?;
+    Ok(bytes.and_then(|bytes| String::from_utf8(bytes).ok()))
+}
+
+/// Like [`text_at`], also of a file that is not UTF-8.
+pub(crate) async fn bytes_at(
+    workspace: &dyn Workspace,
+    revision: &RevisionId,
+    path: &str,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, ErrorObject> {
     // The file itself is nearly always still the one of the revision, and quicker to read.
     let now = workspace.read_limited(path, MAX_TEXT_BYTES).await;
-    let same = |bytes: &[u8]| {
-        let hex: String = Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        digest_of_hex(&hex) == *digest
-    };
+    let same = |bytes: &[u8]| reins_core::hash::digest(bytes) == *digest;
     let read = match now {
         Ok(Some((bytes, size))) if size == bytes.len() as u64 && same(&bytes) => {
             Some((bytes, size))
@@ -177,7 +192,7 @@ pub(crate) async fn text_at(
     };
     Ok(read
         .filter(|(bytes, size)| *size == bytes.len() as u64)
-        .and_then(|(bytes, _)| String::from_utf8(bytes).ok()))
+        .map(|(bytes, _)| bytes))
 }
 
 impl Session {
@@ -192,8 +207,7 @@ impl Session {
         Ok(Synced {
             shared,
             strays: self.strays(&files, &projects),
-            at_start: files.keys().filter(|path| self.handles(path)).count(),
-            installed: self.installed(&projects),
+            installed: self.installed(&files, &projects),
             revision: Some(revision),
             files,
             projects,
@@ -201,8 +215,19 @@ impl Session {
         })
     }
 
-    fn handles(&self, path: &str) -> bool {
+    pub fn handles(&self, path: &str) -> bool {
         self.server.language(path).is_some()
+    }
+
+    /// Those of `files` with code of the workspace that the server can be asked about: no links,
+    /// and no copies that a Go module has of its dependencies.
+    pub fn sources<'a>(&'a self, files: &'a Files) -> impl Iterator<Item = &'a String> {
+        let go = self.server.traits.projects == Projects::Go;
+        let vendored = move |path: &str| go && parent(path).split('/').any(|dir| dir == "vendor");
+        files.iter().filter_map(move |(path, (kind, _))| {
+            let source = *kind != Kind::Link && self.handles(path) && !vendored(path);
+            source.then_some(path)
+        })
     }
 
     /// [`Synced::projects`] and [`Synced::shared`].
@@ -228,27 +253,6 @@ impl Session {
     fn strays(&self, files: &Files, projects: &[String]) -> Vec<String> {
         let outside = |path: &&String| self.handles(path) && nearest(projects, path).is_none();
         files.keys().filter(outside).cloned().collect()
-    }
-
-    /// When packages were installed for the projects. They are not content of a workspace, so
-    /// nothing else shows that they came.
-    fn installed(&self, projects: &[String]) -> Vec<Option<SystemTime>> {
-        if self.server.traits.projects != Projects::TypeScript {
-            return Vec::new();
-        }
-        let root = Path::new(&self.root);
-        let dirs = std::iter::once("").chain(projects.iter().map(String::as_str));
-        let modules = dirs
-            .take(MAX_PROJECTS)
-            .map(|dir| root.join(dir).join("node_modules"));
-        let marks = modules.flat_map(|dir| [dir.join(".package-lock.json"), dir]);
-        marks
-            .map(|mark| {
-                std::fs::metadata(mark)
-                    .and_then(|found| found.modified())
-                    .ok()
-            })
-            .collect()
     }
 
     /// Tell the server what has changed in `workspace` and open the files `open`. `None` when it
@@ -278,17 +282,31 @@ impl Session {
         if let Look::Same(synced) = look {
             return Ok(Some(synced));
         }
-        if !matches!(&look, Look::Differs(plan) if plan.same) {
-            // Dropped, it ends: it is about files that are no longer there.
-            lock(&self.check).take();
-        }
-        // Waits for the questions about the last revision.
+        // Dropped, a check ends: it is about files that are no longer there.
+        let changed = !matches!(&look, Look::Differs(plan) if plan.same);
+        let end_check = || changed.then(|| lock(&self.check).take());
+        end_check();
+        // Waits for the questions about the last revision, which may start a check of it.
         let mut synced = self.synced.clone().write_owned().await;
+        end_check();
         let Look::Differs(plan) = look else {
             self.begin_stop();
             return Ok(None);
         };
+        let sent = plan.texts.iter().rfind(|(_, text)| text.is_some());
+        let sent = sent.map(|(path, _)| path.clone());
+        let hears = match self.server.traits.ready {
+            Ready::Status => plan.reloads,
+            Ready::Quiet => sent.is_some(),
+            Ready::Waits | Ready::Log => false,
+        };
+        let cargo = self.server.traits.projects == Projects::Cargo;
+        let first = (plan.retry && cargo).then_some("rust-analyzer/reloadWorkspace");
         self.send(&mut synced, plan).await;
+        let about = sent.or_else(|| self.sources(&synced.files).next().cloned());
+        if let (true, Some(path)) = (hears, about) {
+            self.hear(&path, first);
+        }
         Ok(Some(synced.downgrade()))
     }
 
@@ -298,6 +316,9 @@ impl Session {
         let looked = SystemTime::now();
         let (revision, files) = directory.manifest().await?;
         let synced = self.synced.clone().read_owned().await;
+        if self.installed(&files, &synced.projects) != synced.installed {
+            return Ok(Look::Again);
+        }
         let mut changes = differences(&synced.files, &files);
         self.touched_while_loading(&files, &mut changes);
         if !changes.is_empty() {
@@ -307,10 +328,13 @@ impl Session {
                 changes.entry(path.clone()).or_insert(Change::Changed);
             }
         }
+        // While a check goes on, others may see that something is missing, too.
+        let running = lock(&self.check).as_ref().is_some_and(Check::running);
+        let retry = !running && self.missing.swap(false, Ordering::Relaxed);
         let moved = changes.values().any(|how| *how != Change::Changed);
         let anchors = match &synced.anchors {
             Some(anchors) if !moved => anchors.clone(),
-            kept => self.anchors(&files, &synced.projects, kept.as_ref()),
+            _ => self.anchors(directory, &revision, &files, &synced).await?,
         };
 
         let needed: Vec<&String> = open.iter().chain(anchors.values()).collect();
@@ -320,7 +344,7 @@ impl Session {
         let missing =
             |path: &&String| !synced.open.contains_key(*path) && files.contains_key(*path);
         let mut send: BTreeSet<&String> = needed.into_iter().filter(missing).collect();
-        if changes.is_empty() && send.is_empty() {
+        if changes.is_empty() && send.is_empty() && !retry {
             *lock(&self.loading) = (!answered).then_some(looked);
             return Ok(Look::Same(synced));
         }
@@ -337,7 +361,6 @@ impl Session {
             || (traits.restarts && structural)
             || projects != synced.projects
             || shared != synced.shared
-            || self.installed(&projects) != synced.installed
         {
             return Ok(Look::Again);
         }
@@ -357,13 +380,14 @@ impl Session {
             texts.insert(path.clone(), text);
         }
         Ok(Look::Differs(Plan {
-            same: synced.revision.as_ref() == Some(&revision),
+            same: !retry && synced.revision.as_ref() == Some(&revision),
+            retry,
             texts,
             revision,
             files,
             changes,
             anchors,
-            reloads: moved || structural,
+            reloads: moved || structural || retry,
             since: (!answered).then_some(looked),
         }))
     }
@@ -371,7 +395,12 @@ impl Session {
     /// Nothing in here fails or gives up. When the server is gone, nothing is sent, and nobody
     /// asks it.
     async fn send(&self, synced: &mut Synced, plan: Plan) {
-        let connection = &self.link().connection;
+        let link = self.link();
+        let connection = &link.connection;
+        if !plan.changes.is_empty() {
+            // Before the first message: the server may answer it before the last one is sent.
+            synced.told = Some(Instant::now());
+        }
         let gone = |path: &String| plan.changes.get(path) == Some(&Change::Deleted);
         let closed: Vec<String> = synced
             .open
@@ -386,9 +415,15 @@ impl Session {
         let there = |path: &String| Path::new(&self.root).join(path).symlink_metadata().is_ok();
         let events = plan.changes.iter();
         let events = events.filter(|(path, _)| !(gone(path) && there(path)));
-        let events: Vec<Value> = events
+        let mut events: Vec<Value> = events
             .map(|(path, how)| json!({"uri": self.uri(path), "type": *how as u8}))
             .collect();
+        if plan.retry && self.server.traits.projects == Projects::Go {
+            // It reads no file again whose text is the same, but loads everything when it is told
+            // of this one, whether there is one or not.
+            let uri = self.uri("vendor/modules.txt");
+            events.push(json!({"uri": uri, "type": Change::Changed as u8}));
+        }
         if !events.is_empty() {
             let params = json!({ "changes": events });
             let method = "workspace/didChangeWatchedFiles";
@@ -397,7 +432,20 @@ impl Session {
         for (path, text) in &plan.texts {
             let Some(text) = text else { continue };
             let text = without_mark(text);
+            let mut change = json!({ "text": text });
+            if let (Edits::Range | Edits::Reopen, Some(open)) = (link.edits, synced.open.get(path))
+            {
+                match open.end.filter(|_| link.edits == Edits::Range) {
+                    Some((line, character)) => {
+                        let end = json!({"line": line, "character": character});
+                        let start = json!({"line": 0, "character": 0});
+                        change["range"] = json!({"start": start, "end": end});
+                    }
+                    None => self.close(synced, path).await,
+                }
+            }
             let document = synced.open.entry(path.clone()).or_default();
+            document.end = end_of(text, link.utf8);
             document.version += 1;
             document.sent = Some(Instant::now());
             document.used.store(self.tick(), Ordering::Relaxed);
@@ -413,10 +461,13 @@ impl Session {
             } else {
                 let params = json!({
                     "textDocument": {"uri": self.uri(path), "version": version},
-                    "contentChanges": [{ "text": text }],
+                    "contentChanges": [change],
                 });
                 connection.notify("textDocument/didChange", params).await;
             }
+        }
+        if self.server.traits.unknown() {
+            self.saved(synced, &plan).await;
         }
         // The text the server has of a document is the one of the file, so it can be closed.
         let kept: BTreeSet<&String> = plan.anchors.values().chain(plan.texts.keys()).collect();
@@ -431,10 +482,9 @@ impl Session {
 
         if plan.reloads {
             self.events.signals.send_modify(Signals::settle);
-            synced.structure += 1;
         }
         if !plan.changes.is_empty() {
-            synced.told = Some(Instant::now());
+            synced.changes += 1;
             synced.strays = self.strays(&plan.files, &synced.projects);
             let changed = plan.changes.into_keys().filter(|path| self.handles(path));
             synced.changed.extend(changed);
@@ -444,6 +494,28 @@ impl Session {
         synced.revision = Some(plan.revision);
         synced.files = plan.files;
         *lock(&self.loading) = plan.since;
+    }
+
+    /// Say that the changed files were saved: some servers look only then at what a change means
+    /// for other files. When none of them is open, any other document serves for that.
+    async fn saved(&self, synced: &Synced, plan: &Plan) {
+        let link = self.link();
+        let Some(with_text) = link.saves.filter(|_| !plan.changes.is_empty()) else {
+            return;
+        };
+        let open = |path: &&String| synced.is_open(path);
+        let mut saved: Vec<&String> = plan.changes.keys().filter(open).collect();
+        if saved.is_empty() && !with_text {
+            saved.extend(synced.open.keys().next());
+        }
+        for path in saved {
+            let mut params = json!({"textDocument": {"uri": self.uri(path)}});
+            if let (true, Some(Some(text))) = (with_text, plan.texts.get(path)) {
+                params["text"] = without_mark(text).into();
+            }
+            let method = "textDocument/didSave";
+            link.connection.notify(method, params).await;
+        }
     }
 
     async fn close(&self, synced: &mut Synced, path: &str) {
@@ -478,23 +550,33 @@ impl Session {
     }
 
     /// The file to keep open for each project, for a server that forgets a project without one.
-    fn anchors(
+    async fn anchors(
         &self,
+        directory: &DirWorkspace,
+        revision: &RevisionId,
         files: &Files,
-        projects: &[String],
-        kept: Option<&BTreeMap<String, String>>,
-    ) -> BTreeMap<String, String> {
+        synced: &Synced,
+    ) -> Result<BTreeMap<String, String>, ErrorObject> {
         if self.server.traits.projects != Projects::TypeScript {
-            return BTreeMap::new();
+            return Ok(BTreeMap::new());
         }
-        let handled = files
-            .iter()
-            .filter(|(path, (kind, _))| *kind != Kind::Link && self.handles(path));
-        let none = BTreeMap::new();
-        representatives(
-            handled.map(|(path, _)| path),
-            projects,
-            kept.unwrap_or(&none),
-        )
+        let mut handled: BTreeSet<&String> = self.sources(files).collect();
+        let kept = synced.anchors.clone().unwrap_or_default();
+        loop {
+            let anchors = representatives(handled.iter().copied(), &synced.projects, &kept);
+            let count = handled.len();
+            for path in anchors
+                .values()
+                .filter(|path| !synced.open.contains_key(*path))
+            {
+                let (_, digest) = &files[path];
+                if text_at(directory, revision, path, digest).await?.is_none() {
+                    handled.remove(path);
+                }
+            }
+            if handled.len() == count {
+                return Ok(anchors);
+            }
+        }
     }
 }

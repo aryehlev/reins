@@ -715,12 +715,17 @@ fn kill_group(leader: Option<u32>) {
 #[cfg(not(unix))]
 fn kill_group(_leader: Option<u32>) {}
 
-/// Kills the worker's process group when dropped while armed: if the task that owns the worker
-/// is dropped (the runtime is going away), nothing the worker started outlives it.
+/// Kills the worker's descendants and its process group, as [`kill_worker`] does, when dropped
+/// while armed: if the task that owns the worker is dropped (the runtime is going away), nothing
+/// the worker started outlives it. It must be dropped before the worker's [`Child`], which kills
+/// the launcher.
 struct GroupGuard(Option<u32>);
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            reins_tools::launch::end_descendants(pid);
+        }
         kill_group(self.0.take());
     }
 }
@@ -731,7 +736,7 @@ const STDERR_FLUSH: Duration = Duration::from_millis(500);
 /// Read the worker's output until it ends, then wait for the process (or kill it), then for
 /// the rest of its standard error.
 async fn read(
-    child: Child,
+    mut child: Child,
     stdout: ChildStdout,
     stderr: Option<JoinHandle<()>>,
     peer: Arc<Peer>,
@@ -741,7 +746,7 @@ async fn read(
 ) {
     let mut guard = GroupGuard(child.id());
     let requests = Tasks::default();
-    supervise(child, stdout, peer, outbox, &requests, kill, log).await;
+    supervise(&mut child, stdout, peer, outbox, &requests, kill, log).await;
     guard.0 = None;
     // Nobody is left to take the answers.
     requests.end(tokio::time::Instant::now()).await;
@@ -751,7 +756,7 @@ async fn read(
 }
 
 async fn supervise(
-    mut child: Child,
+    child: &mut Child,
     mut stdout: ChildStdout,
     peer: Arc<Peer>,
     outbox: Outbox,
@@ -839,14 +844,14 @@ async fn supervise(
         format!("{} exited", peer.label()),
     ));
     if killed {
-        kill_worker(&mut child).await;
+        kill_worker(child).await;
         return;
     }
     // The group of the worker is still reserved while the exited worker is not reaped: kill what
     // is left of it first, then reap.
     let group = child.id();
     tokio::select! {
-        status = exited(&mut child) => {
+        status = exited(child) => {
             kill_group(group);
             if let Ok(status) = child.wait().await {
                 log.say(format_args!("{} exited: {status}", peer.label()));
@@ -854,7 +859,7 @@ async fn supervise(
             let _ = status;
         }
         () = kill.notified() => {
-            kill_worker(&mut child).await;
+            kill_worker(child).await;
         }
     }
 }

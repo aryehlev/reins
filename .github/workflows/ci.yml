@@ -202,7 +202,11 @@ jobs:
       - name: Install the servers
         run: |
           # rust-analyzer is the one of the Rust toolchain. Without rust-src it would download that at its first start.
-          rustup component add rust-analyzer rust-src
+          rustup toolchain install 1.100.1 --profile minimal --component rust-analyzer,rust-src
+          rustup default 1.100.1
+          # clangd stands for the servers without a preset. Its version is the one of the image.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clangd
           servers="$RUNNER_TEMP/language-servers"
           GOBIN="$servers" go install golang.org/x/tools/gopls@v0.20.0
           npm install --prefix "$servers" --ignore-scripts --no-audit --no-fund \

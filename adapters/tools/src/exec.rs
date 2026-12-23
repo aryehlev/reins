@@ -21,8 +21,10 @@
 //!   launcher it is reached all the same at the `none` and `process` levels: the launcher is
 //!   a child subreaper and kills every descendant when the command ends, and at the deadline
 //!   and on cancellation the executor has every descendant of the launcher killed
-//!   ([`crate::launch::end_descendants`]) before it kills the group. Without a launcher, and
-//!   on macOS, such a child can outlive the command. At the `sandbox` level the command runs
+//!   ([`crate::launch::end_descendants`]) before it kills the group. On Linux without a
+//!   launcher the executor does the same with the descendants of a command that still runs;
+//!   such a child can outlive a command that ended by itself or by `SIGTERM`, and so can one
+//!   whose own parent has ended. On macOS it can always. At the `sandbox` level the command runs
 //!   as PID 1 of its own PID namespace, and every process in it is killed when the command
 //!   ends. On Windows the command's tree is in a kill-on-close job object (`reins-sys`), the
 //!   launcher's or, without a launcher, one of its own assigned right after it starts;
@@ -556,8 +558,9 @@ impl Executor {
         }
     }
 
-    /// A variable of the parent environment (not of the commands' scrubbed one).
-    fn parent_var(&self, name: &str) -> Option<OsString> {
+    /// A variable of the parent environment ([`ExecConfig::parent_env`], else the one of this
+    /// process), not of the commands' scrubbed one.
+    pub fn parent_var(&self, name: &str) -> Option<OsString> {
         match &self.config.parent_env {
             Some(parent) => parent.get(name).map(OsString::from),
             None => std::env::var_os(name),
@@ -604,6 +607,17 @@ impl Executor {
         env
     }
 
+    /// The file that is started for `command`: its program, if that has a `/`, relative to its
+    /// working directory, else looked up on the `PATH` that it gets (its own, else the one of
+    /// [`ExecConfig::env`], else the inherited one). On Windows the rules of [`resolve_windows`]
+    /// apply.
+    pub fn find_program(&self, command: &Command) -> Result<PathBuf, ExecError> {
+        let Some(program) = command.argv.first() else {
+            return Err(ExecError::Invalid("the command is empty".to_owned()));
+        };
+        find_program_from(program, &command.cwd, &self.environment(&command.env))
+    }
+
     /// Check `command` and start it with `stdin` as its standard input and its output piped: the
     /// one way [`run`](Self::run) and [`start`](Self::start) start a program.
     async fn spawn(
@@ -612,9 +626,6 @@ impl Executor {
         stdin: Stdio,
         cancel: &CancelToken,
     ) -> Result<Running, ExecError> {
-        let Some(program) = command.argv.first() else {
-            return Err(ExecError::Invalid("the command is empty".to_owned()));
-        };
         for name in command.env.keys() {
             check_name(name).map_err(ExecError::Invalid)?;
         }
@@ -637,8 +648,8 @@ impl Executor {
         if cancel.is_cancelled() {
             return Err(ExecError::Cancelled);
         }
-        let env = self.environment(&command.env);
-        let resolved = find_program_from(program, &command.cwd, &env)?;
+        let resolved = self.find_program(command)?;
+        let (program, env) = (&command.argv[0], self.environment(&command.env));
         let mut process = match &self.config.launcher {
             Some(launcher) => {
                 let mut launch = Launch::new(self.config.limits);
@@ -685,6 +696,7 @@ impl Executor {
                 })?;
         Ok(Running {
             pid: child.id(),
+            #[cfg(unix)]
             launched: self.config.launcher.is_some(),
             #[cfg(windows)]
             job: match self.config.launcher {
@@ -814,6 +826,7 @@ struct Running {
     child: Child,
     pid: Option<u32>,
     /// Whether `child` is the launcher.
+    #[cfg(unix)]
     launched: bool,
     /// Windows without a launcher: the command's own kill-on-close job, closed when the command
     /// ends, is cancelled or times out. A process it starts before the assignment escapes it; the
@@ -825,17 +838,22 @@ struct Running {
 }
 
 impl Running {
-    /// The launcher's process ID. While it runs, every descendant of it must end first, those that
-    /// left the group (`setsid`) included, which were reparented to the launcher, a child
-    /// subreaper on Linux. Killing the group first would end the launcher and hand them to a
-    /// process above it.
-    fn launcher(&self) -> Option<u32> {
-        self.pid.filter(|_| self.launched)
+    /// Stop the program while [`end_descendants`](crate::launch::end_descendants) runs, which leaves
+    /// out the process it is given: when there is no launcher, that is the program itself, and it
+    /// must not start others because those it waits for end.
+    fn halt(&self) {
+        #[cfg(target_os = "linux")]
+        if !self.launched {
+            signal_group(self.pid, rustix::process::Signal::STOP);
+        }
     }
 
-    /// End the command while it runs, with everything it started.
+    /// End the command while it runs, with everything it started: its descendants first, those
+    /// that left the group (`setsid`) included. Killing the group first would hand them to a
+    /// process above it.
     async fn kill(&mut self) {
-        if let Some(pid) = self.launcher() {
+        self.halt();
+        if let Some(pid) = self.pid {
             let _ = tokio::task::spawn_blocking(move || crate::launch::end_descendants(pid)).await;
         }
         self.end();
@@ -846,13 +864,13 @@ impl Running {
     /// go to a process above it. Elsewhere it does end, and the group with it.
     #[cfg(unix)]
     async fn terminate(&self) {
-        #[cfg(target_os = "linux")]
-        if let Some(pid) = self.launcher() {
-            let _ =
-                tokio::task::spawn_blocking(move || crate::launch::terminate_program(pid)).await;
-            return;
+        match self.pid {
+            Some(pid) if self.launched => {
+                let terminate = move || crate::launch::terminate_program(pid);
+                let _ = tokio::task::spawn_blocking(terminate).await;
+            }
+            _ => signal_group(self.pid, rustix::process::Signal::TERM),
         }
-        signal_group(self.pid, rustix::process::Signal::TERM);
     }
 
     /// End the command's process group, or its job on Windows.
@@ -871,7 +889,8 @@ impl Drop for Running {
         if self.ended {
             return;
         }
-        if let Some(pid) = self.launcher() {
+        self.halt();
+        if let Some(pid) = self.pid {
             crate::launch::end_descendants(pid);
         }
         self.end();
@@ -881,8 +900,9 @@ impl Drop for Running {
 /// A program that was started with [`Executor::start`] and stays. Its standard streams are pipes
 /// that can be taken out, each once.
 ///
-/// Dropping it ends the program with everything it started, as at the end of
-/// [`stop`](Self::stop) but on the thread that drops it, which it holds up for some milliseconds.
+/// Dropping it ends the program with everything it started (as far as the module says), as at the
+/// end of [`stop`](Self::stop) but on the thread that drops it, which it holds up for some
+/// milliseconds.
 #[derive(Debug)]
 pub struct Process {
     running: Running,

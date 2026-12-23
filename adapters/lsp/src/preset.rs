@@ -40,6 +40,8 @@ pub(crate) enum Ready {
 pub(crate) enum Projects {
     /// The workspace directory.
     Root,
+    /// The workspace directory, whose configuration says which files are its sources.
+    Python,
     /// A cargo workspace or a package outside of one.
     Cargo,
     /// A Go workspace or a module outside of one.
@@ -81,6 +83,10 @@ pub(crate) enum Diagnostics {
 pub(crate) struct Traits {
     pub command: &'static [&'static str],
     pub files: &'static [(&'static str, &'static str)],
+    /// Files it does not read although they are sources with code in its language.
+    pub unread: &'static [&'static str],
+    /// Other files it does not read that may hold such code.
+    pub mixed: &'static [&'static str],
     pub env: &'static [(&'static str, &'static str)],
     /// `initializationOptions`, JSON.
     pub options: Option<&'static str>,
@@ -95,12 +101,25 @@ pub(crate) struct Traits {
     pub diagnostics: Diagnostics,
     /// How many symbols a search returns at most, without saying that it left some out.
     pub symbol_limit: usize,
+    /// Whether its search for a name leaves out what the outline of a file has: fields and what is
+    /// within a function, or the code of a file that is no source of the project but is open or
+    /// imported by one.
+    pub outlines: bool,
+}
+
+impl Traits {
+    /// Whether nothing is known of the server, because it has no preset.
+    pub fn unknown(&self) -> bool {
+        self.ready == Ready::Quiet
+    }
 }
 
 /// A server without a preset.
 pub(crate) static GENERIC: Traits = Traits {
     command: &[],
     files: &[],
+    unread: &[],
+    mixed: &[],
     env: &[],
     options: None,
     ready: Ready::Quiet,
@@ -110,13 +129,17 @@ pub(crate) static GENERIC: Traits = Traits {
     open: Open::Always,
     diagnostics: Diagnostics::Offered,
     symbol_limit: usize::MAX,
+    outlines: false,
 };
 
 /// Build scripts and procedural macros stay on: without them the code they make is missing in
-/// answers. `--locked`, because a check must not write `Cargo.lock`, a file of the workspace.
+/// answers. `--locked`, because a check must not write `Cargo.lock`, a file of the workspace; it
+/// needs the project's own, not the one [the server is given](crate::session::Session).
 static RUST_ANALYZER: Traits = Traits {
     command: &["rust-analyzer"],
     files: &[("rs", "rust")],
+    unread: &[],
+    mixed: &[],
     // A crate that is not here is reported at once instead of asked for in the network, and a
     // toolchain the project names is not installed.
     env: &[("CARGO_NET_OFFLINE", "true"), ("RUSTUP_AUTO_INSTALL", "0")],
@@ -124,7 +147,10 @@ static RUST_ANALYZER: Traits = Traits {
         r#"{
             "checkOnSave": false,
             "cargo": {"targetDir": true},
-            "check": {"extraArgs": ["--locked"]},
+            "check": {
+                "extraArgs": ["--locked"],
+                "extraEnv": {"CARGO_RESOLVER_LOCKFILE_PATH": null}
+            },
             "workspace": {"symbol": {"search": {"kind": "all_symbols", "limit": 1000}}}
         }"#,
     ),
@@ -140,6 +166,7 @@ static RUST_ANALYZER: Traits = Traits {
     open: Open::Changed,
     diagnostics: Diagnostics::Flycheck,
     symbol_limit: 1000,
+    outlines: true,
 };
 
 /// `standaloneTags` is empty because the uses in a file with such a tag would be missing in answers
@@ -147,11 +174,9 @@ static RUST_ANALYZER: Traits = Traits {
 static GOPLS: Traits = Traits {
     command: &["gopls"],
     files: &[("go", "go")],
-    env: &[
-        ("GOTOOLCHAIN", "local"),
-        ("GOPROXY", "off"),
-        ("GOFLAGS", "-mod=readonly"),
-    ],
+    unread: &[],
+    mixed: &[],
+    env: &[("GOTOOLCHAIN", "local"), ("GOPROXY", "off")],
     options: Some(
         r#"{
             "pullDiagnostics": true,
@@ -167,21 +192,25 @@ static GOPLS: Traits = Traits {
     open: Open::Never,
     diagnostics: Diagnostics::Pull,
     symbol_limit: 100,
+    outlines: false,
 };
 
 static PYRIGHT: Traits = Traits {
     command: &["pyright-langserver", "--stdio"],
     files: &[("py", "python"), ("pyi", "python")],
+    unread: &[],
+    mixed: &["ipynb", "pyx"],
     env: &[],
     options: None,
     ready: Ready::Log,
-    projects: Projects::Root,
+    projects: Projects::Python,
     project_files: &["pyrightconfig.json", "pyproject.toml"],
     restarts: true,
     // Diagnostics of a file that is not open are empty without a sign.
     open: Open::ForDiagnostics,
     diagnostics: Diagnostics::Pull,
     symbol_limit: usize::MAX,
+    outlines: true,
 };
 
 /// Without `useSyntaxServer` `never` it answers from the open files alone while it loads; with
@@ -199,6 +228,8 @@ static TYPESCRIPT: Traits = Traits {
         ("cjs", "javascript"),
         ("jsx", "javascriptreact"),
     ],
+    unread: &["vue", "svelte", "astro"],
+    mixed: &["html", "mdx"],
     env: &[],
     options: Some(
         r#"{
@@ -213,6 +244,7 @@ static TYPESCRIPT: Traits = Traits {
     open: Open::Always,
     diagnostics: Diagnostics::TsServer,
     symbol_limit: 1000,
+    outlines: false,
 };
 
 impl Preset {

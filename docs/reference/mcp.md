@@ -105,7 +105,7 @@ same name set the numbers.
 |---|---|---|
 | `init_ms` | 10 000 | How long a start may take: process, version probe, handshake and list of tools. |
 | `probe_ms` | 3000 | How long the [version probe](#how-the-version-is-found) waits before the server counts as an older one. |
-| `stop_ms` | 2000 | How long a server may take to exit after its input was closed, and again after SIGTERM. |
+| `stop_ms` | 2000 | How long a server may take to exit after its input was closed, and again after SIGTERM. See [launcher](#launcher) for macOS. |
 | `max_inline_bytes` | 32 768 | How much content a value holds itself. See [large content](#large-content). |
 | `launcher` | none | A program that servers are started through. See [launcher](#launcher). |
 | `diagnostics` | none | A function that gets the diagnostic lines. Without it they are dropped. |
@@ -529,6 +529,17 @@ With `McpOptions::launcher`, the command line is
 A program that is not executable is refused before the launcher starts, as it would be without one. `McpServer::pid` is
 the launcher's process ID then.
 
+Such a launcher leads the server's group and has no handler for SIGTERM. The adapter needs two functions to stop what
+it started, and calls both with the launcher's process ID:
+
+- `terminate` sends SIGTERM to the group, but not to the launcher (`reins_tools::launch::terminate_program`). So the
+  server has its `stop_ms` after SIGTERM. Without it, the launcher ends at once and the server is killed.
+- `end_descendants` is called before the group is killed (`reins_tools::launch::end_descendants`). It ends what the
+  server started in a session or group of its own. Without it, those processes stay.
+
+With the runtime's launcher, this is so on Linux. On macOS the launcher gets the SIGTERM too, so the server is killed
+right after it, and a process that left the group can stay.
+
 ### Windows
 
 - **Without a launcher**, each server is put into a job object right after it started, and stopping or dropping the
@@ -711,7 +722,7 @@ feature `mcp`.
 | `McpCompanion` | The companion tool, with `server()`. |
 | `ServerConfig`, `ToolConfig`, `TokenSource`, `SamplingConfig` | The [server settings](#server-settings). `ServerConfig::check`, `effects_of`, `idempotent_of`, `input_rounds_or_default`, `has_companion`, `companion_effects`; `TokenSource::read`; `SamplingConfig::new(role)`. |
 | `McpOptions`, `HttpOptions` | The [client options](#client-options): `with_launcher`, `with_diagnostics`, `with_environment`, `with_http`; `HttpOptions::clamped`. |
-| `Launcher { program, args }`, `Diagnostics`, `EnvironmentSource` | The types of three options. |
+| `Launcher { program, args, terminate, end_descendants }`, `Diagnostics`, `EnvironmentSource` | The types of three options. |
 | `StartError { message }` | Why a start failed. |
 | `tool_name`, `split_tool_name` | `mcp.<server>.<tool>` from its parts, and back. |
 | `companion_name`, `companion_server` | `mcp.<server>` from the server's name, and back. |

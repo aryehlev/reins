@@ -5,7 +5,7 @@
 //! The language server is this binary itself, playing the one of the tests of `reins-lsp`, so the
 //! tests run everywhere, without a network and without anything installed.
 
-#[path = "../../adapters/lsp/tests/launcher/mod.rs"]
+#[path = "../../adapters/tools/tests/launcher/mod.rs"]
 mod launcher;
 #[path = "../../adapters/lsp/tests/server/mod.rs"]
 mod server;
@@ -32,6 +32,9 @@ use support::{plain_tool, start_params, Host, WAIT};
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     server::dispatch(&args);
+    if let [WORKER, port] = args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        worker(port.parse().unwrap());
+    }
     launcher::run(TESTS)
 }
 
@@ -61,6 +64,8 @@ tests![
     a_run_that_may_not_run_programs_may_not_ask,
     the_limits_of_commands_are_not_for_servers,
     a_variable_that_is_not_set_stops_the_runtime,
+    // A run that is opened again.
+    an_old_activation_leaves_the_server_of_the_new_one,
 ];
 
 // ----------------------------------------------------------------------------------------
@@ -311,7 +316,9 @@ async fn the_tools_are_there_when_a_server_is_configured() {
         .await;
     let error = without.err("start", start("r1")).await;
     assert_eq!(error["code"], "validation_failed", "{error}");
-    let unknown = "unknown tool code.symbols";
+    assert_eq!(error["data"]["path"], "/config/tools/0", "{error}");
+    let unknown = "unknown tool code.symbols; the tools of language servers need the setting \
+                   lsp.servers, which is missing or empty";
     assert_eq!(error["data"]["reason"], unknown, "{error}");
     without.close().await;
     // The name is free for the host then.
@@ -445,23 +452,18 @@ async fn working_copies_are_kept_until_the_server_in_them_has_ended() {
 // ----------------------------------------------------------------------------------------
 // The end of the runtime
 
-/// A server that does not react to anything but signals, with a child. The child leaves the
-/// server's process group; on macOS nothing finds it then.
+/// A server that does not react to anything but signals, with a child.
 fn stubborn() -> Behaviour {
     Behaviour {
         stays: true,
-        child: !cfg!(target_os = "macos"),
+        child: true,
         ..Behaviour::default()
     }
 }
 
 /// The processes of a [`stubborn`] server.
-async fn stubborn_peers(bench: &Bench) -> Vec<Peer> {
-    let mut peers = vec![bench.peer().await];
-    if stubborn().child {
-        peers.push(bench.peer().await);
-    }
-    peers
+async fn stubborn_peers(bench: &Bench) -> [Peer; 2] {
+    [bench.peer().await, bench.peer().await]
 }
 
 async fn a_stopped_runtime_leaves_no_server_behind() {
@@ -519,7 +521,10 @@ async fn the_log_says_why_a_server_ended() {
     };
     let settings = bench.settings(exits, json!({}), json!({"log": true}));
     let asked = Asked::new(&bench, &settings).await;
-    assert_eq!(asked.event["error"]["message"], "go exited");
+    assert_eq!(
+        asked.event["error"]["message"],
+        "go exited; use workspace.search instead"
+    );
     drop(asked.input);
     let output = tokio::time::timeout(WAIT, asked.runtime.wait_with_output()).await;
     let log = String::from_utf8(output.unwrap().unwrap().stderr).unwrap();
@@ -555,6 +560,8 @@ impl Asked {
         let mut runtime = Command::new(env!("CARGO_BIN_EXE_reins-runtime"))
             .arg("--settings")
             .arg(&file)
+            // One that is killed leaves the temporary directories of its servers.
+            .envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, bench.dir.path())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -664,4 +671,72 @@ async fn a_variable_that_is_not_set_stops_the_runtime() {
     let error = served.unwrap_err().to_string();
     let start = "lsp.servers.go.env.GOPATH: the variable REINS_TEST_UNSET";
     assert!(error.starts_with(start), "{error}");
+}
+
+// ----------------------------------------------------------------------------------------
+// A run that is opened again
+
+/// The first argument that makes this binary play a worker; the port of the test follows.
+const WORKER: &str = "--test-worker";
+
+/// A worker without tools that stays when its input ends, until the test lets it go.
+fn worker(port: u16) -> ! {
+    use std::io::{BufRead, Read, Write};
+    let mut test = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    writeln!(test, "{}", json!({"event": "worker"})).unwrap();
+    for line in std::io::stdin().lock().lines() {
+        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if message["op"] == "hello" {
+            let result = json!({
+                "protocol": 1,
+                "worker": {"name": "test-worker", "version": "0.0.1"},
+                "capabilities": [],
+                "provides": {},
+            });
+            println!("{}", json!({"v": 1, "id": message["id"], "result": result}));
+        }
+    }
+    let _ = test.read(&mut [0]);
+    std::process::exit(0)
+}
+
+/// The worker of a start that failed is still ending when the same run is started again. What is
+/// left of the first must not take the server of the second.
+async fn an_old_activation_leaves_the_server_of_the_new_one() {
+    let bench = Bench::new().await;
+    let patient = json!({"workers": {"stop_ms": 60_000}});
+    let host = runtime(bench.settings(Behaviour::default(), json!({}), patient)).await;
+    let mut config = config();
+    let port = bench.listener.local_addr().unwrap().port().to_string();
+    config["workers"] = json!({"slow": {"command": [this_binary(), WORKER, port]}});
+    let mut workspace = bench.workspace("disposable");
+    let good = start_params("r1", json!({}), config.clone(), Some(workspace.clone()));
+    workspace["root"] = json!(bench.dir.path().join("missing"));
+    let bad = start_params("r1", json!({}), config, Some(workspace));
+
+    let error = host.err("start", bad).await;
+    assert_eq!(error["code"], "validation_failed", "{error}");
+    let mut old = bench.peer().await;
+    let mut run = Run::start(&host, "r1", good).await;
+    let mut new = bench.peer().await;
+    assert_eq!([&old.first["event"], &new.first["event"]], ["worker"; 2]);
+    assert_eq!(run.cries().await, ["a.go:1", "b/b.go:1"]);
+    let mut server = bench.peer().await;
+
+    old.orders.write_all(b"\n").await.unwrap();
+    old.ends().await;
+    // Nothing says that the runtime is done with the first activation.
+    for _ in 0..50 {
+        assert!(server.runs().await, "the server was stopped");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(run.cries().await, ["a.go:1", "b/b.go:1"]);
+    bench.no_other_server().await;
+
+    // The last one takes it along.
+    run.finish().await;
+    new.orders.write_all(b"\n").await.unwrap();
+    server.ends().await;
+    host.close().await;
+    host.assert_clean();
 }

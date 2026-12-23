@@ -79,6 +79,12 @@ const TESTS: &[Test] = &[
         name: "limits_need_a_launcher_and_their_bounds",
         run: unix::limits_need_a_launcher_and_their_bounds,
     },
+    // A program without a launcher.
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "a_program_that_starts_others_all_the_time_leaves_none",
+        run: unix::a_program_that_starts_others_all_the_time_leaves_none,
+    },
 ];
 
 #[cfg(not(unix))]
@@ -537,13 +543,21 @@ mod unix {
     /// it was told to ignore the first (a program inherits that); or because it is dropped. Revert
     /// checks: when the launcher gets the `SIGTERM` too, it ends without its descendants and the
     /// child is reparented above it and survives; so it does after the `SIGKILL` without
-    /// `end_descendants` in `Running::kill`.
+    /// `end_descendants` in `Running::kill`. Without a launcher, only a program that still runs when
+    /// it is killed takes the child along.
     #[cfg(target_os = "linux")]
     pub fn children_in_a_new_session_die_with_a_started_program() {
         if !has_setsid() {
             return;
         }
-        for (trap, dropped) in [("", false), ("trap '' TERM;", false), ("", true)] {
+        let (launched, plain) = (executor(Limits::default()), Executor::new());
+        for (executor, trap, dropped) in [
+            (&launched, "", false),
+            (&launched, "trap '' TERM;", false),
+            (&launched, "", true),
+            (&plain, "trap '' TERM;", false),
+            (&plain, "", true),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let session = dir.path().join("session");
             let script = format!(
@@ -552,7 +566,7 @@ mod unix {
             );
             block_on(async {
                 let command = reins_tools::Command::new(sh(&script).to_vec(), dir.path());
-                let process = executor(Limits::default()).start(command).await.unwrap();
+                let process = executor.start(command).await.unwrap();
                 while read_pid(&session).is_none() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -565,7 +579,12 @@ mod unix {
             let (pid, gone) = ends_within(&session, Duration::from_secs(2));
             assert!(
                 gone,
-                "the child in a new session {pid} outlived the program ({trap:?}, {dropped})"
+                "the child in a new session {pid} outlived the program ({}, {trap:?}, {dropped})",
+                if std::ptr::eq(executor, &launched) {
+                    "launched"
+                } else {
+                    "plain"
+                }
             );
         }
     }
@@ -657,5 +676,55 @@ mod unix {
             "{}",
             error.message
         );
+    }
+
+    /// Without a launcher nothing adopts the children of a process that has ended, so whoever starts
+    /// others must be stopped before the first of them ends, and end after the last. The program
+    /// and a child of it in a session of its own keep many processes running, each in a session of
+    /// its own, and start another when the one they wait for ends. Revert checks: killed at once,
+    /// or parents first, some survive.
+    #[cfg(target_os = "linux")]
+    pub fn a_program_that_starts_others_all_the_time_leaves_none() {
+        if !has_setsid() {
+            return;
+        }
+        let script = "\
+            start() { setsid sleep 600 >/dev/null 2>&1 & echo $! >> $1; }
+            echo $$ >> $1
+            i=0; while [ $i -lt 20 ]; do start $1; i=$((i+1)); done
+            while :; do start $1; touch $1.ready; wait $!; done";
+        for dropped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("start.sh"), script).unwrap();
+            block_on(async {
+                let program = sh("trap '' TERM; setsid sh start.sh inner & exec sh start.sh outer");
+                let command = reins_tools::Command::new(program.to_vec(), dir.path());
+                let process = Executor::new().start(command).await.unwrap();
+                for who in ["inner", "outer"] {
+                    while !dir.path().join(format!("{who}.ready")).exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                if dropped {
+                    drop(process);
+                } else {
+                    process.stop(Duration::from_millis(100)).await;
+                }
+            });
+            let started: Vec<i32> = ["inner", "outer"]
+                .iter()
+                .flat_map(|who| {
+                    let pids = std::fs::read_to_string(dir.path().join(who)).unwrap();
+                    pids.lines()
+                        .map(|pid| pid.parse().unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let left = || started.iter().copied().filter(|&pid| !launcher::ended(pid));
+            let gone = eventually(Duration::from_secs(2), || left().next().is_none());
+            let left: Vec<i32> = left().collect();
+            left.iter().copied().for_each(launcher::kill);
+            assert!(gone, "{left:?} of {} outlived it", started.len());
+        }
     }
 }

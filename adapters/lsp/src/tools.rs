@@ -1,5 +1,6 @@
 //! The four tools.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,15 +17,15 @@ use serde_json::{json, Map, Value};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::answer::{outline, tidy, Answer, File, Lines, Problem, Symbol};
-use crate::ask::{Stop, Turn};
+use crate::answer::{cut_to, outline, Answer, File, Lines, Problem, Symbol};
+use crate::ask::{Stop, Turn, AGAIN, INSTEAD, LATER};
 use crate::check::{Check, Joined};
 use crate::config::{extension, Server, MAX_MS};
 use crate::pool::{LanguageServers, Subject};
 use crate::preset::{Diagnostics, Open, Projects};
 use crate::spec::spec;
-use crate::sync::{directory, MAX_TEXT_BYTES};
-use crate::text::{cut, find_symbol, has_word, lines, shown, to_character, word_at};
+use crate::sync::{directory, Files, MAX_TEXT_BYTES};
+use crate::text::{cut, find_symbol, has_word, last_part, lines, shown, to_character, word_at};
 
 const DEFAULT_LIMIT: usize = 100;
 pub(crate) const MAX_LIMIT: u64 = 1000;
@@ -68,7 +69,7 @@ struct Target<'a> {
 
 impl Target<'_> {
     /// Where the symbol is in `text`: the line from 0, its text, and a byte of it.
-    fn find<'t>(&self, text: &'t str) -> Result<(usize, &'t str, usize), ErrorObject> {
+    fn find<'t>(&self, text: &'t str, marks: &str) -> Result<(usize, &'t str, usize), ErrorObject> {
         let lines = lines(text);
         let Some(line) = lines.get(self.line - 1) else {
             let count = text.lines().count();
@@ -77,7 +78,7 @@ impl Target<'_> {
                 format!("{} has {count} lines, not {}", self.path, self.line),
             ));
         };
-        let Some(byte) = find_symbol(line, self.symbol) else {
+        let Some(byte) = find_symbol(line, self.symbol, marks) else {
             let (symbol, number) = (cut(self.symbol, 100), self.line);
             return Err(invalid_at(
                 "symbol",
@@ -181,17 +182,31 @@ impl CodeTool {
             }
             (Question::Diagnostics, None) => self.everywhere(&subject, None, limit).await,
         };
-        match answer {
-            Ok(answer) => Ok(answer),
-            Err(Stop::Failed(error)) => Err(error),
-            Err(Stop::Note(note)) => Ok(Answer {
+        let mut answer = match answer {
+            Ok(answer) => answer,
+            Err(Stop::Failed(error)) => return Err(error),
+            Err(Stop::Note(note)) => Answer {
                 list: self.list(),
                 items: Vec::new(),
                 more: false,
+                also_in: Vec::new(),
                 note: Some(note),
                 revision: subject.workspace.revision().await?,
-            }),
+            },
+        };
+        // A search by text finds no errors, and an outline needs no other file.
+        let instead = match (self.question, &path) {
+            (Question::Diagnostics, _) => Some("; only a check shows all errors"),
+            (Question::Symbols, Some(_)) => Some(""),
+            _ => None,
+        };
+        if let (Some(note), Some(instead)) = (&mut answer.note, instead) {
+            let later = "; ask again later";
+            for (end, new) in [(INSTEAD, instead), (AGAIN, instead), (LATER, later)] {
+                *note = note.replace(&format!("; {end}"), new);
+            }
         }
+        Ok(answer)
     }
 
     fn list(&self) -> &'static str {
@@ -229,6 +244,7 @@ impl CodeTool {
         Ok(Subject {
             workspace,
             root,
+            released: self.servers.released(owner.as_ref()),
             owner,
             wait: wait.min(until),
             until,
@@ -241,18 +257,23 @@ impl CodeTool {
         servers
             .find(|server| server.language(path).is_some())
             .ok_or_else(|| {
-                let servers = self.servers.servers().iter();
-                let configured: Vec<String> = servers.map(|server| server.describe()).collect();
                 let files = match extension(path) {
                     Some(extension) => format!(".{} files", cut(extension, 20)),
                     None => "files without an extension".to_owned(),
                 };
                 let message = format!(
                     "no language server handles {files} here; configured: {}; use workspace.search",
-                    configured.join(", ")
+                    self.configured()
                 );
                 errors::validation_failed("input", message).with_data("file", path)
             })
+    }
+
+    /// The servers there are, for messages.
+    fn configured(&self) -> String {
+        let servers = self.servers.servers().iter();
+        let servers: Vec<String> = servers.map(|server| server.describe()).collect();
+        servers.join(", ")
     }
 
     async fn locations(
@@ -263,11 +284,12 @@ impl CodeTool {
     ) -> Result<Answer, Stop> {
         let path = target.path;
         let server = self.server(path)?;
+        let marks = server.marks(path);
         // A mistake in the arguments is said at once, not after a server has loaded.
         let now = subject.workspace.read_limited(path, MAX_TEXT_BYTES).await?;
         let (bytes, size) = now.ok_or_else(|| errors::not_found("file", "file", path))?;
         if let (true, Ok(text)) = (bytes.len() as u64 == size, std::str::from_utf8(&bytes)) {
-            target.find(text)?;
+            target.find(text, marks)?;
         }
         let open = match server.traits.open {
             Open::Always => vec![path.to_owned()],
@@ -276,7 +298,7 @@ impl CodeTool {
         let wide = self.question == Question::References;
         let turn = self.servers.turn(server, subject, open, wide).await?;
         let text = turn.content(path).await?;
-        let (line, text, byte) = target.find(&text)?;
+        let (line, text, byte) = target.find(&text, marks)?;
         let character = to_character(text, byte, turn.session().link().utf8);
         let mut params = json!({
             "textDocument": turn.document(path),
@@ -288,19 +310,21 @@ impl CodeTool {
         } else {
             "textDocument/definition"
         };
-        let word = word_at(text, byte);
-        let missed = match wide {
-            true => turn.missed(|text| has_word(text, word)).await?,
-            false => None,
+        let word = word_at(text, byte, marks);
+        let named = match wide && !word.is_empty() {
+            true => turn.having(|text| has_word(text, word, marks)).await?,
+            false => Vec::new(),
         };
+        let missed = turn.missed(&named).await?;
         let answer = turn.ask(method, params).await;
         let spots = answer.as_ref().map(|answer| turn.locations(answer));
         let mut spots = spots.unwrap_or_default();
-        if spots.is_empty() && !turn.covers(path).await? {
-            return Err(Stop::Note(turn.left_out(path)));
-        }
-        answer?;
-        let mut note = turn.note(wide).or(missed);
+        let mut note = if spots.is_empty() && !turn.covers(path).await? {
+            Some(turn.left_out(path))
+        } else {
+            answer?;
+            turn.note(wide).or_else(|| turn.without(&missed))
+        };
         if wide && note.is_none() {
             note = turn.apart(&spots);
         }
@@ -312,13 +336,20 @@ impl CodeTool {
                 "{name} {what} {symbol:?} there; use workspace.search"
             ));
         }
-        let more = tidy(&mut spots, limit);
+        let found: BTreeSet<&File> = spots.iter().map(|spot| &spot.file).collect();
+        let named = named.into_iter().cloned();
+        let also_in = named.filter(|path| !found.contains(&File::Inside(path.clone())));
+        let also_in = also_in.collect();
+        let more = cut_to(&mut spots, limit, |spot| spot);
         let mut lines = Lines::new(&turn);
         let mut items = Vec::new();
         for spot in &spots {
             items.push(lines.location(spot).await?);
         }
-        Ok(self.of(&turn, items, more, note))
+        Ok(Answer {
+            also_in,
+            ..self.of(&turn, items, more, note)
+        })
     }
 
     fn of(&self, turn: &Turn, items: Vec<Value>, more: bool, note: Option<String>) -> Answer {
@@ -326,6 +357,7 @@ impl CodeTool {
             list: self.list(),
             items,
             more,
+            also_in: Vec::new(),
             note,
             revision: turn.revision(),
         }
@@ -368,7 +400,9 @@ impl CodeTool {
                 return Err(Stop::Note(turn.left_out(path)));
             }
             let found = found?;
-            let mut answer = self.of(&turn, Vec::new(), false, turn.note(false));
+            let silent = turn.is_silent(path).then(|| turn.silent(path));
+            let note = silent.or_else(|| turn.note(false));
+            let mut answer = self.of(&turn, Vec::new(), false, note);
             let mut problems = Vec::new();
             if cargo {
                 // The compiler finds what the server does not: a use of what is gone.
@@ -396,7 +430,8 @@ impl CodeTool {
             });
             let found: Vec<_> = found.collect();
             problems.extend(found);
-            (answer.items, answer.more) = cut_to(problems, limit);
+            answer.more = cut_to(&mut problems, limit, |(problem, _)| problem);
+            answer.items = values(problems);
             return Ok(answer);
         }
     }
@@ -432,12 +467,10 @@ impl CodeTool {
             }
         }
         if parts.is_empty() {
-            let servers = self.servers.servers().iter();
-            let configured: Vec<String> = servers.map(|server| server.describe()).collect();
             return Err(Stop::Note(format!(
                 "no configured language server handles a file of this workspace; configured: {}; \
                  use workspace.search",
-                configured.join(", ")
+                self.configured()
             )));
         }
         let mut done = Vec::new();
@@ -475,17 +508,44 @@ impl CodeTool {
                 let symbols = found.into_iter().flat_map(|part| part.symbols);
                 named(symbols.collect(), last_part(query), limit)
             }
-            None => cut_to(
-                found.into_iter().flat_map(|part| part.problems).collect(),
-                limit,
-            ),
+            None => {
+                notes.extend(self.unread(&files));
+                let problems = found.into_iter().flat_map(|part| part.problems);
+                let mut problems: Vec<_> = problems.collect();
+                let more = cut_to(&mut problems, limit, |(problem, _)| problem);
+                (values(problems), more)
+            }
         };
         Ok(Answer {
             list: self.list(),
             items,
             more,
+            also_in: Vec::new(),
             note: (!notes.is_empty()).then(|| notes.join(". ")),
             revision,
+        })
+    }
+
+    /// For each server the note about the sources in `files` that it does not read and that no
+    /// other one handles.
+    fn unread<'a>(&'a self, files: &'a Files) -> impl Iterator<Item = String> + 'a {
+        let servers = self.servers.servers();
+        let here = |path: &str| servers.iter().any(|server| server.language(path).is_some());
+        let paths: Vec<&String> = files.keys().filter(|path| !here(path)).collect();
+        let used = servers.iter().filter(|server| {
+            let mut paths = files.keys();
+            paths.any(|path| server.language(path).is_some())
+        });
+        used.filter_map(move |server| {
+            let unread = |path: &&&String| {
+                extension(path).is_some_and(|name| server.traits.unread.contains(&name))
+            };
+            let first = paths.iter().find(unread)?;
+            let (name, count) = (&server.name, paths.iter().filter(unread).count());
+            let what = "sources with code in its language, such as";
+            Some(format!(
+                "{name} does not read {count} {what} {first}; only a check finds their errors"
+            ))
         })
     }
 }
@@ -499,26 +559,47 @@ async fn symbols(
 ) -> Result<Part, Stop> {
     let turn = servers.turn(server, subject, Vec::new(), true).await?;
     let folded = query.to_lowercase();
-    let missed = turn.missed(|text| text.to_lowercase().contains(&folded));
-    let missed = missed.await?;
+    let named = turn.having(|text| text.to_lowercase().contains(&folded));
+    let named = named.await?;
+    let missed = turn.missed(&named).await?;
     let most = server.traits.symbol_limit;
-    let (symbols, count) = if server.traits.projects == Projects::TypeScript {
+    type Parse = fn(&Value, &Turn) -> Option<Symbol>;
+    let (answer, parse): (_, Parse) = match server.traits.projects {
         // Through the protocol it searches only the project of the file used last.
-        let arguments = json!({"searchValue": query, "maxResultCount": most});
-        let answer = turn.tsserver("navto", arguments).await?;
-        let items = answer.as_array().map_or(&[][..], Vec::as_slice);
-        let symbols = items
-            .iter()
-            .filter_map(|item| Symbol::from_tsserver(item, &turn));
-        (symbols.collect(), items.len())
-    } else {
-        let answer = turn
-            .ask("workspace/symbol", json!({ "query": query }))
-            .await?;
-        let items = answer.as_array().map_or(&[][..], Vec::as_slice);
-        let symbols = items.iter().filter_map(|item| Symbol::parse(item, &turn));
-        (symbols.collect(), items.len())
+        Projects::TypeScript => {
+            let arguments = json!({"searchValue": query, "maxResultCount": most});
+            let answer = turn.tsserver("navto", arguments).await?;
+            (answer, Symbol::from_tsserver)
+        }
+        _ => {
+            let params = json!({ "query": query });
+            let answer = turn.ask("workspace/symbol", params).await?;
+            (answer, Symbol::parse)
+        }
     };
+    let items = answer.as_array().map_or(&[][..], Vec::as_slice);
+    let count = items.len();
+    let symbols = items.iter().filter_map(|item| parse(item, &turn));
+    let mut symbols: Vec<Symbol> = symbols.collect();
+    if server.traits.unknown() {
+        symbols = Lines::new(&turn).current(symbols).await?;
+    }
+    if server.traits.outlines {
+        for path in named.iter().filter(|path| !missed.contains(path)) {
+            let params = json!({"textDocument": turn.document(path)});
+            let answer = turn.ask("textDocument/documentSymbol", params).await?;
+            for mut symbol in outline(&answer, path, &turn) {
+                // The search has the name without this.
+                if let Some(name) = symbol.name.strip_prefix("r#") {
+                    symbol.name = name.to_owned();
+                }
+                // `impl A for B`, `extern "C"` and a region are no names.
+                if !["object", "namespace"].contains(&&symbol.kind[..]) {
+                    symbols.push(symbol);
+                }
+            }
+        }
+    }
     let capped = (count >= most).then(|| {
         let name = &server.name;
         format!("{name} lists at most {most} symbols for a name; ask with more of the name")
@@ -526,7 +607,9 @@ async fn symbols(
     Ok(Part {
         symbols,
         problems: Vec::new(),
-        note: capped.or_else(|| turn.note(true)).or(missed),
+        note: capped
+            .or_else(|| turn.note(true))
+            .or_else(|| turn.without(&missed)),
         revision: turn.revision(),
     })
 }
@@ -560,16 +643,6 @@ async fn everything(
     }
 }
 
-/// The last part of a name with its path: `b` of `a::b` and `a.b`.
-fn last_part(name: &str) -> &str {
-    let last = name.rsplit(['.', ':']).next().unwrap_or_default();
-    if last.is_empty() {
-        name
-    } else {
-        last
-    }
-}
-
 /// The symbols whose name contains `query`, ignoring case; those it is the name of come first.
 /// Servers also find names that only resemble it.
 fn named(symbols: Vec<Symbol>, query: &str, limit: usize) -> (Vec<Value>, bool) {
@@ -584,17 +657,13 @@ fn named(symbols: Vec<Symbol>, query: &str, limit: usize) -> (Vec<Value>, bool) 
             }
         }
     }
-    cut_to(found, limit)
+    let more = cut_to(&mut found, limit, |(key, _)| key);
+    (values(found), more)
 }
 
-/// The values in the order of what they are listed by, each once, at most `limit`; and whether
-/// there were more.
-fn cut_to<K: Ord>(mut items: Vec<(K, Value)>, limit: usize) -> (Vec<Value>, bool) {
-    items.sort_by(|(a, _), (b, _)| a.cmp(b));
-    items.dedup_by(|(a, _), (b, _)| a == b);
-    let more = items.len() > limit;
-    let values = items.into_iter().take(limit).map(|(_, value)| value);
-    (values.collect(), more)
+/// What an answer shows of items with what they are ordered by.
+fn values<K>(items: Vec<(K, Value)>) -> Vec<Value> {
+    items.into_iter().map(|(_, value)| value).collect()
 }
 
 fn string<'a>(args: &'a Map<String, Value>, name: &str) -> Result<Option<&'a str>, ErrorObject> {
@@ -630,12 +699,13 @@ mod tests {
             symbol,
         };
         let text = "fn a() {}\n  fn b() {}\n";
-        assert_eq!(target(2, "b").find(text).unwrap(), (1, "  fn b() {}", 5));
-        let error = target(2, "a").find(text).unwrap_err();
+        let found = target(2, "b").find(text, "").unwrap();
+        assert_eq!(found, (1, "  fn b() {}", 5));
+        let error = target(2, "a").find(text, "").unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationFailed);
         assert_eq!(error.data_member("path"), Some(&json!("/symbol")));
         assert!(error.message.ends_with("which is: fn b() {}"), "{error:?}");
-        let error = target(9, "a").find(text).unwrap_err();
+        let error = target(9, "a").find(text, "").unwrap_err();
         assert!(
             error.message.contains("a.rs has 2 lines, not 9"),
             "{error:?}"

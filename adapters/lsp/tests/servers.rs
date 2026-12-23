@@ -5,6 +5,7 @@
 //! A test waits for what the server says it received, never for a time. A limit is short only
 //! where the limit is what is tested.
 
+#[path = "../../tools/tests/launcher/mod.rs"]
 mod launcher;
 mod server;
 
@@ -90,12 +91,54 @@ tests![
     cargo_checks_once_for_every_state,
     a_check_ends_when_the_files_change,
     a_server_has_its_directories_and_its_variables,
+    typescript_comes_from_beside_the_server_and_not_from_the_workspace,
     a_stop_ends_everything_a_server_started,
     a_stop_ends_the_calls_that_run,
     servers_end_before_their_directory_is_removed,
     the_oldest_idle_server_makes_room,
     an_idle_server_is_stopped,
     an_agent_sees_what_its_patch_changed,
+    // How the state of a server follows the workspace.
+    a_check_of_a_state_that_is_over_is_not_waited_for,
+    every_question_during_changes_is_answered,
+    a_check_with_fewer_runs_than_projects_ends,
+    a_server_that_reads_a_change_late_is_waited_for,
+    a_released_run_gets_no_other_server,
+    packages_that_come_start_the_server_again,
+    a_project_with_something_missing_is_loaded_again,
+    vendored_code_is_not_the_projects,
+    what_a_link_leads_to_may_have_changed,
+    a_document_that_cannot_be_sent_starts_the_server_again,
+    a_file_that_is_ignored_is_not_deleted,
+    a_module_that_is_not_in_the_go_work_is_alone,
+    a_check_that_failed_for_one_project_is_not_complete,
+    a_check_that_was_not_finished_is_started_again,
+    // What an answer says beside its list
+    files_with_the_name_and_no_use_of_it_are_named,
+    the_files_with_the_name_are_counted_when_they_are_many,
+    python_files_that_the_configuration_leaves_out_are_told_one_by_one,
+    a_change_in_every_project_is_in_the_next_answer,
+    a_project_is_loaded_by_a_file_of_its_own,
+    only_projects_that_a_server_is_told_of_are_counted,
+    a_search_finds_what_only_an_outline_has,
+    sources_that_no_server_reads_are_named_with_the_problems,
+    a_file_that_cannot_be_opened_could_not_be_checked,
+    a_dollar_is_part_of_a_name_in_javascript,
+    a_policy_with_paths_does_not_open_answers_about_other_files,
+    what_a_server_says_is_wrong_with_it_is_passed_on,
+    a_project_that_is_too_large_is_named,
+    an_error_that_two_sources_find_is_listed_once,
+    servers_that_were_asked_about_different_files_are_noticed,
+    // Servers without a preset.
+    an_edit_is_sent_as_the_server_takes_it,
+    a_server_catches_up_before_it_is_asked,
+    a_save_is_told_to_a_server_that_wants_to_know,
+    a_server_that_reads_nothing_before_a_file_is_open_gets_one,
+    settings_are_sent_and_not_only_answered,
+    files_a_server_is_silent_about_are_waited_for_together,
+    what_a_server_cannot_do_is_said,
+    what_is_no_longer_there_is_not_listed,
+    a_note_ends_with_what_helps,
 ];
 
 // ----------------------------------------------------------------------------------------
@@ -233,6 +276,17 @@ const GRANTS: [EffectClass; 3] = [EffectClass::FsRead, EffectClass::FsWrite, Eff
 impl Bench {
     /// A server that plays `behaviour` for the files `files`, with the options `options`.
     async fn new(behaviour: Behaviour, options: Value, files: &[(&str, &str)]) -> Self {
+        Self::with(behaviour, options, files, json!({})).await
+    }
+
+    /// [`new`](Self::new) with other members of the server's configuration. A `command` is what
+    /// starts this binary.
+    async fn with(
+        behaviour: Behaviour,
+        options: Value,
+        files: &[(&str, &str)],
+        members: Value,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("work space");
         for (path, text) in files {
@@ -265,19 +319,35 @@ impl Bench {
             Kind::TypeScript => (Some("typescript-language-server"), "ts"),
         };
         let behaviour = Behaviour { port, ..behaviour };
-        let behaviour = serde_json::to_string(&behaviour).unwrap();
+        let played = serde_json::to_string(&behaviour).unwrap();
         let program = this_binary();
         let mut config = json!({
-            "command": [program.to_str().unwrap(), SERVER, behaviour],
+            "command": [program.to_str().unwrap()],
             "settings": {"toy": {"words": 3}},
         });
         match preset {
             Some(preset) => config["preset"] = preset.into(),
             None => config["files"] = json!({"toy": "toy"}),
         }
-        let mut all = json!({"servers": {"toy": config}});
+        if behaviour.kind == Kind::TypeScript {
+            config["initialization_options"] = json!({"tsserver": {"path": "some"}});
+        }
+        for (name, value) in members.as_object().unwrap() {
+            config[name] = value.clone();
+        }
+        let command = config["command"].as_array_mut().unwrap();
+        command.extend([SERVER.into(), played.into()]);
+        let mut all = json!({"servers": {"toy": config.clone()}});
         for (name, value) in options.as_object().unwrap() {
-            all[name] = value.clone();
+            if name == "beside" {
+                // A second server that does the same for these files.
+                let mut config = config.clone();
+                config.as_object_mut().unwrap().remove("preset");
+                config["files"] = value.clone();
+                all["servers"]["beside"] = config;
+            } else {
+                all[name] = value.clone();
+            }
         }
         let options: Options = serde_json::from_value(all).unwrap();
         let config = ExecConfig {
@@ -452,6 +522,17 @@ fn ask_within(
         assert!(schema.validate(&answer.value).is_ok(), "{:#}", answer.value);
         Ok(answer.value)
     }
+}
+
+/// The files an answer names beside its list.
+fn also_in(answer: &Value) -> Vec<&str> {
+    let paths = answer["also_in"].as_array().into_iter().flatten();
+    paths.map(|path| path.as_str().unwrap()).collect()
+}
+
+/// The question about `cry` in line 1 of `path`.
+fn cry(path: &str) -> Value {
+    json!({"path": path, "line": 1, "symbol": "cry"})
 }
 
 /// The list of an answer.
@@ -1047,17 +1128,12 @@ async fn code_outside_of_what_the_server_reads_is_said() {
             vec![("x/go.mod", "replace m => ../\n"), ("x/x.go", "use cry\n")],
             Some("more than one uses the code in .;"),
         ),
-        (
-            Kind::Pyright,
-            vec![("pyproject.toml", "only b"), ("c.py", "use cry\n")],
-            Some("reads 1 of 3 files"),
-        ),
         (Kind::TypeScript, loose[..20].to_vec(), None),
         (Kind::TypeScript, other, None),
         (
             Kind::TypeScript,
             loose.clone(),
-            Some("left out 21 of its files"),
+            Some("left out 9/l.ts: no project it has loaded"),
         ),
     ];
     for (kind, added, part) in cases {
@@ -1210,7 +1286,7 @@ async fn a_server_that_exits_is_started_again() {
     let error = bench.ask("references", args.clone()).await.unwrap_err();
     assert_eq!(
         (error.message.as_str(), reason(&error)),
-        ("toy exited", "server_exited")
+        ("toy exited; use workspace.search instead", "server_exited")
     );
     assert_eq!(error.retryable, Some(true));
     let found = bench.all("definition", args.clone()).await;
@@ -1255,6 +1331,7 @@ async fn a_server_that_breaks_the_protocol_is_stopped() {
         ("header", "without a valid Content-Length"),
         ("length", "sent a message of"),
         ("deep", "nested too deeply"),
+        ("list", "not an object"),
     ] {
         let behaviour = Behaviour {
             kind: Kind::Gopls,
@@ -1341,7 +1418,7 @@ async fn a_server_may_ask_its_client() {
             .collect()
     };
     let peer = bench.peer(0).await;
-    peer.until(|events| answers(events).len() == 7).await;
+    peer.until(|events| answers(events).len() == 8).await;
     let answers = answers(&peer.events.borrow());
     let folders = &peer.params("initialize").await[0]["workspaceFolders"];
     let results = [
@@ -1372,12 +1449,12 @@ async fn standard_error_is_for_the_log() {
     assert_eq!(bench.all("definition", args.clone()).await.len(), 1);
     assert!(bench.log.lock().unwrap().is_empty());
     let error = bench.ask("references", args.clone()).await.unwrap_err();
-    assert_eq!(error.message, "toy exited");
+    assert_eq!(error.message, "toy exited; use workspace.search instead");
     // The next server is started when the last one is gone, and then the log knows.
     assert_eq!(bench.all("definition", args).await.len(), 1);
     let log = bench.log.lock().unwrap();
     assert_eq!(log.len(), 1);
-    assert!(log[0].starts_with("toy exited"), "{}", log[0]);
+    assert!(log[0].starts_with("toy exited. The end"), "{}", log[0]);
     assert!(log[0].ends_with("a secret of the project\n"), "{}", log[0]);
     assert!(log[0].len() < 8 * 1024 + 100, "{}", log[0].len());
 }
@@ -1386,14 +1463,21 @@ async fn standard_error_is_for_the_log() {
 // Diagnostics
 
 async fn problems_are_the_errors_and_warnings_of_now() {
-    let mut cases: Vec<(Kind, &str)> = PRESETS.map(|kind| (kind, "")).into();
-    cases.extend([(Kind::Plain, "offer"), (Kind::Plain, "register")]);
-    for (kind, diagnostics) in cases {
-        let behaviour = Behaviour {
-            kind,
-            diagnostics: diagnostics.to_owned(),
-            ..Behaviour::default()
-        };
+    let preset = |kind| Behaviour {
+        kind,
+        ..Behaviour::default()
+    };
+    let mut cases: Vec<Behaviour> = PRESETS.map(preset).into();
+    cases.push(Behaviour {
+        diagnostics: "offer".to_owned(),
+        ..Behaviour::default()
+    });
+    cases.push(Behaviour {
+        registers: vec!["textDocument/diagnostic".to_owned()],
+        ..Behaviour::default()
+    });
+    for behaviour in cases {
+        let kind = behaviour.kind;
         let bench = Bench::new(behaviour, json!({}), &project(kind)).await;
         let (a, b) = (declaring(kind), project(kind).last().unwrap().0);
         let problems = |path: Option<&str>| {
@@ -1498,6 +1582,9 @@ async fn cargo_checks_once_for_every_state() {
     // A check goes on after the calls that wait for it.
     let options = json!({"wait_ms": 1_000});
     let bench = Bench::new(checking(), options, &project(Kind::RustAnalyzer)).await;
+    // It may take longer than that to start.
+    let cry = json!({"path": "a/src/lib.rs", "line": 1, "symbol": "cry"});
+    while bench.ask("references", cry.clone()).await.unwrap()["complete"] == false {}
     bench.write("a/src/b.rs", "warn\n");
     let answer = bench.ask("diagnostics", json!({})).await.unwrap();
     assert!(note(&answer).contains("still checking"), "{answer}");
@@ -1563,6 +1650,47 @@ async fn a_server_has_its_directories_and_its_variables() {
     // Asked nicely.
     let methods = peer.methods().await;
     assert_eq!(methods[methods.len() - 2..], ["shutdown", "exit"]);
+}
+
+async fn typescript_comes_from_beside_the_server_and_not_from_the_workspace() {
+    let programs = tempfile::tempdir().unwrap();
+    let name = format!("typescript-server{}", std::env::consts::EXE_SUFFIX);
+    let program = programs.path().join(&name);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(this_binary(), &program).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(this_binary(), &program).unwrap();
+    // Only the `PATH` of its own environment leads to it.
+    let members = json!({
+        "command": [name],
+        "env": {"PATH": programs.path()},
+        "initialization_options": {"hostInfo": "x"},
+    });
+    let mut files = project(Kind::TypeScript);
+    files.push(("node_modules/typescript/lib/tsserver.js", "not this one"));
+    let behaviour = || Behaviour {
+        kind: Kind::TypeScript,
+        ..Behaviour::default()
+    };
+    let args = json!({"path": "a.ts", "line": 1, "symbol": "cry"});
+
+    let bench = Bench::with(behaviour(), json!({}), &files, members.clone()).await;
+    let error = bench.ask("references", args.clone()).await.unwrap_err();
+    let missing = "typescript (with lib/tsserver.js, beside typescript-language-server)";
+    let expected = format!("{missing} is not installed; use workspace.search instead");
+    assert!(!error.is_retryable());
+    assert_eq!(error.message, expected);
+    assert_eq!(bench.starts().await, 0);
+
+    let library = programs.path().join("node_modules/typescript/lib");
+    write(&library.join("tsserver.js"), "this one");
+    let bench = Bench::with(behaviour(), json!({}), &files, members).await;
+    bench.ask("references", args).await.unwrap();
+    let told = bench.peer(0).await.params("initialize").await;
+    let options = &told[0]["initializationOptions"];
+    assert_eq!(options["tsserver"]["path"], library.to_str().unwrap());
+    assert_eq!(options["tsserver"]["useSyntaxServer"], "never");
+    assert_eq!(options["hostInfo"], "x");
 }
 
 async fn a_stop_ends_everything_a_server_started() {
@@ -1756,26 +1884,8 @@ async fn an_idle_server_is_stopped() {
 // ----------------------------------------------------------------------------------------
 // In an engine
 
-async fn an_agent_sees_what_its_patch_changed() {
-    let bench = Bench::of(Kind::Gopls, &project(Kind::Gopls)).await;
-    let patch = "--- a/b/b.go\n+++ b/b/b.go\n@@ -1 +1,2 @@\n use cry\n+use gone\n";
-    let uses = json!({"path": "a.go", "line": 1, "symbol": "cry"});
-    let actions = [
-        ("code.references", uses.clone()),
-        ("code.diagnostics", json!({})),
-        ("workspace.apply_patch", json!({ "patch": patch })),
-        ("code.diagnostics", json!({"path": "b/b.go"})),
-        ("code.references", uses),
-    ];
-    let names: BTreeSet<&str> = actions.iter().map(|(name, _)| *name).collect();
-    let config = json!({
-        "version": 1,
-        "controller": {"kind": "builtin", "name": "steps"},
-        "tools": names,
-        "grants": ["fs.read", "fs.write", "exec"],
-        "policy": {"default": "allow"},
-        "budget": {"max_steps": 20},
-    });
+/// What each of `actions` gives a run with the configuration `config`, one after the other.
+async fn run(bench: &Bench, config: Value, actions: Vec<(&'static str, Value)>) -> Vec<Value> {
     let steps = FnController::new(move |call: DecideCall| -> Result<Decision, ErrorObject> {
         let mut state = call.state.clone();
         let mut results = state.get("results").cloned().unwrap_or_else(|| json!([]));
@@ -1824,7 +1934,33 @@ async fn an_agent_sees_what_its_patch_changed() {
         }
     };
     assert_eq!(result.status, RunStatus::Completed, "{result:#?}");
-    let output = result.output.unwrap();
+    result.output.unwrap()["results"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+async fn an_agent_sees_what_its_patch_changed() {
+    let bench = Bench::of(Kind::Gopls, &project(Kind::Gopls)).await;
+    let patch = "--- a/b/b.go\n+++ b/b/b.go\n@@ -1 +1,2 @@\n use cry\n+use gone\n";
+    let uses = json!({"path": "a.go", "line": 1, "symbol": "cry"});
+    let actions = [
+        ("code.references", uses.clone()),
+        ("code.diagnostics", json!({})),
+        ("workspace.apply_patch", json!({ "patch": patch })),
+        ("code.diagnostics", json!({"path": "b/b.go"})),
+        ("code.references", uses),
+    ];
+    let names: BTreeSet<&str> = actions.iter().map(|(name, _)| *name).collect();
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "steps"},
+        "tools": names,
+        "grants": ["fs.read", "fs.write", "exec"],
+        "policy": {"default": "allow"},
+        "budget": {"max_steps": 20},
+    });
+    let output = json!({"results": run(&bench, config, actions.into()).await});
     let value = |number: usize| &output["results"][number];
     assert_eq!(
         places(&items(value(0))),
@@ -1846,4 +1982,1208 @@ async fn an_agent_sees_what_its_patch_changed() {
     assert_eq!(bench.starts().await, 1);
     bench.servers.stop().await;
     bench.peer(0).await.end().await;
+}
+
+// ----------------------------------------------------------------------------------------
+// How the state of a server follows the workspace
+
+async fn a_check_of_a_state_that_is_over_is_not_waited_for() {
+    let behaviour = Behaviour {
+        kind: Kind::RustAnalyzer,
+        holds: vec!["textDocument/diagnostic".to_owned()],
+        ..Behaviour::default()
+    };
+    let files = project(Kind::RustAnalyzer);
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let about = json!({"path": "a/src/b.rs"});
+    let first = bench.asking("diagnostics", about);
+    let peer = bench.peer(0).await;
+    peer.received("textDocument/diagnostic", 1).await;
+    bench.write("a/src/b.rs", "use cry\nwarn\n");
+    let args = json!({"path": "a/src/lib.rs", "line": 1, "symbol": "cry"});
+    let mut second = bench.asking("references", args);
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    assert!(early.is_err(), "the first question holds the last state");
+    // It starts the check of the last state while the change waits to be told.
+    peer.order("answer").await;
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(places(&items(&first)), ["a/src/b.rs:2"]);
+    assert_eq!(items(&second.await.unwrap().unwrap()).len(), 2);
+    let asked = peer.params("textDocument/diagnostic").await;
+    assert_eq!(asked.len(), 2, "once for each state");
+}
+
+async fn every_question_during_changes_is_answered() {
+    for kind in [Kind::RustAnalyzer, Kind::Gopls] {
+        let bench = Bench::of(kind, &project(kind)).await;
+        let (a, b) = (declaring(kind), project(kind).last().unwrap().0);
+        for round in 0..30 {
+            let mut asking = Vec::new();
+            for number in 0..6 {
+                bench.write(b, &format!("use cry\n{}", "warn\n".repeat(round + number)));
+                let about = json!({"path": a, "line": 1, "symbol": "cry"});
+                asking.push(bench.asking("diagnostics", json!({})));
+                asking.push(bench.asking("references", about));
+                asking.push(bench.asking("diagnostics", json!({"path": b})));
+                if number % 2 == 0 {
+                    tokio::time::sleep(Duration::from_millis(number as u64)).await;
+                }
+            }
+            for asking in asking {
+                asking.await.unwrap().unwrap();
+            }
+            let found = bench.all("diagnostics", json!({})).await;
+            assert_eq!(found.len(), round + 5, "{kind:?}, round {round}");
+        }
+        assert_eq!(bench.starts().await, 1);
+    }
+}
+
+async fn a_check_with_fewer_runs_than_projects_ends() {
+    let behaviour = Behaviour {
+        one_check: true,
+        ..checking()
+    };
+    let files = [
+        ("a/Cargo.toml", "[workspace]\n"),
+        ("a/lib.rs", "warn\n"),
+        ("b/Cargo.toml", ""),
+        ("b/lib.rs", "warn\n"),
+    ];
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let first = bench.asking("diagnostics", json!({}));
+    let peer = bench.peer(0).await;
+    peer.received(FLYCHECK, 1).await;
+    peer.order("check").await;
+    assert_eq!(items(&first.await.unwrap().unwrap()).len(), 2);
+
+    // One that goes on is ended for a change all the same.
+    bench.write("b/lib.rs", "warn\nwarn\n");
+    let second = bench.asking("diagnostics", json!({}));
+    peer.received(FLYCHECK, 2).await;
+    bench.write("b/lib.rs", "nothing\n");
+    let third = bench.asking("diagnostics", json!({}));
+    peer.received(FLYCHECK, 3).await;
+    assert_eq!(peer.params("rust-analyzer/cancelFlycheck").await.len(), 1);
+    peer.order("check").await;
+    for asking in [second, third] {
+        assert_eq!(items(&asking.await.unwrap().unwrap()).len(), 1);
+    }
+}
+
+async fn a_server_that_reads_a_change_late_is_waited_for() {
+    let kind = Kind::RustAnalyzer;
+    let bench = Bench::of(kind, &project(kind)).await;
+    agree(&bench, kind, declaring(kind), "cry", "at the start").await;
+    let peer = bench.peer(0).await;
+    peer.order("pause").await;
+    peer.happened("paused").await;
+    bench.write("a/src/new.rs", "use cry\n");
+    bench.write("a/src/lib.rs", "def cry\nmod b;\nmod new;\n");
+    let args = json!({"path": "a/src/lib.rs", "line": 1, "symbol": "cry"});
+    let asking = bench.asking("references", args);
+    peer.happened("taken").await;
+    // Longer than it has to say that it loads again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    peer.order("go").await;
+    let answer = asking.await.unwrap().unwrap();
+    assert_eq!(answer["complete"], true, "{answer:#}");
+    assert_eq!(places(&items(&answer)), bench.truth("cry"));
+}
+
+/// Asks about a workspace while the workspaces of its run are removed.
+struct Curious {
+    inner: Arc<DirWorkspaces>,
+    servers: Arc<LanguageServers>,
+    workspace: Mutex<Option<Arc<dyn Workspace>>>,
+}
+
+#[async_trait::async_trait]
+impl WorkspaceProvider for Curious {
+    async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        self.inner.open(request).await
+    }
+
+    async fn release_run(&self, run: &RunId) -> Result<bool, ErrorObject> {
+        let workspace = self.workspace.lock().unwrap().take().unwrap();
+        let (args, cancel) = (json!({"query": "cry"}), CancelToken::new());
+        let answer = ask(&self.servers, &workspace, "symbols", args, cancel).await;
+        assert_eq!(answer.unwrap_err().code.as_str(), "not_found");
+        self.inner.release_run(run).await
+    }
+}
+
+async fn a_released_run_gets_no_other_server() {
+    let behaviour = Behaviour {
+        kind: Kind::RustAnalyzer,
+        hold: true,
+        ..Behaviour::default()
+    };
+    let files = project(Kind::RustAnalyzer);
+    let bench = Bench::new(behaviour, json!({"max_running": 1}), &files).await;
+    let run = RunId::new("run_2").unwrap();
+    let spec = || DirWorkspaces::spec(WorkspaceKind::Disposable, &bench.root, GRANTS.into());
+    let copy = open(&bench.provider, "run_2", spec()).await;
+    let asking = |copy: &Arc<dyn Workspace>| {
+        let args = json!({"path": "a/src/lib.rs", "line": 1, "symbol": "cry"});
+        let cancel = CancelToken::new();
+        tokio::spawn(ask(&bench.servers, copy, "references", args, cancel))
+    };
+    let waits = asking(&copy);
+    let peer = bench.peer(0).await;
+    peer.received("initialized", 1).await;
+    bench.servers.release(&run).await;
+    assert_eq!(waits.await.unwrap().unwrap_err().code.as_str(), "not_found");
+    peer.end().await;
+    assert_eq!(bench.starts().await, 1);
+
+    // A question that comes later is one of a run that goes on.
+    let waits = asking(&copy);
+    bench.peer(1).await.received("initialized", 1).await;
+    let fork = WorkspaceId::new("ws_2").unwrap();
+    let second = asking(&copy.fork(fork).await.unwrap());
+    let guard = bench.servers.guard(Arc::new(Curious {
+        inner: bench.provider.clone(),
+        servers: bench.servers.clone(),
+        workspace: Mutex::new(Some(copy)),
+    }));
+    guard.release_run(&run).await.unwrap();
+    for asking in [waits, second] {
+        assert_eq!(
+            asking.await.unwrap().unwrap_err().code.as_str(),
+            "not_found"
+        );
+    }
+    assert_eq!(bench.starts().await, 2);
+}
+
+async fn packages_that_come_start_the_server_again() {
+    let modules = "node_modules/.package-lock.json";
+    let packages = "venv/lib/python3.12/site-packages";
+    for (kind, ignored, there, come) in [
+        (Kind::TypeScript, "node_modules", modules, modules),
+        (
+            Kind::Pyright,
+            "venv",
+            "venv/pyvenv.cfg",
+            &format!("{packages}/new/__init__.py"),
+        ),
+    ] {
+        let mut files = project(kind);
+        files.push((".gitignore", ignored));
+        files.push((there, "old"));
+        let bench = Bench::of(kind, &files).await;
+        write_old(&bench.root.join(packages).join("old.py"), "");
+        let before = bench.workspace.revision().await.unwrap();
+        for _ in 0..2 {
+            bench.all("diagnostics", json!({})).await;
+        }
+        assert_eq!(bench.starts().await, 1, "{kind:?}");
+        bench.write(come, "new");
+        assert_eq!(bench.workspace.revision().await.unwrap(), before);
+        for _ in 0..2 {
+            bench.all("diagnostics", json!({})).await;
+        }
+        assert_eq!(bench.starts().await, 2, "{kind:?}");
+    }
+}
+
+/// What is missing may come without a change in the workspace.
+async fn a_project_with_something_missing_is_loaded_again() {
+    for (kind, path, missing) in [
+        (Kind::Gopls, "a.go", "def cry\nuse gone\n"),
+        (Kind::RustAnalyzer, "a/Cargo.toml", "gone = \"1\"\n"),
+    ] {
+        let bench = Bench::of(kind, &project(kind)).await;
+        let whole = json!({});
+        bench.all("diagnostics", whole.clone()).await;
+        bench.all("diagnostics", whole.clone()).await;
+        let peer = bench.peer(0).await;
+        let loaded = async || {
+            let vendored = |params: &Value| {
+                let changes = params["changes"].as_array().unwrap().iter();
+                let mut changes = changes.map(|change| change["uri"].as_str().unwrap());
+                changes.any(|uri| uri.ends_with("vendor/modules.txt"))
+            };
+            let changes = peer.params("workspace/didChangeWatchedFiles").await;
+            changes.iter().filter(|params| vendored(params)).count()
+                + peer.params("rust-analyzer/reloadWorkspace").await.len()
+        };
+        assert_eq!(loaded().await, 0, "{kind:?}");
+        let old = std::fs::read_to_string(bench.root.join(path)).unwrap();
+        bench.write(path, missing);
+        let one = json!({"path": declaring(kind)});
+        for (count, args) in [whole.clone(), one, whole.clone()].into_iter().enumerate() {
+            let answer = bench.ask("diagnostics", args).await.unwrap();
+            let said = answer["complete"] == false || !items(&answer).is_empty();
+            assert!(said, "{kind:?}: {answer:#}");
+            assert_eq!(loaded().await, count, "{kind:?}");
+        }
+        bench.write(path, &old);
+        for _ in 0..2 {
+            bench.all("diagnostics", whole.clone()).await;
+            assert_eq!(loaded().await, 3, "{kind:?}");
+        }
+        assert_eq!(bench.starts().await, 1, "{kind:?}");
+    }
+}
+
+/// Errors of a dependency are not listed, and what nothing in the build uses of it is not said.
+async fn vendored_code_is_not_the_projects() {
+    let mut files = project(Kind::Gopls);
+    files.push(("vendor/dep/dep.go", "use nothing\n"));
+    files.push(("vendor/dep/testdata/x.go", "use cry\n"));
+    let bench = Bench::of(Kind::Gopls, &files).await;
+    for text in ["use nothing\n", "\nuse nothing\n"] {
+        bench.write("vendor/dep/dep.go", text);
+        assert!(bench.all("diagnostics", json!({})).await.is_empty());
+    }
+    assert_eq!(bench.uses("a.go", "cry").await.len(), 2);
+    let vendored = bench.all("diagnostics", json!({"path": "vendor/dep/dep.go"}));
+    assert_eq!(vendored.await.len(), 1);
+}
+
+/// The changes a server was told of, as `number path`.
+async fn told(bench: &Bench, peer: &Peer) -> Vec<String> {
+    let root = PathBuf::from(bench.workspace.root().unwrap());
+    let root = root.to_str().unwrap().replace(' ', "%20");
+    let told = peer.params("workspace/didChangeWatchedFiles").await;
+    let changes = told
+        .iter()
+        .flat_map(|params| params["changes"].as_array().unwrap());
+    let change = |change: &Value| {
+        let uri = change["uri"].as_str().unwrap();
+        let path = uri.split_once(&root).map_or(uri, |(_, path)| path);
+        format!("{} {}", change["type"], path.trim_start_matches('/'))
+    };
+    changes.map(change).collect()
+}
+
+async fn what_a_link_leads_to_may_have_changed() {
+    #[cfg(unix)]
+    {
+        let mut files = project(Kind::Gopls);
+        files.extend([(".gitignore", "made\n"), ("made/x.txt", "use cry\n")]);
+        let bench = Bench::of(Kind::Gopls, &files).await;
+        std::os::unix::fs::symlink("made/x.txt", bench.root.join("x.go")).unwrap();
+        // Up to the second question it is told of every file that was written.
+        for _ in 0..2 {
+            assert_eq!(bench.uses("a.go", "cry").await, bench.truth("cry"));
+        }
+        bench.write("made/x.txt", "\nuse cry\nuse cry\n");
+        bench.write("b/b.go", "\nuse cry\n");
+        assert_eq!(bench.uses("a.go", "cry").await, bench.truth("cry"));
+        let peer = bench.peer(0).await;
+        assert_eq!(told(&bench, &peer).await, ["2 b/b.go", "2 x.go"]);
+    }
+}
+
+/// The server would go on with the last text of it that was sent.
+async fn a_document_that_cannot_be_sent_starts_the_server_again() {
+    let bench = Bench::of(Kind::TypeScript, &project(Kind::TypeScript)).await;
+    assert_eq!(bench.uses("a.ts", "cry").await, bench.truth("cry"));
+    let cry = json!({"path": "a.ts", "line": 1, "symbol": "cry"});
+    let large = vec![b'x'; (2 << 20) + 1];
+    // With another file of the project there is one that loads it, and the server reads the file.
+    let with = [
+        &["a.ts:1", "b/b.ts:1", "b/c.ts:1"][..],
+        &["a.ts:1", "b/c.ts:1"],
+    ];
+    let texts = [&b"use cry \xff\n"[..], &large];
+    for ((starts, bytes), with) in (2..).zip(texts).zip(with) {
+        std::fs::write(bench.root.join("b/b.ts"), bytes).unwrap();
+        let answer = bench.ask("references", cry.clone()).await.unwrap();
+        assert_eq!(places(&items(&answer)), ["a.ts:1"]);
+        assert!(note(&answer).contains("left out b/b.ts"), "{answer}");
+        assert_eq!(bench.starts().await, starts);
+        bench.write("b/c.ts", "use cry\n");
+        assert_eq!(bench.uses("a.ts", "cry").await, with);
+        std::fs::remove_file(bench.root.join("b/c.ts")).unwrap();
+        bench.write("b/b.ts", "use cry\n");
+        assert_eq!(bench.uses("a.ts", "cry").await, bench.truth("cry"));
+    }
+}
+
+/// It is still a part of its project.
+async fn a_file_that_is_ignored_is_not_deleted() {
+    let bench = Bench::of(Kind::Gopls, &project(Kind::Gopls)).await;
+    let cry = json!({"path": "a.go", "line": 1, "symbol": "cry"});
+    bench.ask("references", cry.clone()).await.unwrap();
+    bench.write(".gitignore", "b\n");
+    let answer = bench.ask("references", cry).await.unwrap();
+    assert_eq!(items(&answer).len(), 2, "{answer}");
+    let peer = bench.peer(0).await;
+    assert_eq!(told(&bench, &peer).await, ["1 .gitignore"]);
+}
+
+async fn a_module_that_is_not_in_the_go_work_is_alone() {
+    let behaviour = Behaviour {
+        kind: Kind::Gopls,
+        asks: true,
+        ..Behaviour::default()
+    };
+    let files = [
+        ("go.work", "use ./a\n"),
+        ("a/go.mod", "module a\n"),
+        ("a/a.go", "def cry\n"),
+        ("x/go.mod", "module x\n"),
+    ];
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let cry = json!({"path": "a/a.go", "line": 1, "symbol": "cry"});
+    bench.ask("references", cry).await.unwrap();
+    let peer = bench.peer(0).await;
+    let answer = |events: &[Value]| {
+        let mut messages = events.iter().map(|event| &event["message"]);
+        let answer = messages.find(|message| message["id"] == 8 && message["method"].is_null());
+        answer.map(|answer| answer["result"].clone())
+    };
+    peer.until(|events| answer(events).is_some()).await;
+    let settings = answer(&peer.events.borrow());
+    let folders = &peer.params("initialize").await[0]["workspaceFolders"];
+    let names = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| folder["name"].as_str());
+    let names: Vec<_> = names.map(Option::unwrap).collect();
+    assert_eq!(names, [".", "x"]);
+    let alone = json!({"words": 3, "env": {"GOWORK": "off"}});
+    assert_eq!(settings, Some(json!([{"words": 3}, alone])));
+}
+
+/// The status of the server is about the last project only.
+async fn a_check_that_failed_for_one_project_is_not_complete() {
+    let mut files = project(Kind::RustAnalyzer);
+    files.push(("x/Cargo.toml", "[workspace]\n"));
+    files.push(("x/src/lib.rs", "warn\n"));
+    let bench = Bench::new(checking(), json!({}), &files).await;
+    let asking = bench.asking("diagnostics", json!({}));
+    let peer = bench.peer(0).await;
+    peer.received(FLYCHECK, 1).await;
+    peer.order("fail").await;
+    let answer = asking.await.unwrap().unwrap();
+    assert_eq!(places(&items(&answer)), ["x/src/lib.rs:1"]);
+    assert!(
+        note(&answer).contains("could not run (no lock)"),
+        "{answer}"
+    );
+    let asking = bench.asking("diagnostics", json!({}));
+    peer.received(FLYCHECK, 2).await;
+    peer.order("check").await;
+    assert_eq!(asking.await.unwrap().unwrap()["complete"], true);
+}
+
+async fn a_check_that_was_not_finished_is_started_again() {
+    let options = json!({"idle_ms": 2_000});
+    let bench = Bench::new(checking(), options, &project(Kind::RustAnalyzer)).await;
+    let error = bench.ask("diagnostics", json!({})).await.unwrap_err();
+    assert!(
+        error.message.contains("did not finish its check"),
+        "{error:?}"
+    );
+    let asking = bench.asking("diagnostics", json!({}));
+    let peer = bench.peer(0).await;
+    peer.received(FLYCHECK, 2).await;
+    peer.order("check").await;
+    assert_eq!(asking.await.unwrap().unwrap()["complete"], true);
+}
+
+// ----------------------------------------------------------------------------------------
+// What an answer says beside its list
+
+async fn files_with_the_name_and_no_use_of_it_are_named() {
+    let files = [
+        ("tsconfig.json", "{}"),
+        ("a.ts", "def cry\n"),
+        ("b.ts", "use cry\nuse cry\n"),
+        ("comment.ts", "# cry\n"),
+        ("other.ts", "# cry_out $cry crying\n"),
+        ("App.vue", "<script>use cry</script>\n"),
+        ("a.html", "<script>use cry</script>\n"),
+        ("notes.txt", "cry\n"),
+    ];
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    std::fs::write(bench.root.join("latin.ts"), b"# caf\xe9 cry\n").unwrap();
+    std::fs::write(bench.root.join("large.ts"), "#".repeat((2 << 20) + 1)).unwrap();
+    let answer = bench.ask("references", cry("a.ts")).await.unwrap();
+    // The server has read the project, so the list is all it can find.
+    assert_eq!(answer["complete"], true, "{answer:#}");
+    assert_eq!(places(&items(&answer)), ["a.ts:1", "b.ts:1", "b.ts:2"]);
+    let named = ["comment.ts", "large.ts", "latin.ts", "App.vue", "a.html"];
+    assert_eq!(also_in(&answer), named);
+    assert!(answer.get("also_in_count").is_none());
+    // A place that is not listed is one all the same.
+    let args = json!({"path": "a.ts", "line": 1, "symbol": "cry", "limit": 1});
+    let answer = bench.ask("references", args).await.unwrap();
+    assert_eq!(answer["more"], true);
+    assert_eq!(also_in(&answer), named);
+    let answer = bench.ask("definition", cry("a.ts")).await.unwrap();
+    assert!(answer.get("also_in").is_none());
+
+    // Every kind of server says it, with the files of its own language.
+    let more = [
+        ("text.ipynb", "cry"),
+        ("text.pyx", "cry"),
+        ("text.vue", "cry"),
+    ];
+    for kind in KINDS {
+        let mut files = project(kind);
+        let comment = declaring(kind).replace("a.", "comment.");
+        let comment = comment.replace("lib.", "b/comment.");
+        files.push((&comment, "# cry\nmod comment;\n"));
+        files.extend(more);
+        let bench = Bench::of(kind, &files).await;
+        let answer = bench.ask("references", cry(declaring(kind))).await.unwrap();
+        let mut named = vec![&comment[..]];
+        match kind {
+            Kind::Pyright => named.extend(["text.ipynb", "text.pyx"]),
+            Kind::TypeScript => named.push("text.vue"),
+            _ => {}
+        }
+        assert_eq!(also_in(&answer), named, "{kind:?}: {answer:#}");
+        assert_eq!(answer["complete"], kind != Kind::Plain, "{answer:#}");
+    }
+}
+
+async fn the_files_with_the_name_are_counted_when_they_are_many() {
+    let mut files = project(Kind::Gopls);
+    let paths: Vec<String> = (0..21).map(|number| format!("c/{number:02}.go")).collect();
+    files.extend(paths.iter().map(|path| (&path[..], "# cry\n")));
+    let bench = Bench::of(Kind::Gopls, &files).await;
+    let answer = bench.ask("references", cry("a.go")).await.unwrap();
+    assert_eq!(also_in(&answer), paths[..20]);
+    assert_eq!(answer["also_in_count"], 21);
+    bench.remove("c/20.go");
+    let answer = bench.ask("references", cry("a.go")).await.unwrap();
+    assert_eq!(also_in(&answer), paths[..20]);
+    assert!(answer.get("also_in_count").is_none());
+}
+
+async fn python_files_that_the_configuration_leaves_out_are_told_one_by_one() {
+    let mut files = vec![
+        ("pyproject.toml", "only src"),
+        ("src/a.py", "def cry\ndef moan\n"),
+        ("src/b.py", "use cry\n"),
+        ("src/empty.py", ""),
+        ("tests/t.py", "use cry\ndef weep\n"),
+    ];
+    let bench = Bench::of(Kind::Pyright, &files).await;
+    let args = cry("src/a.py");
+    let answer = bench.ask("references", args.clone()).await.unwrap();
+    let left_out = "toy left out tests/t.py: its configuration does not include it";
+    assert!(note(&answer).contains(left_out), "{answer:#}");
+    assert_eq!(places(&items(&answer)), ["src/a.py:1", "src/b.py:1"]);
+    assert_eq!(also_in(&answer), ["tests/t.py"]);
+    let answer = bench.ask("symbols", json!({"query": "weep"})).await;
+    assert!(note(&answer.unwrap()).contains(left_out));
+    let answer = bench.ask("references", cry("tests/t.py")).await.unwrap();
+    assert!(note(&answer).contains(left_out), "{answer:#}");
+    // It says nothing about files that do not have the name.
+    let moan = json!({"path": "src/a.py", "line": 2, "symbol": "moan"});
+    assert_eq!(bench.all("references", moan).await.len(), 1);
+    bench.all("symbols", json!({"query": "moan"})).await;
+
+    // An open file is part of every answer, and a changed one is open.
+    bench.write("tests/t.py", "def weep\nuse cry\n");
+    assert_eq!(bench.uses("src/a.py", "cry").await, bench.truth("cry"));
+    let found = bench.all("symbols", json!({"query": "weep"})).await;
+    assert_eq!(places(&found), ["tests/t.py:1"]);
+
+    // A file that is gone is none that is left out.
+    bench.remove("tests/t.py");
+    bench.remove("src/b.py");
+    assert_eq!(bench.uses("src/a.py", "cry").await, ["src/a.py:1"]);
+
+    // The problems of every file are asked for while it is open, also when it is closed later.
+    let many: Vec<String> = (0..110).map(|number| format!("many/{number}.py")).collect();
+    files.extend(many.iter().map(|path| (&path[..], "warn\n")));
+    let bench = Bench::of(Kind::Pyright, &files).await;
+    let args = json!({"limit": 1000});
+    assert_eq!(bench.all("diagnostics", args).await.len(), 110);
+}
+
+async fn a_change_in_every_project_is_in_the_next_answer() {
+    // Two projects, and a file that is in neither.
+    let files = [
+        ("a/tsconfig.json", "{}"),
+        ("a/a.ts", "def cry\n"),
+        ("b/tsconfig.json", "{}"),
+        ("b/a.ts", "nothing\n"),
+        ("b/b.ts", "nothing\n"),
+        ("t/t.ts", "nothing\n"),
+    ];
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    assert_eq!(bench.uses("a/a.ts", "cry").await, ["a/a.ts:1"]);
+    for path in ["b/b.ts", "b/a.ts", "t/t.ts"] {
+        bench.write(path, "use cry\n");
+        assert_eq!(bench.uses("a/a.ts", "cry").await, bench.truth("cry"));
+    }
+    // Nothing is asked again when nothing has changed.
+    let peer = bench.peer(0).await;
+    let commands = "workspace/executeCommand";
+    let count = peer.params(commands).await.len();
+    assert_eq!(bench.uses("a/a.ts", "cry").await, bench.truth("cry"));
+    assert_eq!(peer.params(commands).await.len(), count);
+    assert_eq!(bench.starts().await, 1);
+}
+
+async fn a_project_is_loaded_by_a_file_of_its_own() {
+    // Each project leaves out the file that looks like the one to open, and too many are missing
+    // then to open them all. The files outside of every project are few.
+    let mut files = vec![
+        ("tsconfig.json", "only lib"),
+        ("a.ts", "nothing\n"),
+        ("lib/a.ts", "def cry\n"),
+        ("x/tsconfig.json", "only deep/lib"),
+        ("x/a.ts", "use cry\n"),
+        ("scripts/a.ts", "use cry\n"),
+    ];
+    let own: Vec<String> = (0..20).map(|number| format!("lib/m{number}.ts")).collect();
+    let other: Vec<String> = (0..20).map(|n| format!("x/deep/lib/{n}.ts")).collect();
+    files.extend(
+        own.iter()
+            .chain(&other)
+            .map(|path| (&path[..], "use cry\n")),
+    );
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    for change in [None, Some("lib/m1.ts"), Some("scripts/a.ts")] {
+        if let Some(path) = change {
+            bench.write(path, "use cry\nuse cry\n");
+        }
+        assert_eq!(bench.uses("lib/a.ts", "cry").await, bench.truth("cry"));
+        let found = bench.all("symbols", json!({"query": "cry"})).await;
+        assert_eq!(places(&found), ["lib/a.ts:1"]);
+        bench.all("diagnostics", json!({})).await;
+    }
+    // They stay open, but not the whole project.
+    let peer = bench.peer(0).await;
+    let opened = peer.params("textDocument/didOpen").await.len();
+    assert!(opened < 10, "{opened}");
+}
+
+async fn only_projects_that_a_server_is_told_of_are_counted() {
+    for (kind, manifest) in [
+        (Kind::RustAnalyzer, "Cargo.toml"),
+        (Kind::TypeScript, "tsconfig.json"),
+    ] {
+        let extension = if kind == Kind::TypeScript { "ts" } else { "rs" };
+        let mut files = Vec::new();
+        for number in 0..51 {
+            let text = if number == 0 {
+                "def cry\n"
+            } else {
+                "use cry\n"
+            };
+            files.push((format!("p{number:02}/{manifest}"), ""));
+            files.push((format!("p{number:02}/lib.{extension}"), text));
+        }
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (&path[..], *text))
+            .collect();
+        let bench = Bench::of(kind, &files).await;
+        let args = cry(files[1].0);
+        let answer = bench.ask("references", args).await.unwrap();
+        if kind == Kind::TypeScript {
+            assert_eq!(answer["complete"], true, "{answer:#}");
+            assert_eq!(items(&answer).len(), 51);
+        } else {
+            let told = "toy was told of 50 projects only, and there are 51;";
+            assert!(note(&answer).contains(told), "{answer:#}");
+            assert_eq!(items(&answer).len(), 50);
+        }
+    }
+}
+
+async fn a_search_finds_what_only_an_outline_has() {
+    let files = [
+        ("Cargo.toml", ""),
+        (
+            "src/lib.rs",
+            "def config\n  def timeout\ndef timeouts\nmod b;\n",
+        ),
+        ("src/b.rs", "use timeout\n"),
+        ("src/not_built.rs", "def outer\n  def interval\n"),
+    ];
+    let bench = Bench::of(Kind::RustAnalyzer, &files).await;
+    let found = bench.all("symbols", json!({"query": "Timeout"})).await;
+    let field = json!({
+        "name": "timeout", "kind": "function", "container": "config",
+        "path": "src/lib.rs", "line": 2, "end_line": 2,
+    });
+    // What both have is listed once.
+    assert_eq!(found[0], field);
+    assert_eq!(places(&found), ["src/lib.rs:2", "src/lib.rs:3"]);
+    let answer = bench.ask("symbols", json!({"query": "interval"})).await;
+    let answer = answer.unwrap();
+    assert!(note(&answer).contains("left out src/not_built.rs"));
+    assert!(items(&answer).is_empty(), "{answer:#}");
+}
+
+async fn sources_that_no_server_reads_are_named_with_the_problems() {
+    let mut files = project(Kind::TypeScript);
+    files.push(("page.html", "use gone"));
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    bench.all("diagnostics", json!({})).await;
+    let sources = [("App.vue", "use gone"), ("b/x.svelte", "use gone")];
+    files.extend(sources);
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    let unread = "toy does not read 2 sources with code in its language, such as App.vue;";
+    assert!(note(&answer).contains(unread), "{answer:#}");
+    bench.all("diagnostics", json!({"path": "a.ts"})).await;
+    // One that another server handles is not passed over.
+    let behaviour = Behaviour {
+        kind: Kind::TypeScript,
+        diagnostics: "offer".to_owned(),
+        ..Behaviour::default()
+    };
+    let options = json!({"beside": {"vue": "vue", "svelte": "svelte"}});
+    let bench = Bench::new(behaviour, options, &files).await;
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert!(!note(&answer).contains("does not read"), "{answer:#}");
+}
+
+async fn a_file_that_cannot_be_opened_could_not_be_checked() {
+    let bench = Bench::of(Kind::Pyright, &project(Kind::Pyright)).await;
+    std::fs::write(bench.root.join("latin.py"), b"# \xe9 cry\nuse gone\n").unwrap();
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    let failed = "1 files could not be checked, such as latin.py: it is larger than 2 MiB or not";
+    assert!(note(&answer).contains(failed), "{answer:#}");
+
+    // One outside of every project is in no answer of a server that only opens it.
+    let mut files = project(Kind::TypeScript);
+    files.retain(|(path, _)| *path != "tsconfig.json");
+    files.push(("also.ts", "def moan\n"));
+    let bench = Bench::of(Kind::TypeScript, &files).await;
+    std::fs::write(bench.root.join("latin.ts"), b"// \xe9 cry\n").unwrap();
+    let answer = bench.ask("references", cry("a.ts")).await.unwrap();
+    let left_out = "toy left out latin.ts: no project it has loaded includes it;";
+    assert!(note(&answer).contains(left_out), "{answer:#}");
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert!(note(&answer).contains(left_out), "{answer:#}");
+    // Where it does not have the name, nothing is missing.
+    assert_eq!(bench.uses("also.ts", "moan").await, ["also.ts:1"]);
+}
+
+async fn a_dollar_is_part_of_a_name_in_javascript() {
+    for (kind, column) in [(Kind::TypeScript, 9), (Kind::Pyright, 4)] {
+        let mut files = project(kind);
+        let path = if kind == Kind::Pyright {
+            "x.py"
+        } else {
+            "x.ts"
+        };
+        files.push((path, "use cry$ cry\n"));
+        let bench = Bench::of(kind, &files).await;
+        // Where the name is asked about shows in what the server is asked.
+        bench.all("definition", cry(path)).await;
+        let asked = bench.peer(0).await.params("textDocument/definition").await;
+        assert_eq!(asked[0]["position"]["character"], column + 1, "{kind:?}");
+    }
+}
+
+async fn a_policy_with_paths_does_not_open_answers_about_other_files() {
+    let bench = Bench::of(Kind::Gopls, &project(Kind::Gopls)).await;
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "steps"},
+        "tools": ["code.definition", "code.references", "code.symbols", "code.diagnostics"],
+        "grants": ["fs.read", "fs.write", "exec"],
+        "policy": {
+            "default": "deny",
+            "rules": [{"tool": "code.*", "paths": ["b/**"], "decision": "allow"}],
+        },
+        "budget": {"max_steps": 20},
+    });
+    let actions = vec![
+        ("code.definition", cry("b/b.go")),
+        ("code.references", cry("b/b.go")),
+        ("code.symbols", json!({"query": "cry"})),
+        ("code.diagnostics", json!({})),
+        ("code.symbols", json!({"path": "b/b.go"})),
+        ("code.diagnostics", json!({"path": "b/b.go"})),
+        ("code.symbols", json!({"path": "a.go"})),
+    ];
+    let results = run(&bench, config, actions).await;
+    let denied = |result: &Value| result["error"]["code"] == "denied";
+    let denied: Vec<bool> = results.iter().map(denied).collect();
+    assert_eq!(
+        denied,
+        [true, true, true, true, false, false, true],
+        "{results:#?}"
+    );
+    assert_eq!(results[4]["symbols"], json!([]));
+    assert_eq!(results[5]["diagnostics"], json!([]));
+}
+
+async fn what_a_server_says_is_wrong_with_it_is_passed_on() {
+    let behaviour = Behaviour {
+        kind: Kind::RustAnalyzer,
+        trouble: "no such\ncrate".to_owned(),
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &project(Kind::RustAnalyzer)).await;
+    let answer = bench.ask("references", cry("a/src/lib.rs")).await.unwrap();
+    let trouble = "toy reports a problem (no such crate); use workspace.search";
+    assert!(note(&answer).contains(trouble), "{answer:#}");
+    assert_eq!(items(&answer).len(), 2);
+    // It has no answer for an operator.
+    let args = json!({"path": "a/src/lib.rs", "line": 1, "symbol": " "});
+    let error = bench.ask("references", args).await.unwrap_err();
+    let refused = "toy answered: nothing there. It reports a problem (no such crate)";
+    assert_eq!(error.message, refused);
+}
+
+async fn a_project_that_is_too_large_is_named() {
+    let behaviour = Behaviour {
+        kind: Kind::TypeScript,
+        disabled: true,
+        ..Behaviour::default()
+    };
+    let mut files = project(Kind::TypeScript);
+    files.retain(|(path, _)| *path != "tsconfig.json");
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let answer = bench.ask("references", cry("a.ts")).await.unwrap();
+    let large = "the project b is too large for the server to analyse; use workspace.search";
+    assert!(note(&answer).contains(large), "{answer:#}");
+}
+
+async fn an_error_that_two_sources_find_is_listed_once() {
+    let behaviour = Behaviour {
+        kind: Kind::RustAnalyzer,
+        repeats: true,
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &project(Kind::RustAnalyzer)).await;
+    bench.write("a/src/b.rs", "use cry\nuse gone\nuse away\n");
+    let args = json!({"path": "a/src/b.rs"});
+    let answer = bench.ask("diagnostics", args).await.unwrap();
+    let found = items(&answer);
+    let messages: Vec<&str> = found
+        .iter()
+        .map(|item| item["message"].as_str().unwrap())
+        .collect();
+    // In the words of the compiler.
+    assert_eq!(messages, ["gone is not declared", "away is not declared"]);
+}
+
+async fn servers_that_were_asked_about_different_files_are_noticed() {
+    let behaviour = Behaviour {
+        hold: true,
+        ready: "status".to_owned(),
+        ..Behaviour::default()
+    };
+    let mut files = project(Kind::Plain);
+    files.push(("c.also", "def crying\n"));
+    let options = json!({"beside": {"also": "also"}});
+    let bench = Bench::new(behaviour, options, &files).await;
+    let asking = bench.asking("symbols", json!({"query": "cry"}));
+    let (first, second) = (bench.peer(0).await, bench.peer(1).await);
+    for peer in [&first, &second] {
+        peer.received("initialized", 1).await;
+    }
+    first.order("index").await;
+    first.received("workspace/symbol", 1).await;
+    bench.write("b.toy", "nothing\n");
+    second.order("index").await;
+    let answer = asking.await.unwrap().unwrap();
+    let changed = "the files changed while the servers were asked; ask again";
+    assert!(note(&answer).contains(changed), "{answer:#}");
+    let again = bench.ask("symbols", json!({"query": "cry"})).await.unwrap();
+    assert!(!note(&again).contains(changed), "{again:#}");
+}
+
+// ----------------------------------------------------------------------------------------
+// Servers without a preset
+
+async fn an_edit_is_sent_as_the_server_takes_it() {
+    // The last line holds a mention, so that nothing of it can be left without a sign.
+    let texts = [
+        "use cry\nnothing\n",
+        "nothing\r\nuse cry\r\nuse cry",
+        "nothing\n😀 use cry\n😀é use cry",
+        "",
+        "nothing\rnothing\nuse cry",
+        "nothing\n\nuse cry",
+    ];
+    let object = |change: u64| json!({"openClose": true, "change": change});
+    for (sync, utf8) in [
+        (json!(2), false),
+        (object(2), true),
+        (json!(1), false),
+        (json!(0), false),
+        (json!({"openClose": true}), false),
+    ] {
+        let behaviour = Behaviour {
+            sync: sync.clone(),
+            utf8,
+            ..Behaviour::default()
+        };
+        let bench = Bench::new(behaviour, json!({}), &project(Kind::Plain)).await;
+        for text in texts {
+            bench.write("b.toy", text);
+            let step = format!("{sync}, {text:?}");
+            agree(&bench, Kind::Plain, "a.toy", "cry", &step).await;
+        }
+        let peer = bench.peer(0).await;
+        let changes = peer.params("textDocument/didChange").await.len();
+        let opened = peer.params("textDocument/didOpen").await.len();
+        assert_eq!(bench.starts().await, 1);
+        // Where the fifth text ends depends on what the server takes for a line, so the document is
+        // opened again instead of edited.
+        match sync.as_u64().or(sync["change"].as_u64()) {
+            Some(1) => assert_eq!((opened, changes), (2, 5), "{sync}"),
+            Some(2) => assert_eq!((opened, changes), (3, 4), "{sync}"),
+            _ => assert_eq!((opened, changes), (7, 0), "{sync}"),
+        }
+    }
+}
+
+async fn a_server_catches_up_before_it_is_asked() {
+    let behaviour = Behaviour {
+        behind: true,
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &project(Kind::Plain)).await;
+    agree(&bench, Kind::Plain, "a.toy", "cry", "at the start").await;
+    for word in ["wail", "sob"] {
+        bench.write("b.toy", &format!("def {word}\nuse cry\n"));
+        let answer = bench.ask("symbols", json!({"path": "b.toy"})).await;
+        let answer = answer.unwrap();
+        assert_eq!(items(&answer)[0]["name"], word, "{answer}");
+    }
+    bench.write("b.toy", "nothing\nuse cry\n");
+    agree(&bench, Kind::Plain, "a.toy", "cry", "a change").await;
+}
+
+async fn a_save_is_told_to_a_server_that_wants_to_know() {
+    let saves = |save: Value| Behaviour {
+        sync: json!({"openClose": true, "change": 2, "save": save}),
+        diagnostics: "save".to_owned(),
+        ..Behaviour::default()
+    };
+    let told = |peer: Arc<Peer>| async move {
+        let saved = peer.params("textDocument/didSave").await;
+        let name = |uri: &Value| uri.as_str().unwrap().rsplit('/').next().unwrap().to_owned();
+        let one = |saved: Value| (name(&saved["textDocument"]["uri"]), saved["text"].clone());
+        saved.into_iter().map(one).collect::<Vec<_>>()
+    };
+    let bench = Bench::new(saves(json!(true)), json!({}), &project(Kind::Plain)).await;
+    let problems = async |path: &str| {
+        let answer = bench.ask("diagnostics", json!({"path": path})).await;
+        let answer = answer.unwrap();
+        (places(&items(&answer)), note(&answer).to_owned())
+    };
+    assert!(problems("b.toy").await.0.is_empty());
+    assert_eq!(told(bench.peer(0).await).await, []);
+    // A change of one file breaks another one, and is taken back.
+    bench.write("a.toy", "def wail\n");
+    assert_eq!(problems("b.toy").await.0, ["b.toy:1"]);
+    bench.write("a.toy", "def cry\n");
+    let (listed, said) = problems("b.toy").await;
+    assert!(
+        listed.is_empty() && !said.contains("since the last change"),
+        "{said}"
+    );
+    let saved = told(bench.peer(0).await).await;
+    assert_eq!(
+        saved,
+        [
+            ("a.toy".to_owned(), Value::Null),
+            ("a.toy".to_owned(), Value::Null)
+        ]
+    );
+    // Nothing that is open has changed.
+    bench.remove("a.toy");
+    assert_eq!(problems("b.toy").await.0, ["b.toy:1"]);
+    assert_eq!(told(bench.peer(0).await).await[2].0, "b.toy");
+
+    let text = json!({"includeText": true});
+    let bench = Bench::new(saves(text), json!({}), &project(Kind::Plain)).await;
+    bench.write("b.toy", "warn\n");
+    bench
+        .ask("symbols", json!({"path": "b.toy"}))
+        .await
+        .unwrap();
+    bench.write("b.toy", "warn\nwarn\n");
+    bench
+        .ask("symbols", json!({"path": "b.toy"}))
+        .await
+        .unwrap();
+    let saved = told(bench.peer(0).await).await;
+    assert_eq!(
+        saved.last().unwrap(),
+        &("b.toy".to_owned(), json!("warn\nwarn\n"))
+    );
+
+    // One that does not want to know is not told, and says nothing of the other file.
+    let bench = Bench::new(saves(json!(false)), json!({}), &project(Kind::Plain)).await;
+    let args = json!({"path": "b.toy"});
+    bench.ask("diagnostics", args.clone()).await.unwrap();
+    bench.write("a.toy", "def wail\n");
+    let answer = bench.ask("diagnostics", args).await.unwrap();
+    let said = "toy has said nothing since the last change about b.toy, so what is listed may be \
+                older; only a check shows all errors";
+    assert_eq!(note(&answer), said);
+    assert_eq!(told(bench.peer(0).await).await, []);
+}
+
+async fn a_server_that_reads_nothing_before_a_file_is_open_gets_one() {
+    let lazy = |hold: bool| Behaviour {
+        ready: "progress".to_owned(),
+        lazy: true,
+        hold,
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(lazy(false), json!({}), &project(Kind::Plain)).await;
+    let answer = bench.ask("symbols", json!({"query": "cry"})).await.unwrap();
+    assert_eq!(places(&items(&answer)), ["a.toy:1"]);
+    assert_eq!(
+        bench
+            .peer(0)
+            .await
+            .params("textDocument/didOpen")
+            .await
+            .len(),
+        1
+    );
+
+    // It is not asked about a file it was just given either.
+    let bench = Bench::new(lazy(true), json!({}), &project(Kind::Plain)).await;
+    let args = json!({"path": "a.toy", "line": 1, "symbol": "cry"});
+    let asking = bench.asking("references", args);
+    let peer = bench.peer(0).await;
+    peer.received("textDocument/didOpen", 1).await;
+    // Longer than it must be silent.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(peer.params("textDocument/references").await.is_empty());
+    peer.order("index").await;
+    let answer = asking.await.unwrap().unwrap();
+    assert_eq!(places(&items(&answer)), ["a.toy:1", "b.toy:1"]);
+}
+
+async fn settings_are_sent_and_not_only_answered() {
+    const TOLD: &str = "workspace/didChangeConfiguration";
+    for settings in [json!({"toy": {"calm": true}}), Value::Null] {
+        let behaviour = Behaviour {
+            diagnostics: "offer".to_owned(),
+            ..Behaviour::default()
+        };
+        let files = [("a.toy", "warn\n")];
+        let members = json!({"settings": settings.clone()});
+        let bench = Bench::with(behaviour, json!({}), &files, members).await;
+        let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+        let told = bench.peer(0).await.params(TOLD).await;
+        if settings.is_null() {
+            assert_eq!((items(&answer).len(), told.len()), (1, 0));
+        } else {
+            assert!(items(&answer).is_empty(), "{answer}");
+            assert_eq!(told, [json!({ "settings": settings })]);
+        }
+    }
+
+    // The servers of the presets ask, and some would lose their options.
+    let behaviour = Behaviour {
+        kind: Kind::Gopls,
+        ..Behaviour::default()
+    };
+    let settings = json!({"gopls": {"a": 1}});
+    let members = json!({"settings": settings});
+    let bench = Bench::with(behaviour, json!({}), &project(Kind::Gopls), members).await;
+    let args = json!({"path": "a.go"});
+    bench.ask("symbols", args).await.unwrap();
+    let told = bench.peer(0).await.params(TOLD).await;
+    assert_eq!(told, Vec::<Value>::new());
+}
+
+async fn files_a_server_is_silent_about_are_waited_for_together() {
+    let behaviour = Behaviour {
+        diagnostics: "silent".to_owned(),
+        ..Behaviour::default()
+    };
+    let mut files = project(Kind::Plain);
+    let names: Vec<String> = (0..80).map(|number| format!("c/{number}.toy")).collect();
+    files.extend(names.iter().map(|name| (name.as_str(), "nothing\n")));
+    // Each group of files is waited for 5 s, which is too long when it has only ten.
+    let bench = Bench::new(behaviour, json!({"wait_ms": 30_000}), &files).await;
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert!(
+        note(&answer).starts_with("toy has said nothing about 82 files, such as a.toy, so"),
+        "{answer}"
+    );
+
+    // What is silent is said.
+    let bench = Bench::new(
+        Behaviour {
+            diagnostics: "silent".to_owned(),
+            ..Behaviour::default()
+        },
+        json!({}),
+        &[("a.toy", "nothing\n"), ("b.toy", "use gone\n")],
+    )
+    .await;
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert_eq!(places(&items(&answer)), ["b.toy:1"]);
+    assert!(
+        note(&answer).starts_with("toy has said nothing about a.toy, so"),
+        "{answer}"
+    );
+    // It has answered, as far as it ever does: a change is told once.
+    bench.write("b.toy", "use gone\nuse gone\n");
+    for _ in 0..2 {
+        let args = json!({"path": "b.toy"});
+        let answer = bench.ask("diagnostics", args).await.unwrap();
+        assert_eq!(items(&answer).len(), 2);
+    }
+    let told = bench.peer(0).await.params("textDocument/didChange").await;
+    assert_eq!(told.len(), 1);
+}
+
+async fn what_a_server_cannot_do_is_said() {
+    let place = json!({"path": "b.toy", "line": 1, "symbol": "cry"});
+    let questions = [
+        (
+            "definition",
+            "textDocument/definition",
+            place.clone(),
+            "find definitions",
+        ),
+        (
+            "references",
+            "textDocument/references",
+            place,
+            "find references",
+        ),
+        (
+            "symbols",
+            "textDocument/documentSymbol",
+            json!({"path": "a.toy"}),
+            "list the symbols of a file",
+        ),
+        (
+            "symbols",
+            "workspace/symbol",
+            json!({"query": "cry"}),
+            "find symbols by name",
+        ),
+    ];
+    let methods = || questions.iter().map(|(_, method, ..)| (*method).to_owned());
+    for claims in [false, true] {
+        let behaviour = Behaviour {
+            lacks: methods().collect(),
+            claims,
+            ..Behaviour::default()
+        };
+        let bench = Bench::new(behaviour, json!({}), &project(Kind::Plain)).await;
+        for (tool, method, args, what) in &questions {
+            let answer = bench.ask(tool, args.clone()).await.unwrap();
+            assert!(items(&answer).is_empty());
+            let said = format!("toy cannot {what}; use workspace.search");
+            assert_eq!(note(&answer), said);
+            let asked = bench.peer(0).await.params(method).await.len();
+            assert_eq!(asked, usize::from(claims), "{method}");
+        }
+    }
+    let behaviour = Behaviour {
+        registers: methods().collect(),
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &project(Kind::Plain)).await;
+    for (tool, _, args, _) in &questions {
+        let answer = bench.ask(tool, args.clone()).await.unwrap();
+        assert!(!items(&answer).is_empty(), "{answer}");
+    }
+}
+
+async fn what_is_no_longer_there_is_not_listed() {
+    let behaviour = Behaviour {
+        stale: true,
+        ..Behaviour::default()
+    };
+    let mut files = project(Kind::Plain);
+    files.extend([
+        ("gone.toy", "use cry\ndef past\n"),
+        (".gitignore", "out/\n"),
+    ]);
+    files.push(("out/made.toy", "use cry\n"));
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let args = json!({"path": "a.toy", "line": 1, "symbol": "cry"});
+    let answer = bench.ask("references", args.clone()).await.unwrap();
+    assert_eq!(items(&answer).len(), 4, "{answer}");
+    bench.remove("gone.toy");
+    bench.write("b.toy", "use cry\ndef other\n");
+    let answer = bench.ask("references", args).await.unwrap();
+    let left = items(&answer);
+    assert_eq!(places(&left[..2]), ["a.toy:1", "b.toy:1"]);
+    // An ignored file is there, but not content of the workspace.
+    let made = left[2]["external"].as_str().unwrap().replace('\\', "/");
+    assert!(
+        left.len() == 3 && made.ends_with("/out/made.toy"),
+        "{answer}"
+    );
+    let named = async |query: &str| {
+        let answer = bench.ask("symbols", json!({"query": query})).await;
+        places(&items(&answer.unwrap()))
+    };
+    assert!(named("past").await.is_empty());
+    assert_eq!(named("cry").await, ["a.toy:1"]);
+    bench.write("a.toy", "nothing\ndef wail\n");
+    assert!(named("cry").await.is_empty());
+}
+
+async fn a_note_ends_with_what_helps() {
+    let again = "ask again in a moment, or use workspace.search";
+    let check = "only a check shows all errors";
+    let place = json!({"path": "b.toy", "line": 1, "symbol": "cry"});
+    let sign = "toy gives no sign that it has read the whole project";
+    let behaviour = Behaviour {
+        diagnostics: "offer".to_owned(),
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &project(Kind::Plain)).await;
+    for (tool, args, end) in [
+        ("definition", place.clone(), Some(again)),
+        ("references", place, Some(again)),
+        ("symbols", json!({"query": "cry"}), Some(again)),
+        ("symbols", json!({"path": "a.toy"}), None),
+        ("diagnostics", json!({"path": "a.toy"}), Some(check)),
+        ("diagnostics", json!({}), Some(check)),
+    ] {
+        let answer = bench.ask(tool, args).await.unwrap();
+        let end = end.map(|end| format!("; {end}")).unwrap_or_default();
+        assert_eq!(note(&answer), format!("{sign}{end}"), "{tool}");
+    }
+
+    // The servers with a preset say other things, which end the same way.
+    let mut files = project(Kind::RustAnalyzer);
+    files.push(("a/src/c.rs", "use cry\n"));
+    let bench = Bench::of(Kind::RustAnalyzer, &files).await;
+    let answer = bench.ask("diagnostics", json!({})).await.unwrap();
+    assert!(note(&answer).ends_with(&format!("; {check}")), "{answer}");
+    let answer = bench.ask("symbols", json!({"query": "cry"})).await.unwrap();
+    assert!(
+        note(&answer).ends_with("; use workspace.search for a full answer"),
+        "{answer}"
+    );
+    let behaviour = Behaviour {
+        kind: Kind::RustAnalyzer,
+        hold: true,
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({"wait_ms": 300}), &files).await;
+    let path = json!({"path": "a/src/lib.rs"});
+    for (tool, args, end) in [
+        (
+            "symbols",
+            json!({"query": "cry"}),
+            "use workspace.search now, or ask again later",
+        ),
+        ("symbols", path.clone(), "ask again later"),
+        ("diagnostics", path, "ask again later"),
+    ] {
+        let answer = bench.ask(tool, args).await.unwrap();
+        let expected = format!("toy is still loading the project; {end}");
+        assert_eq!(note(&answer), expected, "{tool}");
+    }
 }

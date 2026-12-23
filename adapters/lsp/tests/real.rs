@@ -42,6 +42,7 @@ use Edit::{Remove, Rename, Write};
 
 /// A server, and a project in its language.
 struct Language {
+    /// Its preset, or its program when it has none.
     preset: &'static str,
     /// The function, which is named in no comment.
     word: &'static str,
@@ -410,8 +411,19 @@ const GRANTS: [EffectClass; 3] = [EffectClass::FsRead, EffectClass::FsWrite, Eff
 impl Bench {
     /// The project of `language` in each of the directories `dirs` of a workspace.
     async fn new(language: &'static Language, dirs: &[&str]) -> Self {
+        Self::with_env(language, dirs, |_| json!({})).await
+    }
+
+    /// Like [`new`](Self::new), with variables for the server that may name the directory above
+    /// the workspace.
+    async fn with_env(
+        language: &'static Language,
+        dirs: &[&str],
+        env: impl Fn(&Path) -> Value,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("work space");
+        std::fs::create_dir_all(&root).unwrap();
         for project in dirs {
             for (path, text) in language.files {
                 write(&root.join(project).join(path), text);
@@ -422,9 +434,14 @@ impl Bench {
         let (run, id) = (RunId::new("run_1"), WorkspaceId::new("ws_1"));
         let open = OpenWorkspace::new(run.unwrap(), id.unwrap(), spec);
         let workspace = provider.open(open).await.unwrap();
-        let mark = dir.path().to_str().unwrap();
+        let mut server = json!({"preset": language.preset});
+        if language.preset == "clangd" {
+            server = json!({"command": ["clangd"], "files": {"cpp": "cpp", "h": "cpp"}});
+        }
+        server["env"] = env(dir.path());
+        server["env"][MARK] = dir.path().to_str().unwrap().into();
         let options: Options = serde_json::from_value(json!({
-            "servers": {"real": {"preset": language.preset, "env": {(MARK): mark}}},
+            "servers": {"real": server},
         }))
         .unwrap();
         let servers = LanguageServers::with_log(options, Arc::new(Executor::new()), |line| {
@@ -462,6 +479,13 @@ impl Bench {
     /// The answer is about the files as they are, and the server has changed none of them.
     async fn ask(&self, tool: &str, args: Value) -> Value {
         let before = self.workspace.revision().await.unwrap();
+        let answer = self.call(tool, args).await;
+        assert_eq!(answer["revision"], before.as_str());
+        assert_eq!(self.workspace.revision().await.unwrap(), before);
+        answer
+    }
+
+    async fn call(&self, tool: &str, args: Value) -> Value {
         let mut tools = self.servers.tools().into_iter();
         let tool = tools.find(|here| here.spec().name.as_str() == format!("code.{tool}"));
         let tool = tool.unwrap();
@@ -474,8 +498,6 @@ impl Bench {
         let schema = serde_json::to_value(spec.output_schema.unwrap()).unwrap();
         let schema = CompiledSchema::compile(&schema).unwrap();
         assert!(schema.validate(&answer).is_ok(), "{answer:#}");
-        assert_eq!(answer["revision"], before.as_str());
-        assert_eq!(self.workspace.revision().await.unwrap(), before);
         answer
     }
 
@@ -487,8 +509,9 @@ impl Bench {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    // The output of cargo.
-                    dirs.extend((!path.ends_with("target")).then_some(path));
+                    // The output of cargo, and the index of clangd.
+                    let own = path.ends_with("target") || path.ends_with(".cache");
+                    dirs.extend((!own).then_some(path));
                 } else {
                     let text = std::fs::read_to_string(&path).unwrap();
                     let path = path.strip_prefix(&self.root).unwrap();
@@ -917,4 +940,922 @@ async fn real_rust_analyzer_finds_the_uses_of_the_readme() {
     let part = part.as_str().unwrap().trim_end_matches('.');
     assert!(revision.as_str().unwrap().starts_with(part), "{revision}");
     assert_eq!(answer, shown);
+}
+
+/// Each project gets the crates its own lock file names, and one without is given none.
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_leaves_the_lock_files_alone() {
+    let bench = Bench::new(&RUST, &["old", "none", "bare"]).await;
+    let crates = bench.dir.path().join("crates");
+    for version in ["1.0.0", "1.0.1"] {
+        let dir = crates.join(format!("dep-{version}"));
+        let manifest = format!("[package]\nname = \"dep\"\nversion = \"{version}\"\n");
+        write(&dir.join("Cargo.toml"), &manifest);
+        write(&dir.join("src/lib.rs"), "pub fn help() {}\n");
+        write(&dir.join(".cargo-checksum.json"), "{\"files\":{}}");
+    }
+    let source = "[source.crates-io]\nreplace-with = \"here\"\n[source.here]\ndirectory = ";
+    let source = format!("{source}{:?}\n", crates.to_str().unwrap());
+    write(&bench.root.join(".cargo/config.toml"), &source);
+    let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                    [dependencies]\ndep = \"1\"\n";
+    let of_crates = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
+    let lock = LOCK.replace(
+        "version = \"0.1.0\"\n\n",
+        "version = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n\n",
+    );
+    let dep = format!("\n[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n{of_crates}\n");
+    for dir in ["old", "none"] {
+        let at = |path: &str| bench.root.join(dir).join(path);
+        write(&at("a/Cargo.toml"), manifest);
+        write(
+            &at("a/src/inner.rs"),
+            "pub fn call() {\n    dep::help()\n}\n",
+        );
+        write(&at("Cargo.lock"), &format!("{lock}{dep}"));
+    }
+    std::fs::remove_file(bench.root.join("none/Cargo.lock")).unwrap();
+    std::fs::remove_file(bench.root.join("bare/Cargo.lock")).unwrap();
+    for (dir, version) in [("none", "1.0.1"), ("old", "1.0.0")] {
+        let path = format!("{dir}/a/src/inner.rs");
+        let args = json!({"path": path, "line": 2, "symbol": "help"});
+        let answer = bench.ask("definition", args).await;
+        let found = items(&answer)[0]["external"].as_str().unwrap();
+        assert!(found.contains(version), "{dir}: {answer:#}");
+    }
+    let answer = bench.ask("diagnostics", json!({})).await;
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.contains("cargo check could not run"), "{note}");
+    for dir in ["none", "bare"] {
+        assert!(!bench.root.join(dir).join("Cargo.lock").exists());
+    }
+    bench.end().await;
+}
+
+/// To cargo a member outside of the directory of its workspace is one project with it.
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_checks_a_workspace_with_a_member_beside_it() {
+    let bench = Bench::new(&RUST, &["main"]).await;
+    let manifest = std::fs::read_to_string(bench.root.join("main/b/Cargo.toml")).unwrap();
+    let manifest = manifest.replace("../a", "../main/a");
+    std::fs::remove_dir_all(bench.root.join("main/b")).unwrap();
+    let beside = manifest.replace("edition", "workspace = \"../main\"\nedition");
+    write(&bench.root.join("tools/Cargo.toml"), &beside);
+    write(
+        &bench.root.join("tools/src/lib.rs"),
+        "pub fn f() -> String {\n    a::shout(1)\n}\n",
+    );
+    let workspace = "[workspace]\nmembers = [\"a\", \"../tools\"]\nresolver = \"2\"\n";
+    write(&bench.root.join("main/Cargo.toml"), workspace);
+    let answer = bench.ask("diagnostics", json!({})).await;
+    assert_eq!(
+        places(items(&answer)),
+        ["tools/src/lib.rs:2".to_owned()].into(),
+        "{answer:#}"
+    );
+    bench.end().await;
+}
+
+/// The check of a state that is over is ended, however long it would take.
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_ends_a_check_when_the_files_change() {
+    let bench = Bench::new(&RUST, &[""]).await;
+    let (slow, runs) = (bench.dir.path().join("slow"), bench.dir.path().join("runs"));
+    let script = format!(
+        "fn main() {{\n    if std::path::Path::new({slow:?}).exists() {{\n        \
+         std::fs::write({runs:?}, \"\").unwrap();\n        \
+         std::thread::sleep(std::time::Duration::from_secs(100));\n    }}\n}}\n"
+    );
+    write(&bench.root.join("b/build.rs"), &script);
+    bench.agree("", 3, "with a build script").await;
+    write(&slow, "");
+    write(
+        &bench.root.join(RUST.user),
+        "pub fn blow() -> String {\n    a::shout(1)\n}\n",
+    );
+    let first = tokio::spawn({
+        let bench = bench.clone();
+        async move { bench.call("diagnostics", json!({})).await }
+    });
+    while !runs.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    std::fs::remove_file(&slow).unwrap();
+    bench.restore();
+    let started = std::time::Instant::now();
+    bench.agree("", 3, "during a check").await;
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    assert_eq!(items(&first.await.unwrap()), [Value::Null; 0]);
+    bench.end().await;
+}
+
+/// That a crate is missing is said after cargo has failed for the same reason, too.
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_says_that_a_crate_is_missing() {
+    let bench = Bench::new(&RUST, &[""]).await;
+    let manifest = std::fs::read_to_string(bench.root.join("b/Cargo.toml")).unwrap();
+    let missing = "gone = { git = \"https://example.com/gone\" }\n";
+    write(
+        &bench.root.join("b/Cargo.toml"),
+        &format!("{manifest}{missing}"),
+    );
+    let place = json!({"path": RUST.declared, "line": 2, "symbol": RUST.word});
+    for (tool, args) in [
+        ("references", place.clone()),
+        ("diagnostics", json!({})),
+        ("references", place),
+    ] {
+        let answer = bench.ask(tool, args).await;
+        let note = answer["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("reports a problem") || tool == "diagnostics",
+            "{answer:#}"
+        );
+        assert_eq!(answer["complete"], false, "{answer:#}");
+    }
+    bench.end().await;
+}
+
+/// Without a workspace the packages below one are projects of their own, except those it uses.
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_finds_a_package_below_a_package() {
+    let bench = Bench::new(&RUST, &[]).await;
+    let package = |name: &str, uses: &str| {
+        let start = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        format!("{start}edition = \"2021\"\n\n[dependencies]\n{uses}\n")
+    };
+    let locked = |packages: &[(&str, &str)]| {
+        let mut lock = "version = 3\n".to_owned();
+        for (name, uses) in packages {
+            lock += &format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+            if !uses.is_empty() {
+                lock += &format!("dependencies = [\n \"{uses}\",\n]\n");
+            }
+        }
+        lock
+    };
+    let write = |path: &str, text: &str| write(&bench.root.join(path), text);
+    write("Cargo.toml", &package("a", "low = { path = \"low\" }"));
+    write("Cargo.lock", &locked(&[("a", "low"), ("low", "")]));
+    write(
+        "src/lib.rs",
+        "pub fn shout(_: &str) {\n    low::whisper()\n}\n",
+    );
+    write("low/Cargo.toml", &package("low", ""));
+    write("low/src/lib.rs", "pub fn whisper() {}\n");
+    let whisper = json!({"path": "low/src/lib.rs", "line": 1, "symbol": "whisper"});
+    let answer = bench.ask("references", whisper).await;
+    assert_eq!(answer["complete"], true, "{answer:#}");
+    assert_eq!(places(items(&answer)), bench.truth("", "whisper"));
+    let answer = bench.ask("diagnostics", json!({})).await;
+    assert_eq!(answer["complete"], true, "{answer:#}");
+
+    write("tool/Cargo.toml", &package("tool", "a = { path = \"..\" }"));
+    write(
+        "tool/Cargo.lock",
+        &locked(&[("a", "low"), ("low", ""), ("tool", "a")]),
+    );
+    write("tool/src/main.rs", "fn main() {\n    a::shout(1)\n}\n");
+    let shout = json!({"path": "src/lib.rs", "line": 1, "symbol": "shout"});
+    let answer = bench.ask("references", shout).await;
+    assert_eq!(
+        places(items(&answer)),
+        bench.truth("", "shout"),
+        "{answer:#}"
+    );
+    let wrong = "tool/src/main.rs:2".to_owned();
+    let answer = bench.ask("diagnostics", json!({})).await;
+    assert_eq!(places(items(&answer)), [wrong.clone()].into(), "{answer:#}");
+    let there = json!({"path": "tool/src/main.rs", "line": 2, "symbol": "shout"});
+    let answer = bench.ask("definition", there).await;
+    assert_eq!(places(items(&answer)), ["src/lib.rs:1".to_owned()].into());
+    bench.end().await;
+}
+
+// ----------------------------------------------------------------------------------------
+// What is installed while nothing in the workspace changes
+
+/// The file `file` of a project with the files `files` has an error that is gone once `install`
+/// has run, which gets the directory above the workspace.
+async fn what_is_installed_is_seen(
+    language: &'static Language,
+    env: fn(&Path) -> Value,
+    files: &[(&str, &str)],
+    file: &str,
+    install: fn(&Path),
+) {
+    for one_first in [true, false] {
+        let bench = Bench::with_env(language, &[""], env).await;
+        for (path, text) in files {
+            write(&bench.root.join(path), text);
+        }
+        let mut questions = [json!({}), json!({"path": file})];
+        if one_first {
+            questions.reverse();
+        }
+        let answer = bench.ask("diagnostics", questions[0].clone()).await;
+        let note = answer["note"].as_str().unwrap_or_default();
+        let found = !items(&answer).is_empty() || note.contains("reports a problem");
+        assert!(found, "{answer:#}");
+        let before = bench.workspace.revision().await.unwrap();
+        install(bench.dir.path());
+        assert_eq!(bench.workspace.revision().await.unwrap(), before);
+        for args in questions {
+            let answer = bench.ask("diagnostics", args).await;
+            assert_eq!(answer["diagnostics"], json!([]), "{answer:#}");
+            assert_eq!(answer["complete"], true, "{answer:#}");
+        }
+        bench.end().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_sees_a_crate_that_comes() {
+    let manifest = "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                    [dependencies]\na = { path = \"../a\" }\nlate = { path = \"../../late\" }\n";
+    let late = "\n[[package]]\nname = \"late\"\nversion = \"0.1.0\"\n";
+    let lock = LOCK.replace(" \"a\",\n", " \"a\",\n \"late\",\n") + late;
+    let user = "use a::shout;\n\npub fn blow() -> String {\n    late::help();\n    \
+                shout(\"c\")\n}\n";
+    let files = [
+        ("b/Cargo.toml", manifest),
+        ("Cargo.lock", &lock),
+        ("b/src/lib.rs", user),
+    ];
+    let install = |dir: &Path| {
+        let manifest = "[package]\nname = \"late\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        write(&dir.join("late/Cargo.toml"), manifest);
+        write(&dir.join("late/src/lib.rs"), "pub fn help() {}\n");
+    };
+    let env = |_: &Path| json!({});
+    what_is_installed_is_seen(&RUST, env, &files, "b/src/lib.rs", install).await;
+}
+
+const LATE: &str = "example.com/late@v1.0.0";
+const LATE_SUM: &str = "\
+example.com/late v1.0.0 h1:PP8VtX5RgyFQtdu0ipLSU3RGWLSaabmyp2ZdKsla7Io=
+example.com/late v1.0.0/go.mod h1:25+y5YA+UrvxhLnF75tvWHgD92jeHSTfW+6kb/49538=
+";
+const NEEDS_LATE: &str = "module example.com/m\n\ngo 1.21\n\nrequire example.com/late v1.0.0\n";
+const USES_LATE: &str =
+    "package b\n\nimport (\n\t\"example.com/late\"\n\t\"example.com/m/a\"\n)\n\n\
+                         func Blow() string { return late.Help() + a.Shout(\"c\") }\n";
+
+/// Run Go in `dir` with the module [`LATE`] on a server that is the directory `proxy` in `above`,
+/// and the directory `modules` there for what it downloads.
+fn go(above: &Path, dir: &Path, args: &[&str]) {
+    let proxy = above.join("proxy");
+    let versions = proxy.join("example.com/late/@v");
+    if !versions.exists() {
+        let manifest = "module example.com/late\n\ngo 1.21\n";
+        write(&versions.join("list"), "v1.0.0\n");
+        write(&versions.join("v1.0.0.info"), "{\"Version\":\"v1.0.0\"}");
+        write(&versions.join("v1.0.0.mod"), manifest);
+        let source = above.join("source");
+        write(&source.join("go.mod"), manifest);
+        let code = "package late\n\nfunc Help() string { return \"\" }\n";
+        write(&source.join("late.go"), code);
+        let pack = "package main\n\nimport (\n\t\"archive/zip\"\n\t\"os\"\n)\n\nfunc main() {\n\t\
+                    out, _ := os.Create(os.Args[1])\n\tfiles := zip.NewWriter(out)\n\t\
+                    for _, name := range []string{\"go.mod\", \"late.go\"} {\n\t\t\
+                    text, _ := os.ReadFile(name)\n\t\t\
+                    file, _ := files.Create(os.Args[2] + \"/\" + name)\n\t\t\
+                    file.Write(text)\n\t}\n\tif files.Close() != nil {\n\t\tos.Exit(1)\n\t}\n}\n";
+        write(&source.join("pack.go"), pack);
+        let zip = versions.join("v1.0.0.zip");
+        let zip = zip.to_str().unwrap();
+        go(above, &source, &["run", "pack.go", zip, LATE]);
+    }
+    let mut command = std::process::Command::new("go");
+    command.args(args).current_dir(dir).envs([
+        ("GOMODCACHE", above.join("modules").to_str().unwrap()),
+        ("GOPROXY", &format!("file://{}", proxy.display())),
+        ("GOFLAGS", "-modcacherw"),
+        ("GONOSUMDB", "*"),
+    ]);
+    let done = command.output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+/// Without the modules that this computer has.
+fn no_modules(dir: &Path) -> Value {
+    json!({"GOMODCACHE": dir.join("modules")})
+}
+
+#[tokio::test]
+#[ignore = "needs gopls"]
+async fn real_gopls_sees_a_module_that_comes() {
+    let files = [
+        ("go.mod", NEEDS_LATE),
+        ("go.sum", LATE_SUM),
+        ("b/b.go", USES_LATE),
+    ];
+    let install = |dir: &Path| go(dir, &dir.join("work space"), &["mod", "download"]);
+    what_is_installed_is_seen(&GO, no_modules, &files, "b/b.go", install).await;
+}
+
+#[tokio::test]
+#[ignore = "needs pyright-langserver"]
+async fn real_pyright_sees_a_package_that_comes() {
+    let files = [
+        (".gitignore", ".venv\n"),
+        (".venv/pyvenv.cfg", "home = /usr/bin\nversion = 3.12.1\n"),
+        (".venv/lib/python3.12/site-packages/README", ""),
+        (
+            "pyrightconfig.json",
+            "{\"venvPath\": \".\", \"venv\": \".venv\", \"pythonVersion\": \"3.12\"}",
+        ),
+        ("app.py", "import late\n\nlate.help()\n"),
+    ];
+    let env = |_: &Path| json!({});
+    let install = |dir: &Path| {
+        let packages = dir.join("work space/.venv/lib/python3.12/site-packages");
+        let text = "def help() -> None: ...\n";
+        write(&packages.join("late/__init__.py"), text);
+    };
+    what_is_installed_is_seen(&PYTHON, env, &files, "app.py", install).await;
+}
+
+/// The packages of the interpreter are outside of the workspace.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs pyright-langserver and python3"]
+async fn real_pyright_sees_a_package_of_its_interpreter() {
+    let env = |dir: &Path| {
+        let mut make = std::process::Command::new("python3");
+        make.args(["-m", "venv", "--without-pip"]);
+        let made = make.arg(dir.join("python")).status();
+        assert!(made.unwrap().success());
+        let path = std::env::var("PATH").unwrap();
+        json!({"PATH": format!("{}:{path}", dir.join("python/bin").display())})
+    };
+    let files = [("app.py", "import late\n\nlate.help()\n")];
+    let install = |dir: &Path| {
+        let versions = std::fs::read_dir(dir.join("python/lib")).unwrap();
+        let version = versions.flatten().next().unwrap().path();
+        let text = "def help() -> None: ...\n";
+        write(&version.join("site-packages/late/__init__.py"), text);
+    };
+    what_is_installed_is_seen(&PYTHON, env, &files, "app.py", install).await;
+}
+
+#[tokio::test]
+#[ignore = "needs typescript-language-server"]
+async fn real_typescript_sees_a_package_that_comes() {
+    let user = "import { help } from \"late\";\nimport { shout } from \"../core\";\n\n\
+                help(shout(\"c\"));\n";
+    let files = [(".gitignore", "node_modules\n"), ("src/deep/app.ts", user)];
+    let env = |_: &Path| json!({});
+    let install = |dir: &Path| {
+        let modules = dir.join("work space/node_modules");
+        let package = "{\"name\": \"late\", \"version\": \"1.0.0\", \"types\": \"index.d.ts\"}";
+        write(&modules.join("late/package.json"), package);
+        let types = "export declare function help(text: string): void;\n";
+        write(&modules.join("late/index.d.ts"), types);
+        write(&modules.join(".package-lock.json"), "{}");
+    };
+    what_is_installed_is_seen(&TYPESCRIPT, env, &files, "src/deep/app.ts", install).await;
+}
+
+/// The TypeScript of the workspace is code of the project, and is not run.
+#[tokio::test]
+#[ignore = "needs typescript-language-server"]
+async fn real_typescript_does_not_run_the_one_of_the_workspace() {
+    let bench = Bench::new(&TYPESCRIPT, &[""]).await;
+    let ran = bench.dir.path().join("ran");
+    let package = bench.root.join("node_modules/typescript");
+    let version = "{\"name\": \"typescript\", \"version\": \"5.0.0\"}";
+    write(&package.join("package.json"), version);
+    let mark = format!("require(\"fs\").writeFileSync({ran:?}, \"\");\n");
+    write(&package.join("lib/tsserver.js"), &mark);
+    bench.agree("", 0, "with a TypeScript of its own").await;
+    assert!(!ran.exists());
+    bench.end().await;
+}
+
+/// A module with its dependencies in `vendor` is read as `go build` reads it.
+#[tokio::test]
+#[ignore = "needs gopls"]
+async fn real_gopls_reads_vendored_modules() {
+    let bench = Bench::with_env(&GO, &[""], no_modules).await;
+    for (path, text) in [
+        ("go.mod", NEEDS_LATE),
+        ("go.sum", LATE_SUM),
+        ("b/b.go", USES_LATE),
+        (
+            "vendor/modules.txt",
+            "# example.com/late v1.0.0\n## explicit; go 1.21\nexample.com/late\n",
+        ),
+        (
+            "vendor/example.com/late/late.go",
+            "package late\n\nfunc Help() string { return \"\" }\n",
+        ),
+        (
+            "vendor/example.com/late/other/other.go",
+            "package other\n\nvar X int = \"\"\n",
+        ),
+    ] {
+        write(&bench.root.join(path), text);
+    }
+    let answer = bench.ask("diagnostics", json!({})).await;
+    assert_eq!(answer["diagnostics"], json!([]), "{answer:#}");
+    assert_eq!(answer["complete"], true, "{answer:#}");
+    bench.agree("", 0, "vendored").await;
+    let help = json!({"path": "b/b.go", "line": 8, "symbol": "Help"});
+    let answer = bench.ask("definition", help).await;
+    let there = ["vendor/example.com/late/late.go:3".to_owned()];
+    assert_eq!(places(items(&answer)), there.into(), "{answer:#}");
+    bench.end().await;
+}
+
+/// Go says what is missing in `go.mod` and `go.sum`; the server must not add it.
+#[tokio::test]
+#[ignore = "needs gopls"]
+async fn real_gopls_leaves_the_sums_alone() {
+    let bench = Bench::with_env(&GO, &[""], no_modules).await;
+    write(&bench.root.join("b/b.go"), USES_LATE);
+    let above = bench.dir.path();
+    go(
+        above,
+        above,
+        &["mod", "download", "example.com/late@v1.0.0"],
+    );
+    let here = "module example.com/m\n\ngo 1.21\n";
+    for manifest in [here, NEEDS_LATE] {
+        write(&bench.root.join("go.mod"), manifest);
+        let answer = bench.ask("diagnostics", json!({})).await;
+        let broken = ["b/b.go:4".to_owned()];
+        assert_eq!(places(items(&answer)), broken.into(), "{answer:#}");
+    }
+    assert!(!bench.root.join("go.sum").exists());
+    bench.end().await;
+}
+
+/// Nothing is asked about a file that is too large to send, also when it is the first of a project.
+#[tokio::test]
+#[ignore = "needs typescript-language-server"]
+async fn real_typescript_does_without_a_file_that_is_too_large() {
+    let bench = Bench::new(&TYPESCRIPT, &["one", "two"]).await;
+    let large = format!("export const a = 1;\n{}", "// large\n".repeat(300_000));
+    write(&bench.root.join("one/src/a.ts"), &large);
+    bench.agree("two/", 0, "with a large file").await;
+    bench.agree("one/", 0, "with a large file").await;
+    bench.end().await;
+}
+
+// ----------------------------------------------------------------------------------------
+// What an answer says beside its list, and what makes the list whole
+
+/// A workspace with `files` alone, for the server of `language`. They are older than the server:
+/// it is told of those that are written while it starts, and has them open then.
+async fn with(language: &'static Language, files: &[(&str, &str)]) -> Bench {
+    let bench = Bench::new(language, &[]).await;
+    let hour = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+    for (path, text) in files {
+        let path = bench.root.join(path);
+        write(&path, text);
+        let file = std::fs::File::options().write(true).open(path);
+        file.unwrap().set_modified(hour).unwrap();
+    }
+    bench
+}
+
+/// The question about `symbol` in the line `line` of `path`.
+fn at(path: &str, line: usize, symbol: &str) -> Value {
+    json!({"path": path, "line": line, "symbol": symbol})
+}
+
+/// The files an answer names beside its list.
+fn also_in(answer: &Value) -> Vec<&str> {
+    let paths = answer["also_in"].as_array().into_iter().flatten();
+    paths.map(|path| path.as_str().unwrap()).collect()
+}
+
+/// The answer to `args` is complete, lists `expected` and names `beside`.
+async fn uses(bench: &Bench, args: Value, expected: &[&str], beside: &[&str]) {
+    let answer = bench.ask("references", args).await;
+    let expected = expected.iter().map(|place| (*place).to_owned()).collect();
+    assert_eq!(places(items(&answer)), expected, "{answer:#}");
+    assert_eq!(also_in(&answer), beside, "{answer:#}");
+    assert_eq!(answer["complete"], true, "{answer:#}");
+}
+
+const TSCONFIG: &str = "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true}}\n";
+const ADD: &str = "export function add(a: number, b: number) {\n  return a + b;\n}\n";
+
+#[tokio::test]
+#[ignore = "needs typescript-language-server"]
+async fn real_typescript_takes_a_change_in_every_project_before_it_answers() {
+    let config = TSCONFIG.replace("}}", "}, \"include\": [\"src\"]}");
+    let nothing = "export const one = 1;\n";
+    let using = |module: &str| format!("import {{ add }} from \"{module}\";\nadd(1, 2);\n");
+    // A test that the configuration does not include.
+    let apart = [
+        ("tsconfig.json", &config[..]),
+        ("src/util.ts", ADD),
+        ("tests/a.test.ts", nothing),
+    ];
+    // Two packages, and no configuration around them.
+    let packages = [
+        ("a/tsconfig.json", TSCONFIG),
+        ("a/src/util.ts", ADD),
+        ("b/tsconfig.json", TSCONFIG),
+        ("b/src/app.ts", nothing),
+        ("b/src/main.ts", nothing),
+    ];
+    for (files, module, declared, user) in [
+        (&apart[..], "../src/util", "src/util.ts", "tests/a.test.ts"),
+        (
+            &packages[..],
+            "../../a/src/util",
+            "a/src/util.ts",
+            "b/src/main.ts",
+        ),
+    ] {
+        let bench = with(&TYPESCRIPT, files).await;
+        let place = at(declared, 1, "add");
+        for text in [nothing, &using(module), nothing, &using(module)] {
+            write(&bench.root.join(user), text);
+            let answer = bench.ask("references", place.clone()).await;
+            let found = places(items(&answer));
+            assert_eq!(found, bench.truth("", "add"), "{user}: {answer:#}");
+            assert_eq!(answer["complete"], true, "{user}: {answer:#}");
+        }
+        bench.end().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs typescript-language-server"]
+async fn real_typescript_loads_a_project_by_a_file_of_its_own() {
+    let config = TSCONFIG.replace("}}", "}, \"include\": [\"lib\"]}");
+    let user = "import { add } from \"./util\";\nadd(1, 2);\n";
+    let user = user.to_owned() + "export {};\n";
+    let paths: Vec<String> = (0..26).map(|number| format!("lib/m{number}.ts")).collect();
+    // The second looks like a source of the project and is none either.
+    for beside in ["rollup.config.ts", "a.ts"] {
+        let mut files = vec![
+            ("tsconfig.json", &config[..]),
+            ("lib/util.ts", ADD),
+            (beside, "export default {};\n"),
+        ];
+        files.extend(paths.iter().map(|path| (&path[..], &user[..])));
+        let bench = with(&TYPESCRIPT, &files).await;
+        for (tool, args) in [
+            ("references", at("lib/util.ts", 1, "add")),
+            ("symbols", json!({"query": "add"})),
+            ("diagnostics", json!({})),
+        ] {
+            let answer = bench.ask(tool, args).await;
+            assert_eq!(answer["complete"], true, "{beside} {tool}: {answer:#}");
+            if tool == "references" {
+                assert_eq!(places(items(&answer)), bench.truth("", "add"));
+            }
+        }
+        bench.end().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs typescript-language-server"]
+async fn real_typescript_does_not_see_every_use() {
+    let config = TSCONFIG.replace("}}", "}, \"include\": [\"src\"]}");
+    let component = "<script setup lang=\"ts\">\nimport { add } from \"./util\";\nadd(1, 2);\n\
+                     </script>\n";
+    let unresolved = "import { add } from \"@app/util\";\nexport const three = add(1, 2);\n";
+    let files = [
+        ("tsconfig.json", &config[..]),
+        ("src/util.ts", ADD),
+        ("src/App.vue", component),
+        ("src/alias.ts", unresolved),
+        ("src/comment.ts", "// add\nexport const adder = 1;\n"),
+    ];
+    let bench = with(&TYPESCRIPT, &files).await;
+    let place = at("src/util.ts", 1, "add");
+    let beside = ["src/alias.ts", "src/comment.ts", "src/App.vue"];
+    uses(&bench, place.clone(), &["src/util.ts:1"], &beside).await;
+    let answer = bench.ask("diagnostics", json!({})).await;
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.contains("such as src/App.vue"), "{note}");
+
+    // A file outside of the project that cannot be opened.
+    let latin = b"import { add } from \"../src/util\";\n// caf\xe9\nadd(1, 2);\n";
+    std::fs::create_dir_all(bench.root.join("tests")).unwrap();
+    std::fs::write(bench.root.join("tests/latin.ts"), latin).unwrap();
+    let answer = bench.ask("references", place).await;
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.contains("left out tests/latin.ts: no project"));
+    assert!(also_in(&answer).contains(&"tests/latin.ts"), "{answer:#}");
+    let answer = bench.ask("symbols", json!({"query": "three"})).await;
+    assert_eq!(answer["complete"], true, "{answer:#}");
+    bench.end().await;
+}
+
+const CHARGE: &str = "def charge(amount: int) -> int:\n    return amount\n";
+const CHARGES: &str = "from core import charge\n\n\ndef test_charge():\n    charge(1)\n";
+
+#[tokio::test]
+#[ignore = "needs pyright-langserver"]
+async fn real_pyright_leaves_out_what_its_configuration_does() {
+    let config = "[tool.pyright]\ninclude = [\"src\"]\nextraPaths = [\"src\"]\n";
+    let mut files = vec![
+        ("pyproject.toml", config.to_owned()),
+        (".gitignore", "gen/\n".to_owned()),
+        ("src/core.py", CHARGE.to_owned()),
+        ("src/old.py", String::new()),
+        ("tests/test_core.py", CHARGES.to_owned()),
+    ];
+    // Files it reads that are not in the workspace, and files that hold no code.
+    for path in ["src/gen/a.py", "src/gen/b.py", "src/gen/c.py"] {
+        files.push((path, "x = 1\n".to_owned()));
+    }
+    for (path, text) in [
+        ("src/comment.py", "# charge\n"),
+        ("src/doc.py", "\"\"\"charge\"\"\"\n"),
+        ("src/stub.pyi", "# charge\ndef made() -> int: ...\n"),
+        ("src/broken.py", "# charge\ndef (:\n"),
+    ] {
+        files.push((path, text.to_owned()));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (*path, &text[..]))
+        .collect();
+    let bench = with(&PYTHON, &files).await;
+    let place = at("src/core.py", 1, "charge");
+    let read = [
+        "src/broken.py",
+        "src/comment.py",
+        "src/doc.py",
+        "src/stub.pyi",
+    ];
+    let left_out = "left out tests/test_core.py: its configuration does not include it";
+    let answer = bench.ask("references", place.clone()).await;
+    let note = answer["note"].as_str().unwrap_or_default();
+    assert!(note.contains(left_out), "{answer:#}");
+    assert_eq!(places(items(&answer)), ["src/core.py:1".to_owned()].into());
+    assert_eq!(also_in(&answer)[..4], read);
+    assert_eq!(also_in(&answer)[4..], ["tests/test_core.py"]);
+    let answer = bench.ask("symbols", json!({"query": "test_charge"})).await;
+    assert!(answer["note"].as_str().unwrap().contains(left_out));
+    for query in ["made", "missing"] {
+        let answer = bench.ask("symbols", json!({ "query": query })).await;
+        assert_eq!(answer["complete"], true, "{answer:#}");
+    }
+
+    // A file that is written now is open, and part of every answer.
+    write(&bench.root.join("tests/test_more.py"), CHARGES);
+    std::fs::remove_file(bench.root.join("tests/test_core.py")).unwrap();
+    let known = [
+        "src/core.py:1",
+        "tests/test_more.py:1",
+        "tests/test_more.py:5",
+    ];
+    uses(&bench, place.clone(), &known, &read).await;
+    let answer = bench.ask("symbols", json!({"query": "test_charge"})).await;
+    assert_eq!(
+        places(items(&answer)),
+        ["tests/test_more.py:4".to_owned()].into()
+    );
+    assert_eq!(answer["complete"], true, "{answer:#}");
+
+    // A file that is gone is not one that is left out.
+    std::fs::remove_file(bench.root.join("src/old.py")).unwrap();
+    uses(&bench, place, &known, &read).await;
+    bench.end().await;
+}
+
+#[tokio::test]
+#[ignore = "needs pyright-langserver"]
+async fn real_pyright_says_what_it_could_not_check() {
+    let files = [("core.py", CHARGE), ("app.py", "import core\n")];
+    let bench = with(&PYTHON, &files).await;
+    let latin = b"# -*- coding: latin-1 -*-\n# caf\xe9\nfrom core import charge\ncharge('a')\n";
+    std::fs::write(bench.root.join("latin.py"), latin).unwrap();
+    let answer = bench.ask("diagnostics", json!({})).await;
+    let note = answer["note"].as_str().unwrap();
+    assert!(
+        note.contains("1 files could not be checked, such as latin.py"),
+        "{note}"
+    );
+    // The server reads the file itself, and finds the uses.
+    let known = ["core.py:1", "latin.py:3", "latin.py:4"];
+    uses(&bench, at("core.py", 1, "charge"), &known, &[]).await;
+    bench.end().await;
+}
+
+const ONE_CRATE: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+const ONE_CRATE_LOCK: &str = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n";
+
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_finds_fields_and_what_is_within_functions() {
+    let lib = "pub struct Config {\n    pub timeout: u32,\n}\npub enum Kind {\n    \
+               Waits { r#type_timeout: u8 },\n}\npub fn wait(config: &Config) -> u32 {\n    \
+               fn inner_timeout() -> u32 {\n        1\n    }\n    config.timeout + \
+               inner_timeout()\n}\npub trait Timeout {}\nimpl Timeout for Config {}\n\
+               impl Config {\n    pub fn timeout(&self) {}\n}\n\
+               pub fn r#raw_timeout() {}\n";
+    let files = [
+        ("Cargo.toml", ONE_CRATE),
+        ("Cargo.lock", ONE_CRATE_LOCK),
+        ("src/lib.rs", lib),
+        (
+            "src/apart.rs",
+            "pub struct Apart {\n    pub timeout: u32,\n}\n",
+        ),
+    ];
+    let bench = with(&RUST, &files).await;
+    let answer = bench.ask("symbols", json!({"query": "timeout"})).await;
+    let found: Vec<(&str, &str, u64)> = items(&answer)
+        .iter()
+        .map(|item| {
+            let text = |name: &str| item[name].as_str().unwrap();
+            (text("name"), text("kind"), item["line"].as_u64().unwrap())
+        })
+        .collect();
+    let expected = [
+        ("timeout", "field", 2),
+        ("timeout", "function", 16),
+        ("Timeout", "interface", 13),
+        ("type_timeout", "field", 5),
+        ("inner_timeout", "function", 8),
+        ("raw_timeout", "function", 18),
+    ];
+    assert_eq!(found, expected, "{answer:#}");
+    assert_eq!(items(&answer)[0]["container"], "Config");
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.contains("left out src/apart.rs"), "{note}");
+    bench.end().await;
+}
+
+#[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_sees_the_uses_of_one_crate() {
+    let test = "mod common;\n#[test]\nfn works() {\n    common::setup();\n}\n";
+    let files = [
+        ("Cargo.toml", ONE_CRATE),
+        ("Cargo.lock", ONE_CRATE_LOCK),
+        ("src/lib.rs", ""),
+        ("tests/one.rs", test),
+        ("tests/two.rs", test),
+        ("tests/common/mod.rs", "pub fn setup() {}\n"),
+    ];
+    let bench = with(&RUST, &files).await;
+    let answer = bench
+        .ask("references", at("tests/common/mod.rs", 1, "setup"))
+        .await;
+    // The module is one in each crate that includes it.
+    let listed = places(items(&answer));
+    let mut all: BTreeSet<String> = also_in(&answer)
+        .iter()
+        .map(|path| format!("{path}:4"))
+        .collect();
+    assert!(!all.is_empty(), "{answer:#}");
+    all.extend(listed);
+    assert_eq!(all, bench.truth("", "setup"));
+    bench.end().await;
+}
+
+#[tokio::test]
+#[ignore = "needs gopls"]
+async fn real_gopls_does_not_see_uses_behind_an_import_it_cannot_resolve() {
+    let user = "package b\n\nimport \"example.com/moved/a\"\n\nvar B = a.Shout(\"b\")\n";
+    let files = [
+        ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+        (
+            "a/a.go",
+            "package a\n\nfunc Shout(text string) string { return text }\n",
+        ),
+        ("b/b.go", user),
+        (
+            "c/c.go",
+            "package c\n\n// Shout is something else.\nfunc Shouting() {}\n",
+        ),
+    ];
+    let bench = with(&GO, &files).await;
+    let beside = ["b/b.go", "c/c.go"];
+    uses(&bench, at("a/a.go", 3, "Shout"), &["a/a.go:3"], &beside).await;
+    bench.end().await;
+}
+
+/// Servers without a preset are for other languages: this is one of them.
+static CPP: Language = Language {
+    preset: "clangd",
+    word: "shout",
+    files: &[
+        // Its index is kept in the project.
+        (".gitignore", ".cache/\n"),
+        ("src/core.h", "#pragma once\nint shout(int times);\n"),
+        (
+            "src/core.cpp",
+            "#include \"core.h\"\n\nint shout(int times) { return times; }\n",
+        ),
+        (
+            "src/inner.cpp",
+            "#include \"core.h\"\n\nint twice() { return shout(1) + shout(2); }\n",
+        ),
+        (
+            "app.cpp",
+            "#include \"src/core.h\"\n\nint main() { return shout(3); }\n",
+        ),
+    ],
+    declared: "src/core.h",
+    user: "app.cpp",
+    steps: &[
+        (
+            "a changed file",
+            &[Write(
+                "src/inner.cpp",
+                "#include \"core.h\"\n\n\nint once() { return shout(1); }\n",
+            )],
+        ),
+        (
+            "a new file",
+            &[Write(
+                "src/fresh.cpp",
+                "#include \"core.h\"\n\nint fresh() { return shout(4); }\n",
+            )],
+        ),
+        ("a new name", &[Rename("src/fresh.cpp", "src/moved.cpp")]),
+        ("a removed file", &[Remove("src/moved.cpp")]),
+    ],
+    broken: &[
+        Write("src/core.h", "#pragma once\nint cry(int times);\n"),
+        Write(
+            "src/core.cpp",
+            "#include \"core.h\"\n\nint cry(int times) { return times; }\n",
+        ),
+        Write(
+            "src/inner.cpp",
+            "#include \"core.h\"\n\nint twice() { return cry(1); }\n",
+        ),
+    ],
+    sees_past_errors: true,
+};
+
+/// It never says that an answer is complete, but what it lists is right: at the first question,
+/// whichever that is, and after a change of a header that breaks a file nobody touches.
+#[tokio::test]
+#[ignore = "needs clangd"]
+async fn real_clangd_is_right_without_a_preset() {
+    let Language { word, user, .. } = CPP;
+    for round in 0..ROUNDS {
+        let bench = Bench::new(&CPP, &[""]).await;
+        let command = |path: &str| {
+            let command = format!("c++ -c {path}");
+            json!({"directory": bench.root, "file": path, "command": command})
+        };
+        let sources = ["src/core.cpp", "src/inner.cpp", user].map(command);
+        let commands = serde_json::to_string(&sources).unwrap();
+        write(&bench.root.join("compile_commands.json"), &commands);
+
+        let uses = json!({"path": CPP.declared, "line": 2, "symbol": word});
+        let questions = [("symbols", json!({"query": "SHO"})), ("references", uses)];
+        let agree = async |first: usize, step: &str| {
+            for number in 0..2 {
+                let (tool, args) = &questions[(first + number) % 2];
+                let answer = bench.ask(tool, args.clone()).await;
+                let expected = match *tool {
+                    "symbols" => ["src/core.cpp:3".to_owned()].into(),
+                    _ => bench.truth("", word),
+                };
+                assert_eq!(places(items(&answer)), expected, "{step}: {answer:#}");
+                assert_eq!(answer["complete"], false, "{step}: {answer:#}");
+            }
+        };
+        agree(round, "at the start").await;
+        for (step, edits) in CPP.steps {
+            bench.edit(edits);
+            agree(round, step).await;
+        }
+        bench.restore();
+        agree(round, "as it was").await;
+
+        let questions = [json!({"path": user}), json!({})];
+        for (edits, expected) in [(CPP.broken, vec![format!("{user}:3")]), (&[], Vec::new())] {
+            bench.edit(edits);
+            if edits.is_empty() {
+                bench.restore();
+            }
+            for number in 0..2 {
+                let args = questions[(round + number) % 2].clone();
+                let answer = bench.ask("diagnostics", args).await;
+                let mut found = items(&answer).to_vec();
+                found.retain(|item| item["severity"] == "error");
+                let expected = expected.iter().cloned().collect();
+                assert_eq!(places(&found), expected, "{answer:#}");
+                assert_eq!(answer["complete"], false, "{answer:#}");
+            }
+        }
+        // Each question left the content as it was, although this is new.
+        assert!(bench.root.join(".cache/clangd").is_dir());
+        bench.end().await;
+    }
 }

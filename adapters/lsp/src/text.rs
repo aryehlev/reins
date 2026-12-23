@@ -49,6 +49,19 @@ pub(crate) fn to_character(line: &str, byte: usize, utf8: bool) -> usize {
     }
 }
 
+/// The position behind the last character of `text`: a line, and a character in the units of the
+/// server. `None` when a lone `\r` is in it: it ends a line in the protocol, but not for every
+/// server.
+pub(crate) fn end_of(text: &str, utf8: bool) -> Option<(usize, usize)> {
+    if text.replace("\r\n", "").contains('\r') {
+        return None;
+    }
+    let last = text.rfind('\n').map_or(0, |at| at + 1);
+    let last = &text[last..];
+    let line = text.matches('\n').count();
+    Some((line, to_character(last, last.len(), utf8)))
+}
+
 /// The column of a server's position in `line`: a position within a character is that
 /// character's, one past the end is the end.
 pub(crate) fn to_column(line: &str, character: usize, utf8: bool) -> usize {
@@ -60,14 +73,16 @@ pub(crate) fn to_column(line: &str, character: usize, utf8: bool) -> usize {
     before.count() + 1
 }
 
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// `marks` are the other characters a name may have in the language.
+fn is_word(marks: &str) -> impl Fn(char) -> bool + Copy + '_ {
+    |c| c.is_alphanumeric() || c == '_' || marks.contains(c)
 }
 
 /// Where to ask for `symbol` in `line`, as a byte of the line: in the middle of the first word of
 /// the last part of a path (`a::b`, `a.b`). The symbol is looked for as a whole word first, then
 /// as it is; `None` when it is not there.
-pub(crate) fn find_symbol(line: &str, symbol: &str) -> Option<usize> {
+pub(crate) fn find_symbol(line: &str, symbol: &str, marks: &str) -> Option<usize> {
+    let is_word = is_word(marks);
     let (first, last) = (symbol.chars().next()?, symbol.chars().next_back()?);
     let whole = |start: &usize| {
         let before = line[..*start].chars().next_back();
@@ -94,17 +109,36 @@ pub(crate) fn find_symbol(line: &str, symbol: &str) -> Option<usize> {
 }
 
 /// The word around the byte `byte` of `line`; empty when there is an operator.
-pub(crate) fn word_at(line: &str, byte: usize) -> &str {
+pub(crate) fn word_at<'a>(line: &'a str, byte: usize, marks: &str) -> &'a str {
+    let is_word = is_word(marks);
     let before = line[..byte].trim_end_matches(is_word).len();
     let after = line[byte..].trim_start_matches(is_word).len();
     &line[before..line.len() - after]
 }
 
 /// Whether `text` has `word` as a whole word.
-pub(crate) fn has_word(text: &str, word: &str) -> bool {
+pub(crate) fn has_word(text: &str, word: &str, marks: &str) -> bool {
+    let is_word = is_word(marks);
     text.match_indices(word).any(|(at, _)| {
         !text[..at].ends_with(is_word) && !text[at + word.len()..].starts_with(is_word)
     })
+}
+
+/// The last part of a name with its path: `b` of `a::b` and `a.b`.
+pub(crate) fn last_part(name: &str) -> &str {
+    let last = name.rsplit(['.', ':']).next().unwrap_or_default();
+    if last.is_empty() {
+        name
+    } else {
+        last
+    }
+}
+
+/// The word that is in the code where something with the name `name` is declared: `b` of `a.b(int)`.
+/// Empty when that is not sure, as for an operator.
+pub(crate) fn word_of(name: &str) -> &str {
+    let name = last_part(name.split('(').next().unwrap_or_default());
+    &name[..name.len() - name.trim_start_matches(is_word("")).len()]
 }
 
 #[cfg(test)]
@@ -113,12 +147,14 @@ mod tests {
 
     #[test]
     fn words_are_whole() {
-        for (line, byte, word) in [
-            ("a.été_1()", 3 + 1, "été_1"),
-            ("one", 3, "one"),
-            ("a == b", 3, ""),
+        for (line, byte, marks, word) in [
+            ("a.été_1()", 3 + 1, "", "été_1"),
+            ("one", 3, "", "one"),
+            ("a == b", 3, "", ""),
+            ("a.b$(1)", 3, "$", "b$"),
+            ("a.b$(1)", 3, "", "b"),
         ] {
-            assert_eq!(word_at(line, byte), word);
+            assert_eq!(word_at(line, byte, marks), word);
         }
         for (text, has) in [
             ("retry try", true),
@@ -126,8 +162,9 @@ mod tests {
             ("try_", false),
             ("(try)", true),
         ] {
-            assert_eq!(has_word(text, "try"), has, "{text}");
+            assert_eq!(has_word(text, "try", ""), has, "{text}");
         }
+        assert!(has_word("try$", "try", "") && !has_word("try$ $try", "try", "$"));
     }
 
     #[test]
@@ -158,6 +195,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_has_a_word() {
+        for (name, word) in [
+            ("a.b(int, c.d)", "b"),
+            ("a::run!", "run"),
+            ("~a", ""),
+            ("(anonymous)", ""),
+            ("été", "été"),
+        ] {
+            assert_eq!(word_of(name), word);
+        }
+    }
+
+    #[test]
+    fn a_text_has_an_end() {
+        for (text, utf8, end) in [
+            ("", false, Some((0, 0))),
+            ("a\nb\n", false, Some((2, 0))),
+            ("a\r\né😀", false, Some((1, 3))),
+            ("a\r\né😀", true, Some((1, 6))),
+            ("a\rb\n", false, None),
+        ] {
+            assert_eq!(end_of(text, utf8), end, "{text:?}");
+        }
+    }
+
+    #[test]
     fn a_symbol_is_found_as_a_word_and_asked_for_in_its_last_part() {
         for (line, symbol, asked) in [
             ("let reader = read(x);", "read", Some(13 + 2)),
@@ -173,7 +236,21 @@ mod tests {
             ("one", "two", None),
             ("one", "", None),
         ] {
-            assert_eq!(find_symbol(line, symbol), asked, "{symbol:?} in {line:?}");
+            let found = find_symbol(line, symbol, "");
+            assert_eq!(found, asked, "{symbol:?} in {line:?}");
         }
+        let line = "const user$ = of(user); $";
+        for (symbol, marks, asked) in [
+            ("user", "", 6 + 2),
+            ("user", "$", 17 + 2),
+            ("user$", "$", 6 + 2),
+            ("$", "$", 24),
+        ] {
+            assert_eq!(find_symbol(line, symbol, marks), Some(asked), "{symbol}");
+        }
+        // More of the line leads to a later place of a name.
+        let line = "self.timeout = timeout";
+        assert_eq!(find_symbol(line, "timeout", ""), Some(5 + 3));
+        assert_eq!(find_symbol(line, "= timeout", ""), Some(15 + 3));
     }
 }

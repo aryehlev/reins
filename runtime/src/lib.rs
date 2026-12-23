@@ -461,6 +461,8 @@ impl Process {
         let mcp_launcher = launcher.clone().map(|program| reins_mcp::Launcher {
             program,
             args: reins_tools::launch::Launch::new(worker_limits).args(),
+            terminate: Some(reins_tools::launch::terminate_program),
+            end_descendants: Some(reins_tools::launch::end_descendants),
         });
         let mcp =
             McpRegistry::new(&settings.mcp, mcp_launcher, log).map_err(RuntimeError::Setup)?;

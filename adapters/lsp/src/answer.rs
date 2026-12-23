@@ -8,10 +8,13 @@ use reins_protocol::ErrorObject;
 use serde_json::{json, Value};
 
 use crate::ask::Turn;
-use crate::text::{cut, lines, shown, to_column};
+use crate::text::{cut, lines, shown, to_column, word_of};
 
-/// The most the items of an answer may take, as JSON. The rest of it stays below 6 KiB.
+/// The most the lists of an answer may take, as JSON. The rest of it stays below 6 KiB.
 const MAX_ITEMS_BYTES: usize = 54 * 1024;
+/// How many files with the name are listed beside the places, and the most they may take of that.
+const MAX_ALSO_IN: usize = 20;
+const MAX_ALSO_IN_BYTES: usize = 8 * 1024;
 const MAX_MESSAGE_CHARS: usize = 1000;
 const MAX_NAME_CHARS: usize = 200;
 const MAX_NOTE_CHARS: usize = 1000;
@@ -85,6 +88,8 @@ pub(crate) struct Answer {
     pub list: &'static str,
     pub items: Vec<Value>,
     pub more: bool,
+    /// Files that have the name but no place in the list.
+    pub also_in: Vec<String>,
     /// Why it is not complete.
     pub note: Option<String>,
     pub revision: RevisionId,
@@ -93,6 +98,12 @@ pub(crate) struct Answer {
 impl Answer {
     pub fn into_value(mut self) -> Value {
         let mut size = 0;
+        let also_in = self.also_in.iter().take(MAX_ALSO_IN).take_while(|path| {
+            size += json!(path).to_string().len() + 1;
+            size <= MAX_ALSO_IN_BYTES
+        });
+        let also_in: Vec<&String> = also_in.collect();
+        size = size.min(MAX_ALSO_IN_BYTES);
         let fitting = self.items.iter().take_while(|item| {
             size += item.to_string().len() + 1;
             size <= MAX_ITEMS_BYTES
@@ -111,14 +122,20 @@ impl Answer {
         if self.more {
             value["more"] = true.into();
         }
+        if !self.also_in.is_empty() {
+            value["also_in"] = json!(also_in);
+        }
+        if also_in.len() < self.also_in.len() {
+            value["also_in_count"] = self.also_in.len().into();
+        }
         value
     }
 }
 
-/// Sort `items`, drop duplicates and keep `limit` of them; whether there were more.
-pub(crate) fn tidy<T: Ord>(items: &mut Vec<T>, limit: usize) -> bool {
-    items.sort();
-    items.dedup();
+/// Sort `items` by `key`, keep each key once and `limit` of them; whether there were more.
+pub(crate) fn cut_to<T, K: Ord>(items: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> &K) -> bool {
+    items.sort_by(|a, b| key(a).cmp(key(b)));
+    items.dedup_by(|a, b| key(a) == key(b));
     let more = items.len() > limit;
     items.truncate(limit);
     more
@@ -138,14 +155,40 @@ impl<'a> Lines<'a> {
         }
     }
 
-    /// The column of `spot`, from 1 and in characters, and the text of its line.
-    async fn at(&mut self, path: &str, spot: &Spot) -> Result<(usize, String), ErrorObject> {
+    async fn text(&mut self, path: &str) -> Result<&str, ErrorObject> {
         if !self.read.contains_key(path) {
             let text = self.turn.text(path).await?;
             self.read.insert(path.to_owned(), text);
         }
-        let text = self.read[path].as_deref().unwrap_or_default();
+        Ok(self.read[path].as_deref().unwrap_or_default())
+    }
+
+    /// `symbols` without those that are no longer where the server has them: it may still know a
+    /// file as it was before a change.
+    pub async fn current(&mut self, symbols: Vec<Symbol>) -> Result<Vec<Symbol>, ErrorObject> {
+        let mut current = Vec::new();
+        for symbol in symbols {
+            if let File::Inside(path) = &symbol.spot.file {
+                if self.turn.synced.changed.contains(path) {
+                    let text = lines(self.text(path).await?);
+                    let first = symbol.spot.line.min(text.len());
+                    let last = symbol.end_line.map_or(text.len(), |line| line + 1);
+                    let last = last.clamp(first, text.len());
+                    let word = word_of(&symbol.name);
+                    if !text[first..last].iter().any(|line| line.contains(word)) {
+                        continue;
+                    }
+                }
+            }
+            current.push(symbol);
+        }
+        Ok(current)
+    }
+
+    /// The column of `spot`, from 1 and in characters, and the text of its line.
+    async fn at(&mut self, path: &str, spot: &Spot) -> Result<(usize, String), ErrorObject> {
         let utf8 = self.turn.session().link().utf8;
+        let text = self.text(path).await?;
         Ok(match lines(text).get(spot.line) {
             Some(line) => (to_column(line, spot.character, utf8), shown(line)),
             None => (spot.character + 1, String::new()),
@@ -359,35 +402,43 @@ mod tests {
             inside("a", 3),
             inside("b", 2),
         ];
-        assert!(!tidy(&mut spots, 4));
+        assert!(!cut_to(&mut spots, 4, |spot| spot));
         assert_eq!(
             spots,
             [inside("a", 3), inside("b", 2), inside("b", 10), outside]
         );
-        assert!(tidy(&mut spots, 1));
+        assert!(cut_to(&mut spots, 1, |spot| spot));
         assert_eq!(spots, [inside("a", 3)]);
     }
 
     #[test]
     fn an_answer_stays_below_the_size_a_model_is_shown() {
-        let answer = |count: usize| {
+        let answer = |count: usize, also_in: Vec<String>| {
             Answer {
                 list: "locations",
                 items: vec![json!({"text": "\"é".repeat(100)}); count],
                 more: false,
+                also_in,
                 note: Some("é".repeat(5000)),
                 revision: RevisionId::new("rev").unwrap(),
             }
             .into_value()
         };
-        let small = answer(3);
+        let small = answer(3, Vec::new());
         assert_eq!(small["locations"].as_array().unwrap().len(), 3);
         assert_eq!(small["complete"], false);
-        assert!(small.get("more").is_none());
-        let large = answer(1000);
-        assert_eq!(large["more"], true);
-        assert!(large.to_string().len() < 60 * 1024);
-        assert!(large["locations"].as_array().unwrap().len() > 100);
+        assert!(small.get("more").is_none() && small.get("also_in").is_none());
+        for (length, listed) in [(100, 20), (4000, 2)] {
+            let large = answer(1000, vec!["\"".repeat(length / 2); 21]);
+            assert_eq!(large["more"], true);
+            assert!(large.to_string().len() < 60 * 1024);
+            assert!(large["locations"].as_array().unwrap().len() > 100);
+            assert_eq!(large["also_in"].as_array().unwrap().len(), listed);
+            assert_eq!(large["also_in_count"], 21);
+        }
+        let few = answer(1, vec!["a".to_owned(); 20]);
+        assert_eq!(few["also_in"].as_array().unwrap().len(), 20);
+        assert!(few.get("also_in_count").is_none());
     }
 
     #[test]
@@ -398,7 +449,7 @@ mod tests {
             .iter()
             .map(|item| Problem::parse(item, file.clone()))
             .collect();
-        tidy(&mut problems, 10);
+        cut_to(&mut problems, 10, |problem| problem);
         let lines: Vec<usize> = problems.iter().map(|problem| problem.spot.line).collect();
         assert_eq!(lines, [1, 5, 0]);
         assert_eq!(problems[0].code.as_deref(), Some("1"));

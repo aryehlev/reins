@@ -47,6 +47,7 @@ parser.add_argument("--noise", action="store_true", help="write a line that is n
 parser.add_argument("--batch", action="store_true", help="answer tools/call in a JSON array")
 parser.add_argument("--linger", action="store_true", help="keep running after stdin closes")
 parser.add_argument("--ignore-term", action="store_true", help="ignore SIGTERM")
+parser.add_argument("--save-on-term", action="store_true", help="on SIGTERM, take a moment to write DIR/saved")
 parser.add_argument("--list-error", action="store_true", help="refuse tools/list")
 parser.add_argument("--repeat-cursor", action="store_true", help="return the same cursor forever")
 parser.add_argument("--start-delay-ms", type=int, default=0)
@@ -58,6 +59,16 @@ if args.ignore_term:
     import signal
 
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+if args.save_on_term:
+    import signal
+
+    def save(_signal, _frame):
+        time.sleep(0.1)
+        open(os.path.join(args.record, "saved"), "w").close()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, save)
 
 # MCP is UTF-8, whatever the locale says (on Windows Python would use the ANSI code page).
 sys.stdin.reconfigure(encoding="utf-8")
@@ -481,7 +492,7 @@ def call_tool(id_, params, meta):
             os.close(1)
         time.sleep(600)
     elif name == "spawn_child":
-        child = subprocess.Popen(["sleep", "300"])
+        child = subprocess.Popen(["sleep", "300"], start_new_session=arguments.get("detached", False))
         reply(id_, text(json.dumps({"child": child.pid})))
     elif name == "rlimit":
         import resource

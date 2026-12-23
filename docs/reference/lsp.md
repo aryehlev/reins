@@ -105,7 +105,7 @@ wrong answers without a sign: when the server is ready, how it learns of a chang
 | Preset | Command | Variables |
 |---|---|---|
 | `rust-analyzer` | `rust-analyzer` | `CARGO_NET_OFFLINE=true`, `RUSTUP_AUTO_INSTALL=0` |
-| `gopls` | `gopls` | `GOPROXY=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly` |
+| `gopls` | `gopls` | `GOPROXY=off`, `GOTOOLCHAIN=local` |
 | `pyright` | `pyright-langserver --stdio` | |
 | `typescript-language-server` | `typescript-language-server --stdio` | |
 
@@ -182,6 +182,8 @@ that cannot be asked is named in the note, and the others still answer.
 | `complete` | always | Whether nothing is missing, except what `more` says |
 | `note` | when `complete` is `false` | Why, and what to do instead |
 | `more` | when it is `true` | The list was cut at `limit`, or at 54 KiB |
+| `also_in` | references, when there are such files | Up to 20 files that contain the name as a whole word but no place of `locations`, also none that was cut |
+| `also_in_count` | when not all of these are listed | How many there are |
 | `revision` | always | The revision of the workspace that the answer is about |
 
 - Lines and columns count from 1, columns in characters.

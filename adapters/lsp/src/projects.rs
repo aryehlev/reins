@@ -37,9 +37,9 @@ pub(crate) fn nearest<'a>(
 /// The files that say what the projects are; `texts` of [`directories`] must hold them.
 pub(crate) fn descriptions(rule: Projects) -> &'static [&'static str] {
     match rule {
-        Projects::Root | Projects::TypeScript => &[],
         Projects::Cargo => &["Cargo.toml"],
         Projects::Go => &["go.work", "go.mod"],
+        Projects::Root | Projects::Python | Projects::TypeScript => &[],
     }
 }
 
@@ -61,21 +61,35 @@ pub(crate) fn directories(
         texts.get(&path).map_or("", String::as_str)
     };
     match rule {
-        Projects::Root => vec![String::new()],
+        Projects::Root | Projects::Python => vec![String::new()],
         Projects::TypeScript => having(&["tsconfig.json", "jsconfig.json"]),
         Projects::Cargo => {
-            let mut roots: Vec<String> = Vec::new();
+            let (mut roots, mut workspaces) = (Vec::new(), Vec::new());
+            // What the packages without a workspace use by its path. It is read with them.
+            let mut used: BTreeSet<String> = BTreeSet::new();
             for dir in having(&["Cargo.toml"]) {
+                let manifest = text(&dir, "Cargo.toml");
                 // A package belongs to the workspace around it, unless that leaves it out or it
                 // is a workspace itself.
-                let member = nearest(&roots, &dir).is_some_and(|root| {
+                let member = nearest(&workspaces, &dir).is_some_and(|root| {
                     let inner = dir[root.len()..].trim_start_matches('/');
                     let left_out = excluded(text(root, "Cargo.toml"));
                     !left_out.iter().any(|path| within(inner, path))
                 });
-                if !member || has_workspace(text(&dir, "Cargo.toml")) {
-                    roots.push(dir);
+                if has_workspace(manifest) {
+                    workspaces.push(dir.clone());
+                } else if member || used.contains(&dir) {
+                    continue;
+                } else {
+                    let mut new = vec![dir.clone()];
+                    while let Some(from) = new.pop() {
+                        let targets = used_paths(rule, text(&from, "Cargo.toml"));
+                        let targets = targets.filter_map(|path| joined(&from, path));
+                        let below = targets.filter(|target| within(target, &dir));
+                        new.extend(below.filter(|target| used.insert(target.clone())));
+                    }
                 }
+                roots.push(dir);
             }
             roots
         }
@@ -107,25 +121,8 @@ pub(crate) fn shared(
 ) -> BTreeSet<String> {
     let mut uses: Vec<(&str, String)> = Vec::new();
     for (path, text) in texts {
-        let paths: Vec<&str> = match rule {
-            Projects::Root | Projects::TypeScript => break,
-            // `a = { path = "../a" }`
-            Projects::Cargo => {
-                let values = text.split("path").skip(1);
-                let values = values.filter_map(|rest| rest.trim_start().strip_prefix('='));
-                values
-                    .filter_map(|rest| rest.split(['"', '\'']).nth(1))
-                    .collect()
-            }
-            // `replace example.com/a => ../a`
-            Projects::Go => {
-                let targets = text.split("=>").skip(1);
-                let targets = targets.filter_map(|rest| rest.split_whitespace().next());
-                targets.filter(|target| target.starts_with('.')).collect()
-            }
-        };
         let dir = parent(path);
-        let targets = paths.iter().filter_map(|path| joined(dir, path));
+        let targets = used_paths(rule, text).filter_map(|path| joined(dir, path));
         uses.extend(targets.map(|target| (dir, target)));
     }
     let mut shared = BTreeSet::new();
@@ -140,6 +137,29 @@ pub(crate) fn shared(
             return shared;
         }
     }
+}
+
+/// The paths of what a project with the description `text` uses beside it.
+fn used_paths(rule: Projects, text: &str) -> impl Iterator<Item = &str> {
+    let (before, after) = match rule {
+        // `a = { path = "../a" }`
+        Projects::Cargo => ("path", "="),
+        // `replace example.com/a => ../a`
+        Projects::Go => ("=>", ""),
+        Projects::Root | Projects::Python | Projects::TypeScript => return Vec::new().into_iter(),
+    };
+    let values = text.split(before).skip(1);
+    let values = values.filter_map(|rest| rest.trim_start().strip_prefix(after));
+    let paths: Vec<&str> = match rule {
+        Projects::Go => values
+            .filter_map(|rest| rest.split_whitespace().next())
+            .filter(|target| target.starts_with('.'))
+            .collect(),
+        _ => values
+            .filter_map(|rest| rest.split(['"', '\'']).nth(1))
+            .collect(),
+    };
+    paths.into_iter()
 }
 
 /// The path that `path` is, seen from the directory `dir`; `None` outside of the workspace.
@@ -172,8 +192,13 @@ pub(crate) fn unused<'a>(projects: &'a [String], files: &'a Files) -> Vec<&'a St
     having("go.mod").filter(around).collect()
 }
 
+/// Whether there is a table `[workspace]`, or one in it such as `[workspace.package]`.
 fn has_workspace(manifest: &str) -> bool {
-    manifest.lines().any(|line| line.trim() == "[workspace]")
+    let starts = |line: &str| {
+        let table = line.trim_start().strip_prefix("[workspace");
+        table.is_some_and(|rest| rest.starts_with([']', '.']))
+    };
+    manifest.lines().any(starts)
 }
 
 /// `workspace.exclude` of a `Cargo.toml`. It is read by hand, for a list of plain strings.
@@ -199,8 +224,9 @@ fn used_modules(work: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// For each project the file that is opened so that the server loads it: the one in `kept` when it
-/// is still there, else one the project should have. Sources come before scripts beside them, and
-/// `src` before the rest.
+/// is still there, else one the project should have. Sources come before scripts beside them,
+/// `src` before the rest, and `a.ts` before `a.test.ts` and `rollup.config.ts`, which a project
+/// often leaves out.
 pub(crate) fn representatives<'a>(
     files: impl Iterator<Item = &'a String>,
     projects: &[String],
@@ -215,11 +241,19 @@ pub(crate) fn representatives<'a>(
         let script = path.ends_with("js") || path.ends_with("jsx");
         let depth = inner.matches('/').count();
         let new = kept.get(dir) != Some(path);
-        let rank = (new, script, !inner.starts_with("src/"), depth, path);
+        let special = file_name(path).matches('.').count() > 1;
+        let rank = (
+            new,
+            script,
+            special,
+            !inner.starts_with("src/"),
+            depth,
+            path,
+        );
         let entry = best.entry(dir).or_insert(rank);
         *entry = rank.min(*entry);
     }
-    let owned = |(dir, rank): (&String, (_, _, _, _, &String))| (dir.clone(), rank.4.clone());
+    let owned = |(dir, rank): (&String, (_, _, _, _, _, &String))| (dir.clone(), rank.5.clone());
     best.into_iter().map(owned).collect()
 }
 
@@ -257,7 +291,27 @@ mod tests {
             ("fuzz/in/Cargo.toml", ""),
         ];
         let roots = found(Projects::Cargo, &tree);
-        assert_eq!(roots, ["", "fuzz", "old/one", "x/y"]);
+        assert_eq!(roots, ["", "fuzz", "old/one", "x/y", "old/one/two"]);
+        for workspace in ["[workspace] # all of it", " [workspace.package]"] {
+            let tree = [("Cargo.toml", workspace), ("a/Cargo.toml", "[package]")];
+            assert_eq!(found(Projects::Cargo, &tree), [""], "{workspace}");
+        }
+        // Without a workspace only what a package uses by its path is read with it.
+        let tree = [
+            (
+                "Cargo.toml",
+                "[package]\n[dependencies]\na = { path = \"a\" }",
+            ),
+            ("a/Cargo.toml", "b = { path = \"../deep/b\" }"),
+            ("deep/b/Cargo.toml", "a = { path = \"../../a\" }"),
+            (
+                "tool/Cargo.toml",
+                "all = { path = \"..\" }\nw = { path = \"../w\" }",
+            ),
+            ("tool/x/Cargo.toml", ""),
+            ("w/Cargo.toml", "[workspace.lints]"),
+        ];
+        assert_eq!(found(Projects::Cargo, &tree), ["", "tool", "w", "tool/x"]);
         let tree = [("b/Cargo.toml", ""), ("a/Cargo.toml", ""), ("a.rs", "")];
         assert_eq!(found(Projects::Cargo, &tree), ["a", "b"]);
         assert!(found(Projects::Cargo, &[("a.rs", "")]).is_empty());
@@ -346,20 +400,23 @@ mod tests {
             "c.ts",
             "d/x.jsx",
             "d/a.mjs",
+            "e/rollup.config.ts",
+            "e/src/a.test.ts",
+            "e/lib/a.ts",
         ];
         let files = files.map(str::to_owned);
-        let projects = ["a", "a/b", "d", "empty"].map(str::to_owned);
+        let projects = ["a", "a/b", "d", "e", "empty"].map(str::to_owned);
         let of = |kept: &BTreeMap<String, String>| {
             let found = representatives(files.iter(), &projects, kept);
             found.into_values().collect::<Vec<_>>()
         };
         assert_eq!(
             of(&BTreeMap::new()),
-            ["a/src/z/y.ts", "a/b/x.ts", "d/a.mjs"]
+            ["a/src/z/y.ts", "a/b/x.ts", "d/a.mjs", "e/lib/a.ts"]
         );
         let kept = [("a", "a/deep/x.ts"), ("d", "d/gone.ts")];
         let kept = kept.map(|(dir, path)| (dir.to_owned(), path.to_owned()));
         let kept = of(&kept.into_iter().collect());
-        assert_eq!(kept, ["a/deep/x.ts", "a/b/x.ts", "d/a.mjs"]);
+        assert_eq!(kept, ["a/deep/x.ts", "a/b/x.ts", "d/a.mjs", "e/lib/a.ts"]);
     }
 }

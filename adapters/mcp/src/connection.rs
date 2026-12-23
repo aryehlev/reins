@@ -31,7 +31,7 @@ use crate::config::Diagnostics;
 use crate::content::cut;
 use crate::jsonrpc::{self, Incoming, RpcError};
 use crate::link::HttpFailure;
-use crate::process::{self, Containment, GroupGuard, Launch, Signal};
+use crate::process::{self, Containment, Group, GroupGuard, Launch};
 
 /// How much of a name the server chose (a method, an id, a logger) a diagnostic shows.
 pub(crate) const SHOWN_NAME_BYTES: usize = 256;
@@ -294,7 +294,7 @@ impl Connection {
         grace: Duration,
     ) -> Result<Arc<Self>, String> {
         let (mut child, containment) = launch.spawn()?;
-        let pid = child.id();
+        let (pid, group) = (child.id(), launch.group(&child));
         let stdin = child
             .stdin
             .take()
@@ -330,7 +330,7 @@ impl Connection {
         let (outbox, queue) = mpsc::unbounded_channel::<Line>();
         tokio::spawn(write(stdin, queue, shared.clone(), controls.clone()));
         let supervisor = tokio::spawn(supervise(
-            (child, containment),
+            (child, group, containment),
             stdout,
             stderr,
             shared.clone(),
@@ -546,7 +546,7 @@ const EXIT_FLUSH: Duration = Duration::from_millis(500);
 /// Serve the server's output until the server is gone. Returns how it exited, when it did so by
 /// itself.
 async fn supervise(
-    (mut child, containment): (Child, Containment),
+    (mut child, group, containment): (Child, Group, Containment),
     stdout: ChildStdout,
     stderr: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -554,8 +554,7 @@ async fn supervise(
     controls: Arc<Controls>,
     grace: Duration,
 ) -> Option<ExitStatus> {
-    let group = child.id();
-    let mut guard = GroupGuard(group);
+    let mut guard = GroupGuard(Some(group));
     let reading = read(stdout, &shared, &outbox, &controls, group);
     tokio::pin!(reading);
     let mut containment = Some(containment);
@@ -565,7 +564,7 @@ async fn supervise(
             // The server exited, but its output may stay open: a process it started can hold
             // its pipes. What is left of its group (on Windows, of its job object) is killed, so
             // that the output ends; what the server wrote before it exited is still read.
-            process::signal_group(group, Signal::Kill);
+            group.kill_rest();
             if let Some(containment) = containment.take() {
                 containment.release();
             }
@@ -579,15 +578,15 @@ async fn supervise(
         }
     };
     let status = if !killed {
-        wind_down(&mut child, &shared, &controls, grace).await
+        wind_down(&mut child, group, &shared, &controls, grace).await
     } else if shared.lock().ended == Some(Ended::InputClosed)
         && tokio::time::timeout(EXIT_FLUSH, process::exited(&mut child))
             .await
             .is_ok()
     {
-        reap(&mut child, &shared).await
+        reap(&mut child, group, &shared).await
     } else {
-        process::kill(&mut child).await;
+        group.kill(&mut child).await;
         None
     };
     guard.0 = None;
@@ -607,7 +606,7 @@ async fn read(
     shared: &Shared,
     outbox: &mpsc::UnboundedSender<Line>,
     controls: &Controls,
-    pid: Option<u32>,
+    group: Group,
 ) -> bool {
     let mut buffer = LineBuffer::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -615,7 +614,7 @@ async fn read(
         let read = tokio::select! {
             read = stdout.read(&mut chunk) => read,
             () = controls.terminate.notified() => {
-                process::signal_group(pid, Signal::Terminate);
+                group.terminate().await;
                 continue;
             }
             () = controls.kill.notified() => {
@@ -778,8 +777,8 @@ fn roots_in_flight(state: &State) -> Vec<Value> {
 
 /// Reap a server that has exited. Its group is still reserved until then: what is left of it is
 /// killed first.
-async fn reap(child: &mut Child, shared: &Shared) -> Option<ExitStatus> {
-    process::signal_group(child.id(), Signal::Kill);
+async fn reap(child: &mut Child, group: Group, shared: &Shared) -> Option<ExitStatus> {
+    group.kill_rest();
     let status = child.wait().await.ok()?;
     shared.say(&format!("exited: {status}"));
     Some(status)
@@ -790,20 +789,20 @@ async fn reap(child: &mut Child, shared: &Shared) -> Option<ExitStatus> {
 /// not told to.
 async fn wind_down(
     child: &mut Child,
+    group: Group,
     shared: &Shared,
     controls: &Controls,
     grace: Duration,
 ) -> Option<ExitStatus> {
-    let group = child.id();
     let mut terminated = false;
     loop {
         tokio::select! {
             biased;
             () = process::exited(child) => {
-                return reap(child, shared).await.filter(|_| !terminated);
+                return reap(child, group, shared).await.filter(|_| !terminated);
             }
             () = controls.terminate.notified(), if !terminated => {
-                process::signal_group(group, Signal::Terminate);
+                group.terminate().await;
                 terminated = true;
             }
             () = controls.kill.notified() => break,
@@ -811,12 +810,12 @@ async fn wind_down(
                 if terminated {
                     break;
                 }
-                process::signal_group(group, Signal::Terminate);
+                group.terminate().await;
                 terminated = true;
             }
         }
     }
     shared.say("did not exit after closing its output; it is killed");
-    process::kill(child).await;
+    group.kill(child).await;
     None
 }

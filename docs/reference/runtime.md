@@ -930,8 +930,8 @@ Every worker, MCP server and built-in tool command starts through a *launcher*: 
 
 - It applies the resource limits, turns off core dumps and, on Unix, puts its child into a process group.
 - Every 100 ms it checks whether the runtime is still there. If not, even after SIGKILL, it kills the whole group.
-- When a worker exits or is killed, what is left of its group is killed too. On Linux that includes processes that moved
-  to a session or group of their own.
+- When a worker or an MCP server exits or is killed, what is left of its group is killed too. On Linux that includes
+  processes that moved to a session or group of their own.
 
 ### Sandboxed workers
 
@@ -1209,7 +1209,8 @@ operator registers servers. A run can only use their tools.
   logged.
 - **Processes** are handled like workers: no shell, the baseline environment plus `env`, `workers.limits`, and they end
   with the runtime. A server that exited is started again on the next call. To stop one, the runtime closes its input,
-  waits `mcp.stop_ms`, sends SIGTERM to its group, waits again, then kills the group.
+  waits `mcp.stop_ms`, sends SIGTERM to its group, waits again, then kills the group. On macOS the launcher ends by
+  that SIGTERM, so the group is killed right after it.
 - **Log.** With `--log`, you also see its log messages, its requests and late replies.
 - **Calls.** Deadlines and cancellation send `notifications/cancelled`. Progress becomes `tool.progress`. The value is
   `{"content": [...], "structured": ...}`.

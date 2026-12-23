@@ -78,6 +78,16 @@ impl Launch {
         })
     }
 
+    /// The group of the server that [`spawn`](Self::spawn) started as `child`.
+    pub fn group(&self, child: &Child) -> Group {
+        let launcher = self.launcher.as_ref();
+        Group {
+            leader: child.id(),
+            terminate: launcher.and_then(|launcher| launcher.terminate),
+            end_descendants: launcher.and_then(|launcher| launcher.end_descendants),
+        }
+    }
+
     /// Spawn the process with piped standard streams, in a process group of its own (Unix). On
     /// Windows, without a launcher, it is put in a kill-on-close job object of its own right
     /// after it started (the [`Containment`], which the caller keeps until the process is gone);
@@ -201,15 +211,52 @@ fn is_executable(path: &Path) -> bool {
 
 /// A signal for the process group of a server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Signal {
+enum Signal {
     Terminate,
     Kill,
+}
+
+/// The process group of a server: the server leads it, or the launcher it was started through.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Group {
+    leader: Option<u32>,
+    /// See [`Launcher::terminate`].
+    terminate: Option<fn(u32)>,
+    /// See [`Launcher::end_descendants`].
+    end_descendants: Option<fn(u32)>,
+}
+
+impl Group {
+    /// Ask the server to end.
+    pub async fn terminate(self) {
+        match (self.leader, self.terminate) {
+            (Some(pid), Some(terminate)) => {
+                let _ = tokio::task::spawn_blocking(move || terminate(pid)).await;
+            }
+            _ => signal_group(self.leader, Signal::Terminate),
+        }
+    }
+
+    /// Kill what is left of the group of a server that has exited.
+    pub fn kill_rest(self) {
+        signal_group(self.leader, Signal::Kill);
+    }
+
+    /// Kill the server `child`, which leads the group and runs, with everything it started, and
+    /// reap it.
+    pub async fn kill(self, child: &mut Child) {
+        if let (Some(pid), Some(end)) = (self.leader, self.end_descendants) {
+            let _ = tokio::task::spawn_blocking(move || end(pid)).await;
+        }
+        self.kill_rest();
+        let _ = child.kill().await;
+    }
 }
 
 /// Send `signal` to every process of the group `leader` started (a server runs in a group of its
 /// own). Without process groups (not Unix), a kill is left to [`Child::kill`].
 #[cfg(unix)]
-pub(crate) fn signal_group(leader: Option<u32>, signal: Signal) {
+fn signal_group(leader: Option<u32>, signal: Signal) {
     if let Some(pid) = leader
         .and_then(|pid| i32::try_from(pid).ok())
         .and_then(rustix::process::Pid::from_raw)
@@ -223,13 +270,7 @@ pub(crate) fn signal_group(leader: Option<u32>, signal: Signal) {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn signal_group(_leader: Option<u32>, _signal: Signal) {}
-
-/// Kill what is left of the group, then the process itself, and reap it.
-pub(crate) async fn kill(child: &mut Child) {
-    signal_group(child.id(), Signal::Kill);
-    let _ = child.kill().await;
-}
+fn signal_group(_leader: Option<u32>, _signal: Signal) {}
 
 /// Wait until the process has exited, without reaping it (Unix), so that its process group can
 /// still be signalled by its id.
@@ -263,13 +304,17 @@ pub(crate) async fn exited(child: &mut Child) {
     let _ = child.wait().await;
 }
 
-/// Kills the process group of a server when dropped while armed, so that nothing a server
-/// started outlives the task that owns it.
-pub(crate) struct GroupGuard(pub Option<u32>);
+/// Kills a server and everything it started when dropped while armed, so that nothing of it
+/// outlives the task that owns it.
+pub(crate) struct GroupGuard(pub Option<Group>);
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        signal_group(self.0.take(), Signal::Kill);
+        let Some(group) = self.0 else { return };
+        if let (Some(pid), Some(end)) = (group.leader, group.end_descendants) {
+            end(pid);
+        }
+        group.kill_rest();
     }
 }
 

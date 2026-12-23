@@ -1,6 +1,6 @@
 //! A language server for a toy language: `def NAME` declares a name, every other mention of the
 //! word uses it, `use NAME` is an error where nothing declares it, and `warn` and `hint` are
-//! problems by themselves.
+//! problems by themselves. A line that begins with `#` is a comment.
 //!
 //! It reads the files on disk only when a message tells it to, and an open document hides the
 //! file. A client that forgets a message gets an old answer from it. It plays the servers the
@@ -38,16 +38,19 @@ pub enum Kind {
     Plain,
     /// It reads the packages with a `Cargo.toml` in the folders it is told of, says when it is
     /// ready, loads again when a file came or went and does not know a created one before that,
-    /// leaves out files no `mod` declares, and checks everything when it is asked to.
+    /// leaves out files no `mod` declares, and checks everything when it is asked to. Its search
+    /// for a name leaves out declarations within others.
     RustAnalyzer,
     /// It reads the modules with a `go.mod`, lets questions wait until it has read them, does not
     /// know a created file or one in `testdata` before it is asked about it, and leaves out files
     /// that begin with `//go:build`.
     Gopls,
-    /// It logs how many files it has read, and has no diagnostics for a file that is not open.
+    /// It logs how many files it has read, and has no diagnostics for a file that is not open. A
+    /// file that is not among its sources is in answers only as long as it is open, and never in
+    /// those to a search for a name.
     Pyright,
     /// It reads the projects with a `tsconfig.json` that have an open file, and lets questions
-    /// wait.
+    /// wait. A changed file is what it was until its project is asked about.
     TypeScript,
 }
 
@@ -63,8 +66,9 @@ pub struct Behaviour {
     /// For [`Kind::Plain`]: how it says that it is ready, `status` or `progress`.
     pub ready: String,
     pub utf8: bool,
-    /// For [`Kind::Plain`]: `push`, `late` (first a wrong one), `offer`, or `register` (offered
-    /// after the start).
+    /// For [`Kind::Plain`]: `push`, `late` (first a wrong one), `offer`, `save` (what a change
+    /// means for other files is pushed when it is told of a save, as by clangd), or `silent`
+    /// (nothing is pushed for a file that was and is clean, as by lua-language-server).
     pub diagnostics: String,
     /// It exits as soon as it is started.
     pub exits: bool,
@@ -74,9 +78,10 @@ pub struct Behaviour {
     pub holds: Vec<String>,
     /// How many `textDocument/references` it refuses because the content was modified.
     pub modified: u32,
-    /// What it writes instead of the answer to `workspace/symbol`: `header`, `length`, `deep`.
+    /// What it writes instead of the answer to `workspace/symbol`: `header`, `length`, `deep`,
+    /// `list`.
     pub writes: String,
-    /// It starts a process that leaves its group.
+    /// It starts a process, which leaves its group on Linux.
     pub child: bool,
     /// It asks its client for things, with the numbers its client uses too.
     pub asks: bool,
@@ -84,7 +89,40 @@ pub struct Behaviour {
     pub floods: usize,
     /// It does not react to `shutdown`, to `exit` and to the end of its input.
     pub stays: bool,
+    /// For [`Kind::RustAnalyzer`]: its projects are one to cargo, which checks them in one run.
+    pub one_check: bool,
+    /// What it reports as a problem with itself.
+    pub trouble: String,
+    /// Its projects are too large to be analysed.
+    pub disabled: bool,
+    /// It finds by itself what the check finds, in other words.
+    pub repeats: bool,
+    /// For [`Kind::Plain`]: its `textDocumentSync`, else `{"openClose": true, "change": 1}`. With
+    /// 2 an edit must say what it replaces, else it is lost, as with ruby-lsp. With 0 every edit
+    /// is.
+    pub sync: Value,
+    /// It answers a question that comes behind a change about the text before it, as ruby-lsp
+    /// does: that knows a new text once it has answered something after it.
+    pub behind: bool,
+    /// Requests it refuses because it has no such method.
+    pub lacks: Vec<String>,
+    /// It says that it has them.
+    pub claims: bool,
+    /// Requests of which it says only after its start that it answers them.
+    pub registers: Vec<String>,
+    /// It begins to read the project a moment after it was given a file, as clangd does.
+    pub lazy: bool,
+    /// It answers with what it read first, whatever has changed since.
+    pub stale: bool,
 }
+
+/// Requests and the capability of a server that answers them.
+const ABILITIES: [(&str, &str); 4] = [
+    ("textDocument/definition", "definitionProvider"),
+    ("textDocument/references", "referencesProvider"),
+    ("textDocument/documentSymbol", "documentSymbolProvider"),
+    ("workspace/symbol", "workspaceSymbolProvider"),
+];
 
 /// What makes it do something.
 enum Input {
@@ -105,7 +143,8 @@ pub fn dispatch(args: &[String]) {
 }
 
 fn child(port: u16) -> ! {
-    #[cfg(unix)]
+    // Only on Linux can a process be found that has left the group of its server.
+    #[cfg(target_os = "linux")]
     let _ = rustix::process::setsid();
     let mut test = TcpStream::connect(("127.0.0.1", port)).unwrap();
     writeln!(test, "{}", json!({"event": "child"})).unwrap();
@@ -121,8 +160,14 @@ struct Server {
     /// The files as it last read them.
     disk: BTreeMap<String, String>,
     open: BTreeMap<String, String>,
+    /// What it still takes for the text of a changed file.
+    old: BTreeMap<String, String>,
     /// Created files it does not know yet.
     unknown: BTreeSet<String>,
+    /// How many problems it last pushed for a file.
+    pushed: BTreeMap<String, usize>,
+    /// What it was told with `workspace/didChangeConfiguration`. It does not ask for it.
+    settings: Value,
     /// When it has loaded its projects again.
     loads: Option<Instant>,
     read: bool,
@@ -157,7 +202,10 @@ impl Server {
             folders: Vec::new(),
             disk: BTreeMap::new(),
             open: BTreeMap::new(),
+            old: BTreeMap::new(),
             unknown: BTreeSet::new(),
+            pushed: BTreeMap::new(),
+            settings: Value::Null,
             loads: None,
             read: false,
             waiting: Vec::new(),
@@ -206,7 +254,14 @@ impl Server {
                     let Ok(input) = self.input.recv_timeout(left) else {
                         self.loads = None;
                         self.unknown.clear();
-                        self.say_ready(true);
+                        if self.read {
+                            self.say_ready(true);
+                        } else {
+                            self.say_ready(false);
+                            if !self.behaviour.hold {
+                                self.index();
+                            }
+                        }
                         continue;
                     };
                     input
@@ -223,6 +278,15 @@ impl Server {
                         self.answer_waiting();
                     }
                     "check" => self.end_check(true),
+                    // Cargo cannot check the first project, and checks the others.
+                    "fail" => {
+                        let failed = "cargo check failed to start: (exit 101): error: no lock\n\n";
+                        let status =
+                            json!({"health": "error", "quiescent": true, "message": failed});
+                        self.tell("experimental/serverStatus", &status);
+                        self.say_ready(true);
+                        self.end_check(true);
+                    }
                     "echo" => self.report(&order),
                     "pause" => self.pause(),
                     "exit" => std::process::exit(3),
@@ -297,17 +361,33 @@ impl Server {
                     _ => true,
                 };
                 let encoding = self.behaviour.utf8.then_some("utf-8");
-                let capabilities = json!({
+                let mut capabilities = json!({
                     "positionEncoding": encoding,
                     "diagnosticProvider": diagnostics.then(|| json!({})),
                 });
+                if self.behaviour.kind == Kind::Plain {
+                    let sync = match &self.behaviour.sync {
+                        Value::Null => json!({"openClose": true, "change": 1}),
+                        sync => sync.clone(),
+                    };
+                    capabilities["textDocumentSync"] = sync;
+                    for (method, member) in ABILITIES {
+                        let method = method.to_owned();
+                        let lacks = self.behaviour.lacks.contains(&method);
+                        let lacks = lacks && !self.behaviour.claims;
+                        let later = self.behaviour.registers.contains(&method);
+                        capabilities[member] = (!lacks && !later).into();
+                    }
+                }
                 self.respond(&message, json!({"capabilities": capabilities}));
             }
             "initialized" => {
-                if self.behaviour.diagnostics == "register" {
-                    let pulls = json!({"id": "d", "method": "textDocument/diagnostic"});
-                    let params = json!({"registrations": [pulls]});
+                for method in self.behaviour.registers.clone() {
+                    let params = json!({"registrations": [{"id": method, "method": method}]});
                     self.write(&json!({"id": "r", "method": "client/registerCapability", "params": params}));
+                }
+                if self.behaviour.lazy {
+                    return;
                 }
                 if self.behaviour.asks {
                     let asks = [
@@ -322,7 +402,14 @@ impl Server {
                         ("workspace/semanticTokens/refresh", Value::Null),
                         ("toy/unknown", Value::Null),
                     ];
-                    for (id, (method, params)) in asks.into_iter().enumerate() {
+                    let folders = self.folders.iter();
+                    let items = folders
+                        .map(|folder| json!({"section": "toy", "scopeUri": self.uri(folder)}));
+                    let scoped = json!({"items": items.collect::<Vec<_>>()});
+                    let asks = asks
+                        .into_iter()
+                        .chain([("workspace/configuration", scoped)]);
+                    for (id, (method, params)) in asks.enumerate() {
                         self.write(&json!({"id": id + 1, "method": method, "params": params}));
                     }
                 }
@@ -342,40 +429,84 @@ impl Server {
                 let path = self.relative(&document["uri"]);
                 assert_eq!(document["version"], 1);
                 let text = document["text"].as_str().unwrap().to_owned();
+                self.keep_old(&path, &text);
                 assert!(
                     self.open.insert(path.clone(), text).is_none(),
                     "{path} is open"
                 );
                 self.push(&path);
+                if self.behaviour.lazy && !self.read {
+                    self.loads.get_or_insert_with(|| Instant::now() + LOAD);
+                }
             }
             "textDocument/didChange" => {
                 let path = self.relative(&params["textDocument"]["uri"]);
-                let text = params["contentChanges"][0]["text"].as_str().unwrap();
-                let before = self.open.insert(path.clone(), text.to_owned());
-                assert!(before.is_some(), "{path} is not open");
-                self.push(&path);
+                let before = self.open.get(&path);
+                let before = before.unwrap_or_else(|| panic!("{path} is not open"));
+                let change = &params["contentChanges"][0];
+                if let Some(text) = self.edited(before, change) {
+                    self.keep_old(&path, &text);
+                    self.open.insert(path.clone(), text);
+                    self.push(&path);
+                }
             }
+            "textDocument/didSave" if self.behaviour.diagnostics == "save" => {
+                for path in self.open.keys().cloned().collect::<Vec<_>>() {
+                    if self.pushed[&path] != self.problems(&path).len() {
+                        self.push(&path);
+                    }
+                }
+            }
+            "workspace/didChangeConfiguration" => self.settings = params["settings"].clone(),
             "textDocument/didClose" => {
                 let path = self.relative(&params["textDocument"]["uri"]);
                 assert!(self.open.remove(&path).is_some(), "{path} is not open");
             }
             "rust-analyzer/runFlycheck" => {
                 self.checks = true;
-                for number in 0..self.folders.len() {
+                for number in 0..self.runs() {
                     self.progress(&format!("flycheck/{number}"), "begin");
                 }
                 if !self.behaviour.holds.contains(&method) {
                     self.end_check(true);
                 }
             }
-            "rust-analyzer/cancelFlycheck" => self.end_check(false),
+            // The real one refuses it with parameters.
+            "rust-analyzer/cancelFlycheck" if params.is_null() => self.end_check(false),
             _ => {}
+        }
+    }
+
+    /// A document with the text `before` after an edit, if it takes it.
+    fn edited(&self, before: &str, change: &Value) -> Option<String> {
+        let text = change["text"].as_str().unwrap();
+        let sync = &self.behaviour.sync;
+        match sync.as_u64().or(sync["change"].as_u64()) {
+            Some(0) => None,
+            Some(2) => {
+                let place = |position: &Value| {
+                    let line = position["line"].as_u64()? as usize;
+                    let character = position["character"].as_u64()? as usize;
+                    let start: usize = before.split_inclusive('\n').take(line).map(str::len).sum();
+                    let bytes = before[start..].char_indices().map(|(at, _)| start + at);
+                    let mut bytes = bytes.chain([before.len()]);
+                    bytes.find(|at| self.units(&before[start..*at]) == character)
+                };
+                let range = &change["range"];
+                let start = place(&range["start"])?;
+                let end = place(&range["end"])?;
+                Some([&before[..start], text, &before[end..]].concat())
+            }
+            _ => Some(text.to_owned()),
         }
     }
 
     /// The files the client says have changed.
     fn changed(&mut self, params: &Value) {
         let mut structure = false;
+        if self.behaviour.stale {
+            return;
+        }
         for change in params["changes"].as_array().unwrap() {
             let path = self.relative(&change["uri"]);
             structure |= change["type"] != 2 || path.ends_with("Cargo.toml");
@@ -386,7 +517,8 @@ impl Server {
             if change["type"] == 3 {
                 self.disk.remove(&path);
                 self.unknown.remove(&path);
-            } else if let Ok(text) = std::fs::read_to_string(self.root.join(&path)) {
+            } else if let Some(text) = read(&self.root.join(&path)) {
+                self.keep_old(&path, &text);
                 if self.disk.insert(path.clone(), text).is_none() {
                     self.unknown.insert(path);
                 }
@@ -406,7 +538,7 @@ impl Server {
                 let path = entry.path();
                 if path.is_dir() {
                     dirs.push(path);
-                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                } else if let Some(text) = read(&path) {
                     let path = slashes(path.strip_prefix(&self.root).unwrap());
                     if self.behaviour.kind == Kind::Gopls && path.contains("testdata/") {
                         self.unknown.insert(path.clone());
@@ -421,10 +553,21 @@ impl Server {
         self.answer_waiting();
     }
 
+    /// Whether a manifest names what is not there, so that no project could be loaded.
+    fn has_nothing(&self) -> bool {
+        let mut files = self.disk.iter();
+        files.any(|(path, text)| path.ends_with(".toml") && text.contains("gone"))
+    }
+
     fn say_ready(&mut self, ready: bool) {
         match (self.behaviour.kind, self.behaviour.ready.as_str()) {
             (Kind::RustAnalyzer, _) | (_, "status") => {
-                let status = json!({"health": "ok", "quiescent": ready});
+                let trouble = match self.has_nothing() {
+                    true => "gone is missing",
+                    false => &self.behaviour.trouble,
+                };
+                let health = if trouble.is_empty() { "ok" } else { "error" };
+                let status = json!({"health": health, "message": trouble, "quiescent": ready});
                 self.tell("experimental/serverStatus", &status);
             }
             (_, "progress") => self.progress("read", if ready { "end" } else { "begin" }),
@@ -454,19 +597,39 @@ impl Server {
         }
         let files: Vec<String> = self.code().map(|(path, _)| path.clone()).collect();
         for path in files.iter().filter(|_| whole) {
-            let problems = self.problems(path);
+            let mut problems = self.problems(path);
+            if self.behaviour.repeats {
+                for problem in &mut problems {
+                    problem["code"] = "E1".into();
+                }
+            }
             let params = json!({"uri": self.uri(path), "diagnostics": problems});
             self.tell("textDocument/publishDiagnostics", &params);
         }
-        for number in 0..self.folders.len() {
+        for number in 0..self.runs() {
             self.progress(&format!("flycheck/{number}"), "end");
+        }
+    }
+
+    /// How many runs of cargo a check has.
+    fn runs(&self) -> usize {
+        if self.behaviour.one_check {
+            1
+        } else {
+            self.folders.len()
         }
     }
 
     /// Tell the problems of a document, for a client that cannot ask.
     fn push(&mut self, path: &str) {
         let how = self.behaviour.diagnostics.clone();
-        if self.behaviour.kind == Kind::Plain && ["push", "late"].contains(&how.as_str()) {
+        let pushes = ["push", "late", "save", "silent"].contains(&how.as_str());
+        if self.behaviour.kind == Kind::Plain && pushes {
+            let count = self.problems(path).len();
+            let before = self.pushed.insert(path.to_owned(), count);
+            if how == "silent" && before.unwrap_or(0) == 0 && count == 0 {
+                return;
+            }
             let mut params = json!({"uri": self.uri(path), "diagnostics": []});
             if how == "late" {
                 self.tell("textDocument/publishDiagnostics", &params);
@@ -489,11 +652,16 @@ impl Server {
             } else if self.behaviour.modified > 0 && method == "textDocument/references" {
                 self.behaviour.modified -= 1;
                 self.refuse(&message, -32801, "content modified");
+            } else if self.behaviour.lacks.iter().any(|lacks| lacks == method) {
+                self.refuse(&message, -32601, &format!("Unhandled method {method}"));
             } else {
                 match self.answer(method, &message["params"]) {
                     Ok(result) => self.respond(&message, result),
                     Err(reason) => self.refuse(&message, -32603, &reason),
                 }
+            }
+            if self.behaviour.behind {
+                self.old.clear();
             }
         }
     }
@@ -511,6 +679,12 @@ impl Server {
                 }
                 if self.behaviour.kind == Kind::RustAnalyzer && !self.declared(&path) {
                     return Ok(json!([]));
+                }
+                if self.behaviour.kind == Kind::Pyright && !self.has(&path) {
+                    return Ok(Value::Null);
+                }
+                if let Some(project) = self.project(&path) {
+                    self.update(&project);
                 }
                 let at = &params["position"];
                 let line = at["line"].as_u64().unwrap() as usize;
@@ -532,6 +706,12 @@ impl Server {
                 let all = method == "textDocument/references";
                 let found = self.mentions(&word, |defines| all || defines);
                 Ok(found.iter().map(|place| self.location(place)).collect())
+            }
+            "textDocument/completion" if self.behaviour.kind == Kind::Pyright => {
+                let count = self.text(&path).unwrap_or_default().lines().count();
+                assert!(params["position"]["line"].as_u64().unwrap() > count as u64);
+                let none = json!({"isIncomplete": false, "items": []});
+                Ok(if self.has(&path) { none } else { Value::Null })
             }
             "textDocument/documentSymbol" => {
                 let text = self.text(&path).ok_or("no such file")?.to_owned();
@@ -558,6 +738,7 @@ impl Server {
                 match self.behaviour.writes.as_str() {
                     "header" => print!("Content-Length: many\r\n\r\n"),
                     "length" => print!("Content-Length: {}\r\n\r\n", (64 << 20) + 1),
+                    "list" => print!("Content-Length: 2\r\n\r\n[]"),
                     "deep" => {
                         let deep = "[".repeat(100_000) + &"]".repeat(100_000);
                         print!("Content-Length: {}\r\n\r\n{deep}", deep.len());
@@ -575,12 +756,21 @@ impl Server {
                     },
                 ))
             }
+            "textDocument/diagnostic" if self.has_nothing() => Err("file not found".to_owned()),
             "textDocument/diagnostic" => {
                 if self.behaviour.kind == Kind::Gopls {
                     self.unknown.remove(&path);
                 }
                 let items = match self.behaviour.kind {
                     Kind::Pyright if closed => Vec::new(),
+                    Kind::RustAnalyzer if self.behaviour.repeats => {
+                        let mut problems = self.problems(&path);
+                        for problem in &mut problems {
+                            problem["message"] = "the same".into();
+                            problem["code"] = "E1".into();
+                        }
+                        problems
+                    }
                     // The rest is found by the check.
                     Kind::RustAnalyzer => Vec::new(),
                     _ => self.problems(&path),
@@ -625,7 +815,12 @@ impl Server {
     }
 
     /// A command of the TypeScript server.
-    fn command(&self, name: &str, arguments: &Value, file: Option<&str>) -> Result<Value, String> {
+    fn command(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        file: Option<&str>,
+    ) -> Result<Value, String> {
         if let Some(file) = file {
             if self
                 .project(file)
@@ -645,11 +840,15 @@ impl Server {
         match name {
             "projectInfo" => {
                 let project = self.project(file.unwrap());
+                self.update(project.as_deref().unwrap());
                 let files = self
                     .code()
                     .filter(|(path, _)| self.project(path) == project);
                 let files = files.map(|(path, _)| format!("{}/{path}", slashes(&self.root)));
-                Ok(json!({"fileNames": files.collect::<Vec<_>>()}))
+                Ok(json!({
+                    "fileNames": files.collect::<Vec<_>>(),
+                    "languageServiceDisabled": self.behaviour.disabled,
+                }))
             }
             "navto" => {
                 let found = self.symbols(arguments["searchValue"].as_str().unwrap(), 1000);
@@ -672,7 +871,11 @@ impl Server {
                         "start": place(&item), "end": place(&item), "code": 1,
                     })
                 };
-                Ok(self.problems(file.unwrap()).into_iter().map(item).collect())
+                // What a file uses is in its project too, as it is now.
+                let old = std::mem::take(&mut self.old);
+                let problems = self.problems(file.unwrap());
+                self.old = old;
+                Ok(problems.into_iter().map(item).collect())
             }
             other => Err(format!("{other} is not known")),
         }
@@ -682,18 +885,39 @@ impl Server {
     // What it has read
 
     fn text(&self, path: &str) -> Option<&str> {
-        let text = self.open.get(path).or_else(|| self.disk.get(path));
-        text.map(String::as_str)
+        let text = self.old.get(path).or_else(|| self.open.get(path));
+        text.or_else(|| self.disk.get(path)).map(String::as_str)
     }
 
-    /// The directory of the nearest `tsconfig.json`, else the file is a project of its own.
+    /// Before the file `path` has the text `new`.
+    fn keep_old(&mut self, path: &str, new: &str) {
+        let behaviour = &self.behaviour;
+        if behaviour.kind == Kind::TypeScript || behaviour.behind || behaviour.stale {
+            if let Some(old) = self.text(path).filter(|old| *old != new) {
+                self.old.insert(path.to_owned(), old.to_owned());
+            }
+        }
+    }
+
+    /// Take what has changed in the project `project`.
+    fn update(&mut self, project: &str) {
+        let mut old = std::mem::take(&mut self.old);
+        old.retain(|path, _| self.project(path).as_deref() != Some(project));
+        self.old = old;
+    }
+
+    /// The directory of the nearest `tsconfig.json` that includes the file, else the file is a
+    /// project of its own. `only DIR`: the other files are not included.
     fn project(&self, path: &str) -> Option<String> {
         let mut dir = path;
         loop {
             dir = dir.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let config = [dir, "tsconfig.json"].join(if dir.is_empty() { "" } else { "/" });
-            if self.disk.contains_key(&config) {
-                return Some(dir.to_owned());
+            let slash = if dir.is_empty() { "" } else { "/" };
+            if let Some(config) = self.disk.get(&[dir, "tsconfig.json"].join(slash)) {
+                let only = config.strip_prefix("only ");
+                if only.is_none_or(|only| path.starts_with(&format!("{dir}{slash}{only}/"))) {
+                    return Some(dir.to_owned());
+                }
             }
             if dir.is_empty() {
                 return self.open.contains_key(path).then(|| path.to_owned());
@@ -708,6 +932,9 @@ impl Server {
 
     /// Whether the package of a Rust file says that the file is part of it.
     fn declared(&self, path: &str) -> bool {
+        if self.has_nothing() {
+            return false;
+        }
         let stem = Path::new(path).file_stem().unwrap().to_str().unwrap();
         stem == "lib"
             || self
@@ -751,12 +978,7 @@ impl Server {
         };
         match self.behaviour.kind {
             Kind::Plain => true,
-            // `only DIR`: the other files are not among its sources.
-            Kind::Pyright => {
-                let only = self.disk.get("pyproject.toml");
-                let only = only.and_then(|text| text.strip_prefix("only "));
-                only.is_none_or(|dir| path.starts_with(&format!("{dir}/")))
-            }
+            Kind::Pyright => self.open.contains_key(path) || self.is_source(path),
             Kind::RustAnalyzer => {
                 in_folder("Cargo.toml") && self.declared(path) && !self.unknown.contains(path)
             }
@@ -769,6 +991,14 @@ impl Server {
         }
     }
 
+    /// Whether the configuration of a Python project includes the file `path`. `only DIR`: the
+    /// others are not included.
+    fn is_source(&self, path: &str) -> bool {
+        let only = self.disk.get("pyproject.toml");
+        let only = only.and_then(|text| text.strip_prefix("only "));
+        only.is_none_or(|dir| path.starts_with(&format!("{dir}/")))
+    }
+
     fn code(&self) -> impl Iterator<Item = (&String, &str)> {
         let paths: BTreeSet<&String> = self.disk.keys().chain(self.open.keys()).collect();
         let paths = paths.into_iter().filter(|path| self.has(path));
@@ -779,7 +1009,8 @@ impl Server {
     fn mentions(&self, word: &str, wanted: impl Fn(bool) -> bool) -> Vec<Place> {
         let mut found = Vec::new();
         for (path, text) in self.code() {
-            for (number, line) in text.lines().enumerate() {
+            let lines = text.lines().enumerate();
+            for (number, line) in lines.filter(|(_, line)| !line.starts_with('#')) {
                 let mut before = "";
                 for (at, here) in words(line) {
                     if here == word && wanted(before == "def") {
@@ -800,8 +1031,14 @@ impl Server {
     /// The declared names that resemble `query`: real servers are generous too.
     fn symbols(&self, query: &str, limit: usize) -> Value {
         let mut found = Vec::new();
+        let leaves_out = |path: &str, line: &str| match self.behaviour.kind {
+            Kind::RustAnalyzer => line.starts_with(' '),
+            Kind::Pyright => !self.is_source(path),
+            _ => false,
+        };
         for (path, text) in self.code() {
-            for (number, line) in text.lines().enumerate() {
+            let lines = text.lines().enumerate();
+            for (number, line) in lines.filter(|(_, line)| !leaves_out(path, line)) {
                 let Some(name) = line.trim().strip_prefix("def ") else {
                     continue;
                 };
@@ -831,16 +1068,21 @@ impl Server {
                     ("use", name) if self.mentions(name, |defines| defines).is_empty() => {
                         Some((1, format!("{name} is not declared")))
                     }
+                    (_, "warn") if self.settings["toy"]["calm"] == true => None,
                     (_, "warn") => Some((2, "a warning".to_owned())),
                     (_, "hint") => Some((4, "a hint".to_owned())),
                     _ => None,
                 };
                 if let Some((severity, message)) = problem {
                     let place = json!({"line": number, "character": self.units(&line[..at])});
-                    found.push(json!({
+                    let mut problem = json!({
                         "severity": severity, "message": message, "source": "toy",
                         "range": {"start": place, "end": place},
-                    }));
+                    });
+                    if word == "gone" {
+                        problem["code"] = "BrokenImport".into();
+                    }
+                    found.push(problem);
                 }
                 before = word;
             }
@@ -940,6 +1182,12 @@ fn words(line: &str) -> impl Iterator<Item = (usize, &str)> {
             (start, word)
         })
         .filter(|(_, word)| !word.is_empty())
+}
+
+/// What is not UTF-8 in a file is something else to it, as to most servers.
+fn read(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn slashes(path: &Path) -> String {

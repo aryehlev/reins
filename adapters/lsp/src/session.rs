@@ -2,7 +2,7 @@
 //! how it is stopped. A task of its own does all of it, so nothing here depends on the call that
 //! was first to need the server.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -15,6 +15,7 @@ use reins_tools::{Command, ExecError, Executor, Process};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::ask::Coverage;
@@ -22,13 +23,16 @@ use crate::check::{Check, Run};
 use crate::config::{merge, Server};
 use crate::connection::{Connection, End, Failure, Opened};
 use crate::events::{Events, Stage};
-use crate::preset::Projects;
+use crate::installed::interpreter;
+use crate::preset::{Diagnostics, Projects};
 use crate::projects::unused;
 use crate::sync::{directory, Synced, MAX_PROJECTS};
 use crate::{uri, Log};
 
 /// How much of the end of a server's standard error the log gets.
 const LAST_WORDS_BYTES: usize = 8 * 1024;
+/// The most a server may take to [read what it was sent](Session::hear).
+const HEARS: Duration = Duration::from_secs(60);
 /// How long the output of a process that is gone is still read. It is all there at once; the bound
 /// is for a process outside of the server's group that holds the pipe.
 const FLUSH: Duration = Duration::from_millis(500);
@@ -38,8 +42,39 @@ pub(crate) struct Link {
     pub connection: Arc<Connection>,
     /// Whether positions count bytes, not UTF-16 units.
     pub utf8: bool,
-    /// Whether it said at once that it answers `textDocument/diagnostic`.
-    pub pulls: bool,
+    /// What it said it can do.
+    pub capabilities: Value,
+    /// How it is told of a change of an open document.
+    pub edits: Edits,
+    /// Whether it is told that a document was saved, and then whether with the text.
+    pub saves: Option<bool>,
+}
+
+/// How a server learns the new text of an open document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edits {
+    /// It gets the text.
+    Whole,
+    /// As an edit of all of the last text. Some servers fail on one that does not say where.
+    Range,
+    /// It is told of none: the document is closed and opened again.
+    Reopen,
+}
+
+/// What a server says with `textDocumentSync`: an object, or only the number of a kind of edits,
+/// which includes that it wants to know of saves.
+fn edits(says: &Value) -> (Edits, Option<bool>) {
+    let edits = match says.as_u64().or(says["change"].as_u64()) {
+        Some(1) => Edits::Whole,
+        Some(2) => Edits::Range,
+        _ => Edits::Reopen,
+    };
+    let saves = match &says["save"] {
+        _ if says.is_u64() => (edits != Edits::Reopen).then_some(false),
+        Value::Null | Value::Bool(false) => None,
+        save => Some(save["includeText"] == true),
+    };
+    (edits, saves)
 }
 
 pub(crate) struct Session {
@@ -67,6 +102,10 @@ pub(crate) struct Session {
     /// Whether it has answered a question.
     pub answered: AtomicBool,
     pub ticks: AtomicU64,
+    /// Whether it has said since it was last told to load that a dependency is missing.
+    pub missing: AtomicBool,
+    /// Where the Python of the server is.
+    pub interpreter: OnceLock<Vec<PathBuf>>,
     stop: CancelToken,
 }
 
@@ -80,7 +119,14 @@ pub(crate) struct Setup {
     pub log: Option<Log>,
 }
 
-type LastWords = Arc<Mutex<Vec<u8>>>;
+/// A process that was started.
+struct Started {
+    process: Process,
+    opened: Opened,
+    last_words: LastWords,
+    /// `initializationOptions`.
+    options: Option<Value>,
+}
 
 /// What a panic left in a lock is still right: nothing in here panics between two changes.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,8 +150,23 @@ impl Session {
             loading: Mutex::default(),
             answered: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
+            missing: AtomicBool::new(false),
+            interpreter: OnceLock::new(),
             stop: CancelToken::new(),
         }
+    }
+
+    /// Whether the server said that it answers `method`, with `member` of its capabilities or
+    /// later.
+    pub fn offers(&self, method: &str, member: &str) -> bool {
+        let offer = &self.link().capabilities[member];
+        !offer.is_null() && *offer != false || self.events.signals.borrow().answers(method)
+    }
+
+    /// Whether it pushes its diagnostics because it cannot be asked for them.
+    pub fn pushes(&self) -> bool {
+        self.server.traits.diagnostics == Diagnostics::Offered
+            && !self.offers("textDocument/diagnostic", "diagnosticProvider")
     }
 
     /// The connection; only after the session was up.
@@ -119,6 +180,40 @@ impl Session {
             Stage::Over(end) => Some(end.clone()),
             _ => None,
         }
+    }
+
+    /// Not ready before it has answered a cheap question about the file `path`, whatever the
+    /// answer: then it has read what it was sent before. A busy server says only then that it
+    /// loads again because of that, and one that takes a question while a change still waits in
+    /// its queue answers it about the old text. It is asked `first` before, if that is given.
+    pub fn hear(self: &Arc<Self>, path: &str, first: Option<&'static str>) {
+        self.events
+            .signals
+            .send_modify(|signals| signals.unheard += 1);
+        let start = json!({"line": 0, "character": 0});
+        let params = json!({"textDocument": {"uri": self.uri(path)}, "position": start});
+        let session = self.clone();
+        tokio::spawn(async move {
+            let connection = &session.link().connection;
+            let answers = async {
+                if let Some(first) = first {
+                    let _ = connection.request(first, Value::Null).await;
+                }
+                // Nobody else asks that: a server may keep its answer for the same question about
+                // the same text.
+                connection.request("textDocument/hover", params).await
+            };
+            let _ = tokio::time::timeout(HEARS, answers).await;
+            session.events.signals.send_modify(|signals| {
+                signals.unheard -= 1;
+                if !session.server.traits.unknown() {
+                    signals.settle();
+                } else if !session.answered.load(Ordering::Relaxed) {
+                    // It may have begun to read the project because it was given a file.
+                    signals.heard = Instant::now();
+                }
+            });
+        });
     }
 
     /// Whether a new question can use it.
@@ -164,7 +259,12 @@ impl Session {
             started = self.start(&setup, &temporary) => started,
             () = self.stop.cancelled() => Err(End::Stopped),
         };
-        let (mut process, opened, last_words) = match started {
+        let Started {
+            mut process,
+            opened,
+            last_words,
+            options,
+        } = match started {
             Ok(started) => started,
             Err(end) => return end,
         };
@@ -174,13 +274,13 @@ impl Session {
             mut writer,
         } = opened;
         let life = async {
-            let up = tokio::time::timeout(setup.init, self.initialize(&setup, &connection));
+            let up = tokio::time::timeout(setup.init, self.initialize(options, &connection));
             match up.await {
                 Ok(Ok(())) => std::future::pending().await,
                 Ok(Err(end)) => end,
                 Err(_) => {
                     let limit = setup.init.as_millis();
-                    End::Start(format!("it did not answer initialize within {limit} ms"))
+                    End::Mute(format!("it did not answer initialize within {limit} ms"))
                 }
             }
         };
@@ -197,7 +297,7 @@ impl Session {
         };
         let up = self.link.get().is_some();
         let end = match end {
-            End::Exited if !up => End::Start("it exited before it answered initialize".to_owned()),
+            End::Exited if !up => End::Mute("it exited before it answered initialize".to_owned()),
             end => end,
         };
         connection.end(&end);
@@ -214,24 +314,21 @@ impl Session {
         process.stop(setup.stop).await;
         reader.abort();
         if let (Some(log), false) = (&setup.log, end == End::Stopped) {
-            let words = lock(&last_words);
-            let words = String::from_utf8_lossy(&words).into_owned();
-            let error = end.clone().into_error(&self.server.name).message;
-            log(&format!("{error}. The end of its standard error:\n{words}"));
+            let words = last_words.get().await;
+            let what = end.what(&self.server.name);
+            log(&format!("{what}. The end of its standard error:\n{words}"));
         }
         drop(temporary);
         end
     }
 
-    async fn start(
-        &self,
-        setup: &Setup,
-        temporary: &Temporary,
-    ) -> Result<(Process, Opened, LastWords), End> {
+    async fn start(&self, setup: &Setup, temporary: &Temporary) -> Result<Started, End> {
         let failed = |error: ErrorObject| End::Start(error.message);
         let directory = directory(&*setup.workspace).map_err(failed)?;
         let looked = SystemTime::now();
         *lock(&self.loading) = Some(looked);
+        self.interpreter
+            .get_or_init(|| interpreter(&self.server, &self.root, &setup.executor));
         let (revision, files) = directory.manifest().await.map_err(failed)?;
         let synced = self.first(directory, revision, files);
         let synced = synced.await.map_err(failed)?;
@@ -252,30 +349,58 @@ impl Session {
             let path = temporary.0.to_string_lossy();
             command.env.insert(name.to_owned(), path.into_owned());
         }
-        let started = setup.executor.start(command).await;
-        let mut process = started.map_err(|error| match error {
+        if self.server.traits.projects == Projects::Cargo {
+            // Where cargo writes the lock file of a project that has none; not into the project.
+            // For one that has a lock file the server sets the variable to a copy of that.
+            let path = temporary.0.join("Cargo.lock");
+            let name = "CARGO_RESOLVER_LOCKFILE_PATH".to_owned();
+            let path = || path.to_string_lossy().into_owned();
+            command.env.entry(name).or_insert_with(path);
+        }
+        let failed = |error: ExecError| match error {
             ExecError::NotFound(program) => End::Missing(program),
             other => End::Start(other.to_string()),
-        })?;
-        let streams = (process.take_stdout(), process.take_stdin());
-        let (Some(output), Some(input)) = streams else {
+        };
+        let mut options = self.server.options.clone();
+        if self.server.traits.projects == Projects::TypeScript {
+            let options = options.get_or_insert(Value::Null);
+            if options["tsserver"]["path"].is_null() {
+                let library = typescript_beside(&command, &setup.executor).map_err(failed)?;
+                merge(options, &json!({"tsserver": {"path": library}}));
+            }
+        }
+        let mut process = setup.executor.start(command).await.map_err(failed)?;
+        let streams = (
+            process.take_stdout(),
+            process.take_stdin(),
+            process.take_stderr(),
+        );
+        let (Some(output), Some(input), Some(errors)) = streams else {
             return Err(End::Start("it has no standard streams".to_owned()));
         };
-        let last_words = LastWords::default();
-        if let Some(errors) = process.take_stderr() {
-            tokio::spawn(keep_end(errors, last_words.clone()));
+        Ok(Started {
+            opened: Connection::open(output, input, self.events.clone()),
+            process,
+            last_words: LastWords::of(errors),
+            options,
+        })
+    }
+
+    /// The projects the server is told of when it is started, and how many more there are.
+    pub fn told_of<'a>(&self, synced: &'a Synced) -> (&'a [String], usize) {
+        match self.server.traits.projects {
+            Projects::Cargo | Projects::Go => {
+                let count = synced.projects.len().min(MAX_PROJECTS);
+                (&synced.projects[..count], synced.projects.len() - count)
+            }
+            // It finds them by itself, or by the files that are opened.
+            Projects::Root | Projects::Python | Projects::TypeScript => (&[], 0),
         }
-        let opened = Connection::open(output, input, self.events.clone());
-        Ok((process, opened, last_words))
     }
 
     /// `workspaceFolders`: each project, or the workspace directory when there is none.
     fn folders(&self, synced: &Synced) -> Value {
-        let mut dirs: Vec<&str> = match self.server.traits.projects {
-            Projects::Cargo | Projects::Go => synced.projects.iter().map(String::as_str).collect(),
-            Projects::Root | Projects::TypeScript => Vec::new(),
-        };
-        dirs.truncate(MAX_PROJECTS);
+        let mut dirs: Vec<&str> = self.told_of(synced).0.iter().map(String::as_str).collect();
         if dirs.is_empty() {
             dirs.push("");
         }
@@ -292,16 +417,12 @@ impl Session {
         uri::from_path(&format!("{root}/{path}"), cfg!(windows))
     }
 
-    async fn initialize(&self, setup: &Setup, connection: &Arc<Connection>) -> Result<(), End> {
-        let mut options = self.server.options.clone();
-        if self.server.traits.projects == Projects::TypeScript {
-            if let Some(library) = typescript_beside(&self.server.command, &setup.executor) {
-                // Else the server runs the TypeScript it finds in the workspace.
-                let mut path = json!({"tsserver": {"path": library}});
-                merge(&mut path, &options.unwrap_or(json!({})));
-                options = Some(path);
-            }
-        }
+    async fn initialize(
+        &self,
+        options: Option<Value>,
+        connection: &Arc<Connection>,
+    ) -> Result<(), End> {
+        let unknown = self.server.traits.unknown();
         let params = json!({
             "processId": std::process::id(),
             "clientInfo": {"name": "reins", "version": env!("CARGO_PKG_VERSION")},
@@ -322,7 +443,7 @@ impl Session {
                     "diagnostics": {"refreshSupport": true},
                 },
                 "textDocument": {
-                    "synchronization": {},
+                    "synchronization": {"didSave": unknown},
                     "definition": {"linkSupport": true},
                     "references": {},
                     "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
@@ -333,21 +454,33 @@ impl Session {
             },
         });
         let answer = connection.request("initialize", params).await;
-        let answer = answer.map_err(|failure| match failure {
+        let mut answer = answer.map_err(|failure| match failure {
             Failure::Refused { message, .. } => {
-                End::Start(format!("it refused initialize: {message}"))
+                End::Mute(format!("it refused initialize: {message}"))
             }
             Failure::Over(end) => end,
         })?;
-        let capabilities = &answer["capabilities"];
-        let pulls = &capabilities["diagnosticProvider"];
+        let capabilities = answer["capabilities"].take();
+        let (edits, saves) = match unknown {
+            true => edits(&capabilities["textDocumentSync"]),
+            false => (Edits::Whole, None),
+        };
         let link = Link {
             connection: connection.clone(),
             utf8: capabilities["positionEncoding"] == "utf-8",
-            pulls: !pulls.is_null() && *pulls != false,
+            capabilities,
+            edits,
+            saves,
         };
         self.link.get_or_init(|| link);
         connection.notify("initialized", json!({})).await;
+        if unknown && !self.server.settings.is_null() {
+            // Some servers do not ask for their settings, but wait for them. rust-analyzer would
+            // take them in place of its `initializationOptions`.
+            let params = json!({"settings": self.server.settings});
+            let method = "workspace/didChangeConfiguration";
+            connection.notify(method, params).await;
+        }
         self.events.signals.send_modify(|signals| {
             signals.stage = Stage::Up;
             signals.heard = Instant::now();
@@ -356,35 +489,57 @@ impl Session {
     }
 }
 
-/// Read `errors` to its end and keep the last of it.
-async fn keep_end<R: AsyncRead + Unpin>(mut errors: R, kept: LastWords) {
-    let mut buffer = vec![0; LAST_WORDS_BYTES];
-    while let Ok(read @ 1..) = errors.read(&mut buffer).await {
-        let mut kept = lock(&kept);
-        kept.extend_from_slice(&buffer[..read]);
-        let excess = kept.len().saturating_sub(LAST_WORDS_BYTES);
-        kept.drain(..excess);
+/// The end of what a server writes to its standard error, which is read all the time.
+struct LastWords {
+    kept: Arc<Mutex<Vec<u8>>>,
+    reading: JoinHandle<()>,
+}
+
+impl LastWords {
+    fn of<R: AsyncRead + Send + Unpin + 'static>(mut errors: R) -> Self {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let last = kept.clone();
+        let reading = tokio::spawn(async move {
+            let mut buffer = vec![0; LAST_WORDS_BYTES];
+            while let Ok(read @ 1..) = errors.read(&mut buffer).await {
+                let mut last = lock(&last);
+                last.extend_from_slice(&buffer[..read]);
+                let excess = last.len().saturating_sub(LAST_WORDS_BYTES);
+                last.drain(..excess);
+            }
+        });
+        Self { kept, reading }
+    }
+
+    /// For a server that has ended: what it wrote last may still be in the pipe, and something it
+    /// started may keep that open.
+    async fn get(mut self) -> String {
+        let _ = tokio::time::timeout(FLUSH, &mut self.reading).await;
+        self.reading.abort();
+        String::from_utf8_lossy(&lock(&self.kept)).into_owned()
     }
 }
 
 /// The directory `typescript/lib` that npm installed beside the server: next to its package, or
-/// below the directory of its start script, which is where npm has it on Windows.
-fn typescript_beside(command: &[String], executor: &Executor) -> Option<PathBuf> {
-    let parent = &executor.config().parent_env;
-    let path = match parent {
-        Some(variables) => variables.get("PATH").map(std::ffi::OsString::from),
-        None => std::env::var_os("PATH"),
-    };
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path.unwrap_or_default()).collect();
-    let named = command.iter().filter(|item| !item.starts_with('-'));
-    let files = named.flat_map(|item| dirs.iter().map(move |dir| dir.join(item)));
-    files.filter(|file| file.is_file()).find_map(|file| {
-        let real = std::fs::canonicalize(&file).ok()?;
-        let packages = |dir: &Path| dir.join("node_modules/typescript/lib");
-        let beside = real.ancestors().chain(file.parent());
-        let mut libraries = beside.map(packages);
-        libraries.find(|library| library.join("tsserver.js").is_file())
-    })
+/// below the directory of its start script, which is where npm has it on Windows. Without one the
+/// server is not started: it would run the TypeScript it finds in the workspace.
+fn typescript_beside(command: &Command, executor: &Executor) -> Result<PathBuf, ExecError> {
+    let program = executor.find_program(command)?;
+    // `node cli.mjs`: the server is the script.
+    let scripts = command.argv[1..].iter().map(|item| command.cwd.join(item));
+    let files = scripts.filter(|file| file.is_file()).chain([program]);
+    let mut libraries = files.flat_map(|file| {
+        // Only for a link: on Windows the result has a form that not every program reads.
+        let target = file.is_symlink().then(|| std::fs::canonicalize(&file).ok());
+        let target = target.flatten().unwrap_or_else(|| file.clone());
+        let dirs = target.ancestors().chain(file.parent());
+        let libraries = dirs.map(|dir| dir.join("node_modules/typescript/lib"));
+        libraries.collect::<Vec<_>>()
+    });
+    let what = "typescript (with lib/tsserver.js, beside typescript-language-server)";
+    libraries
+        .find(|library| library.join("tsserver.js").is_file())
+        .ok_or_else(|| ExecError::NotFound(what.to_owned()))
 }
 
 /// A directory only this user can enter, for the temporary files of one server. Servers leave
@@ -421,5 +576,52 @@ impl Temporary {
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_words_are_waited_for() {
+        let (mut server, errors) = tokio::io::duplex(LAST_WORDS_BYTES);
+        let words = LastWords::of(errors);
+        // Nothing has read this when the server is gone.
+        server.write_all(b"a secret").await.unwrap();
+        drop(server);
+        assert_eq!(words.get().await, "a secret");
+
+        // A process that is left holds the pipe.
+        let (mut server, errors) = tokio::io::duplex(LAST_WORDS_BYTES);
+        let words = LastWords::of(errors);
+        server.write_all(b"a secret").await.unwrap();
+        assert_eq!(words.get().await, "a secret");
+        tokio::task::yield_now().await;
+        assert!(server.write_all(b"more").await.is_err(), "nothing reads on");
+    }
+
+    #[test]
+    fn a_server_says_how_it_takes_edits_and_saves() {
+        let object = |change: u64, save: Value| json!({"change": change, "save": save});
+        for (says, takes) in [
+            (json!(0), (Edits::Reopen, None)),
+            (json!(1), (Edits::Whole, Some(false))),
+            (json!(2), (Edits::Range, Some(false))),
+            (Value::Null, (Edits::Reopen, None)),
+            (json!({"openClose": true}), (Edits::Reopen, None)),
+            (object(1, Value::Null), (Edits::Whole, None)),
+            (object(2, json!(false)), (Edits::Range, None)),
+            (object(2, json!(true)), (Edits::Range, Some(false))),
+            (object(2, json!({})), (Edits::Range, Some(false))),
+            (
+                object(0, json!({"includeText": true})),
+                (Edits::Reopen, Some(true)),
+            ),
+        ] {
+            assert_eq!(edits(&says), takes, "{says}");
+        }
     }
 }

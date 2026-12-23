@@ -15,6 +15,7 @@ mod config;
 mod connection;
 mod events;
 mod frame;
+mod installed;
 mod pool;
 mod preset;
 mod projects;

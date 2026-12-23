@@ -16,18 +16,23 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::answer::{File, Spot};
+use crate::config::extension;
 use crate::connection::{End, Failure};
 use crate::pool::Lease;
-use crate::preset::{Projects, Ready};
-use crate::projects::nearest;
+use crate::preset::{Projects, Traits};
+use crate::projects::{nearest, parent, representatives};
 use crate::session::{lock, Session};
-use crate::sync::{text_at, Held, MAX_PROJECTS};
+use crate::sync::{bytes_at, text_at, Held, UNREADABLE};
 use crate::uri;
 
-/// How many files outside of every project are opened so that their code is found.
+/// How many files are opened because no project that is loaded has them.
 const MAX_LOOSE: usize = 20;
-/// What a note ends with.
-const INSTEAD: &str = "use workspace.search for a full answer";
+/// What a note ends with. The tools put something else there where a search by text is no help.
+pub(crate) const INSTEAD: &str = "use workspace.search for a full answer";
+/// The end of the note about a server that may only need more time.
+pub(crate) const AGAIN: &str = "ask again in a moment, or use workspace.search";
+/// The end of a note without an answer from a server that needs more time.
+pub(crate) const LATER: &str = "use workspace.search now, or ask again later";
 
 /// Why a question has no full answer.
 #[derive(Debug)]
@@ -55,12 +60,25 @@ pub(crate) struct Turn {
 /// What a TypeScript server has of the workspace.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Coverage {
-    /// Of which [`structure`](crate::sync::Synced::structure).
-    structure: u64,
+    /// Of which [`changes`](crate::sync::Synced::changes).
+    changes: u64,
     /// Files in no project it has loaded.
-    loose: Vec<String>,
+    loose: BTreeSet<String>,
+    /// Files that must be open: it has them, or their projects, only as long as they are.
+    open: BTreeSet<String>,
     /// Projects it does not analyse because they are too large.
     disabled: Option<String>,
+}
+
+/// The capability a server without a preset has when it answers `method`, and what that is for.
+fn ability(method: &str) -> Option<(&'static str, &'static str)> {
+    Some(match method {
+        "textDocument/definition" => ("definitionProvider", "find definitions"),
+        "textDocument/references" => ("referencesProvider", "find references"),
+        "textDocument/documentSymbol" => ("documentSymbolProvider", "list the symbols of a file"),
+        "workspace/symbol" => ("workspaceSymbolProvider", "find symbols by name"),
+        _ => return None,
+    })
 }
 
 impl Turn {
@@ -72,6 +90,11 @@ impl Turn {
     pub async fn ask(&self, method: &str, params: Value) -> Result<Value, Stop> {
         let session = self.session();
         let name = &session.server.name;
+        let ability = ability(method).filter(|_| session.server.traits.unknown());
+        let unable = |what: &str| Stop::Note(format!("{name} cannot {what}; use workspace.search"));
+        if let Some((_, what)) = ability.filter(|(member, _)| !session.offers(method, member)) {
+            return Err(unable(what));
+        }
         let mut pause = Duration::from_millis(20);
         loop {
             let request = session.link().connection.request(method, params.clone());
@@ -89,7 +112,10 @@ impl Turn {
                     pause = (pause * 2).min(Duration::from_millis(500));
                     session.ready(self.until).await?;
                 }
-                Ok(Err(Failure::Refused { message, .. })) => {
+                Ok(Err(Failure::Refused { code, message })) => {
+                    if let (-32601, Some((_, what))) = (code, ability) {
+                        return Err(unable(what));
+                    }
                     let mut message = format!("{name} answered: {message}");
                     if let Some(trouble) = session.trouble() {
                         message = format!("{message}. It reports a problem ({trouble})");
@@ -99,8 +125,7 @@ impl Turn {
                 Ok(Err(Failure::Over(end))) => return Err(end.into_error(name).into()),
                 Err(_) => {
                     let what = "did not answer in time";
-                    let note = format!("{name} {what}; use workspace.search, or ask again later");
-                    return Err(Stop::Note(note));
+                    return Err(Stop::Note(format!("{name} {what}; {LATER}")));
                 }
             }
         }
@@ -151,10 +176,9 @@ impl Turn {
                 Err(refused("is a symbolic link; ask about the file it leads to").into())
             }
             Some(_) => self.text(path).await?.ok_or_else(|| {
+                let name = &self.session().server.name;
                 Stop::Note(format!(
-                    "{path} is larger than 2 MiB or not UTF-8 text, so {} is not asked about it; \
-                     use workspace.search",
-                    self.session().server.name
+                    "{path} {UNREADABLE}, so {name} is not asked about it; use workspace.search"
                 ))
             }),
         }
@@ -165,13 +189,36 @@ impl Turn {
     pub async fn covers(&self, path: &str) -> Result<bool, Stop> {
         let uri = self.session().uri(path);
         let some = |list: &Value| list.as_array().is_some_and(|list| !list.is_empty());
+        let is_open = self.synced.is_open(path);
         match self.session().server.traits.projects {
-            Projects::Root | Projects::TypeScript => Ok(true),
+            Projects::Root => Ok(true),
+            // Past the end of a file there is nothing to complete: a list without items, but null
+            // for one that is not open and that it does not read.
+            Projects::Python if is_open => Ok(true),
+            Projects::Python => {
+                let end = json!({"line": i32::MAX, "character": 0});
+                let params = json!({"textDocument": {"uri": uri}, "position": end});
+                match self.ask("textDocument/completion", params).await {
+                    Err(Stop::Failed(_)) if self.session().end().is_none() => Ok(true),
+                    list => Ok(!list?.is_null()),
+                }
+            }
+            Projects::TypeScript => {
+                Ok(is_open || !lock(&self.session().coverage).loose.contains(path))
+            }
             Projects::Cargo => {
                 let start = json!({"line": 0, "character": 0});
                 let params = json!({"textDocument": {"uri": uri}, "position": start});
                 let modules = self.try_to("experimental/parentModule", params).await?;
-                Ok(some(&modules))
+                if some(&modules) {
+                    return Ok(true);
+                }
+                // It is silent about a package that is only used by its path.
+                let params = json!({"textDocument": {"uri": uri}});
+                let status = self.try_to("rust-analyzer/analyzerStatus", params).await?;
+                Ok(status
+                    .as_str()
+                    .is_some_and(|text| text.contains("\nCrate: ")))
             }
             Projects::Go => {
                 // A file beside a package it is no part of is refused by the first. One that is
@@ -188,7 +235,7 @@ impl Turn {
     }
 
     /// Ask what the server may refuse: null when it does.
-    async fn try_to(&self, method: &'static str, params: Value) -> Result<Value, Stop> {
+    pub async fn try_to(&self, method: &'static str, params: Value) -> Result<Value, Stop> {
         match self.ask(method, params).await {
             Err(Stop::Failed(_)) if self.session().end().is_none() => Ok(Value::Null),
             answer => answer,
@@ -197,35 +244,76 @@ impl Turn {
 
     /// The note for `what` the server [does not cover](Self::covers).
     pub fn left_out(&self, what: &str) -> String {
-        let name = &self.session().server.name;
-        let why = "nothing in the build includes it, or it is for another system, tag or feature";
-        format!("{name} left out {what}: {why}; {INSTEAD}")
+        let session = self.session();
+        let why = match session.server.traits.projects {
+            Projects::Cargo | Projects::Go => {
+                "nothing in the build includes it, or it is for another system, tag or feature"
+            }
+            Projects::TypeScript => "no project it has loaded includes it",
+            Projects::Root | Projects::Python => "its configuration does not include it",
+        };
+        let trouble = session.trouble();
+        let trouble = trouble.map(|trouble| format!("it reports a problem ({trouble})"));
+        let why = trouble.as_deref().unwrap_or(why);
+        format!("{} left out {what}: {why}; {INSTEAD}", session.server.name)
     }
 
-    /// Why an answer about every file whose text is `wanted` misses some, if so. It comes before
-    /// the question: a Go server finds some packages only when it is asked about a file of them.
-    pub async fn missed(
+    /// The files whose text is `wanted`, one that is too large to read among them: those the
+    /// server handles, then those that may hold code in its language although it does not read
+    /// them.
+    pub async fn having(
         &self,
         wanted: impl Fn(&str) -> bool + Send + Sync,
-    ) -> Result<Option<String>, Stop> {
-        let server = &self.session().server;
-        if let Projects::Root | Projects::TypeScript = server.traits.projects {
-            return Ok(None);
+    ) -> Result<Vec<&String>, Stop> {
+        let (session, files) = (self.session(), &self.synced.files);
+        let Traits { unread, mixed, .. } = session.server.traits;
+        let others = files.iter().filter(|(path, (kind, _))| {
+            let holds = |name| unread.contains(&name) || mixed.contains(&name);
+            *kind != Kind::Link && !session.handles(path) && extension(path).is_some_and(holds)
+        });
+        let mut having = Vec::new();
+        for path in session.sources(files).chain(others.map(|(path, _)| path)) {
+            let (_, digest) = &files[path];
+            let bytes = bytes_at(&*self.workspace, &self.revision(), path, digest).await?;
+            let has = |bytes: Vec<u8>| match String::from_utf8(bytes) {
+                Ok(text) => wanted(&text),
+                // As Latin-1, in which every byte is a character.
+                Err(error) => {
+                    let bytes = error.into_bytes();
+                    wanted(&bytes.into_iter().map(char::from).collect::<String>())
+                }
+            };
+            if bytes.is_none_or(has) {
+                having.push(path);
+            }
         }
+        Ok(having)
+    }
+
+    /// Those of `files` that the server handles but leaves out. It is asked before the question: a
+    /// Go server finds some packages only when it is asked about a file of them.
+    pub async fn missed<'f>(&self, files: &[&'f String]) -> Result<Vec<&'f String>, Stop> {
         let mut missed = Vec::new();
-        for (path, (kind, _)) in &self.synced.files {
-            if *kind != Kind::Link
-                && server.language(path).is_some()
-                && self.text(path).await?.is_none_or(|text| wanted(&text))
-                && !self.covers(path).await?
-            {
+        for path in files.iter().copied() {
+            if self.session().handles(path) && !self.covers(path).await? {
                 missed.push(path);
             }
         }
-        Ok(missed.first().map(|first| match missed.len() {
+        Ok(missed)
+    }
+
+    /// The note for the files that are [missed](Self::missed), if there are some.
+    pub fn without(&self, missed: &[&String]) -> Option<String> {
+        missed.first().map(|first| match missed.len() {
             1 => self.left_out(first),
             count => self.left_out(&format!("{count} files, such as {first}")),
-        }))
+        })
+    }
+
+    /// The note for every file the server handles but leaves out.
+    pub async fn missed_of_all(&self) -> Result<Option<String>, Stop> {
+        let all: Vec<&String> = self.session().sources(&self.synced.files).collect();
+        Ok(self.without(&self.missed(&all).await?))
     }
 
     /// The revision the answer is about.
@@ -259,6 +347,12 @@ impl Turn {
         }
     }
 
+    /// Whether a server names a file of the workspace that is no longer there.
+    fn is_gone(&self, file: &File) -> bool {
+        let inside = |path: &String| uri::relative(&self.session().root, path, cfg!(windows));
+        matches!(file, File::Outside(path) if inside(path).is_some() && !Path::new(path).exists())
+    }
+
     /// The locations of an answer: `Location`, `Location[]`, `LocationLink[]` or null.
     pub fn locations(&self, answer: &Value) -> Vec<Spot> {
         let items = match answer {
@@ -271,7 +365,8 @@ impl Turn {
                 Some(uri) => (uri, &item["targetSelectionRange"]),
                 None => (item["uri"].as_str()?, &item["range"]),
             };
-            Some(Spot::new(self.file(uri), &range["start"]))
+            let file = self.file(uri);
+            (!self.is_gone(&file)).then(|| Spot::new(file, &range["start"]))
         };
         items.iter().filter_map(spot).collect()
     }
@@ -282,9 +377,9 @@ impl Turn {
         let session = self.session();
         let (server, synced) = (&session.server, &self.synced);
         let name = &server.name;
-        if server.traits.ready == Ready::Quiet {
+        if server.traits.unknown() {
             let what = "gives no sign that it has read the whole project";
-            return Some(format!("{name} {what}; {INSTEAD}"));
+            return Some(format!("{name} {what}; {AGAIN}"));
         }
         if let Some(trouble) = session.trouble() {
             return Some(format!("{name} reports a problem ({trouble}); {INSTEAD}"));
@@ -292,38 +387,26 @@ impl Turn {
         if !wide {
             return None;
         }
-        let coverage = lock(&session.coverage).clone();
-        if let Some(project) = coverage.disabled {
+        if let Some(project) = &lock(&session.coverage).disabled {
             let what = "is too large for the server to analyse";
             return Some(format!("the project {project} {what}; {INSTEAD}"));
         }
-        let loose = match server.traits.projects {
-            // They are open.
-            Projects::TypeScript if coverage.loose.len() <= MAX_LOOSE => &Vec::new(),
-            Projects::TypeScript => &coverage.loose,
+        // A TypeScript server is asked about each file that matters.
+        let strays = match server.traits.projects {
+            Projects::TypeScript => &[][..],
             _ => &synced.strays,
         };
-        if let Some(first) = loose.first() {
-            let count = loose.len();
+        if let Some(first) = strays.first() {
+            let count = strays.len();
             let what = "of its files that are in no project it has loaded";
             return Some(format!(
                 "{name} left out {count} {what}, such as {first}; {INSTEAD}"
             ));
         }
-        let found = session.events.signals.borrow().found;
-        if let Some(found) = found.filter(|found| *found < synced.at_start) {
-            let all = synced.at_start;
-            let what = "its configuration leaves the others out";
-            return Some(format!(
-                "{name} reads {found} of {all} files, {what}; {INSTEAD}"
-            ));
-        }
-        (synced.projects.len() > MAX_PROJECTS).then(|| {
-            let what = format!("was told of {MAX_PROJECTS} projects only");
-            format!(
-                "{name} {what}, and there are {}; {INSTEAD}",
-                synced.projects.len()
-            )
+        let (told, more) = session.told_of(synced);
+        (more > 0).then(|| {
+            let (told, all) = (told.len(), told.len() + more);
+            format!("{name} was told of {told} projects only, and there are {all}; {INSTEAD}")
         })
     }
 
@@ -340,47 +423,79 @@ impl Turn {
         Some(format!("{name} {what} {dir}; {INSTEAD}"))
     }
 
-    /// The files a TypeScript server must have open so that nothing is left out: those that are in
-    /// none of the projects it has loaded, if they are few.
+    /// The files a TypeScript server must have open so that nothing is left out, with a few of
+    /// those that are in none of the projects it has loaded. When one of these is open now, the
+    /// next call may name more. A server without a preset may read nothing before it has any file
+    /// open.
     pub async fn loose(&self) -> Result<Vec<String>, Stop> {
         let session = self.session();
+        if session.server.traits.unknown() && !self.synced.has_open() {
+            let first = session.sources(&self.synced.files).next();
+            return Ok(first.cloned().into_iter().collect());
+        }
         if session.server.traits.projects != Projects::TypeScript {
             return Ok(Vec::new());
         }
-        let structure = self.synced.structure + 1;
+        let changes = self.synced.changes + 1;
         let mut coverage = lock(&session.coverage).clone();
-        if coverage.structure != structure {
+        let opened = |path: &String| self.synced.is_open(path);
+        if coverage.changes != changes || coverage.loose.iter().any(opened) {
             coverage = self.coverage().await?;
-            coverage.structure = structure;
+            coverage.changes = changes;
             *lock(&session.coverage) = coverage.clone();
         }
-        let few = coverage.loose.len() <= MAX_LOOSE;
-        Ok(if few { coverage.loose } else { Vec::new() })
+        Ok(coverage.open.into_iter().collect())
     }
 
+    /// Ask about the open file of each project and about every other one that is in none of these.
+    /// That also makes the server take what has changed in them: it does so by itself only later,
+    /// and until then its answers about the whole workspace are old.
     async fn coverage(&self) -> Result<Coverage, Stop> {
-        let mut coverage = Coverage::default();
-        let mut covered = BTreeSet::new();
-        let none = BTreeMap::new();
-        for (dir, path) in self.synced.anchors.as_ref().unwrap_or(&none) {
+        let synced = &self.synced;
+        let mut coverage = Coverage {
+            loose: self.session().sources(&synced.files).cloned().collect(),
+            ..Coverage::default()
+        };
+        let anchors = synced.anchors.iter().flat_map(BTreeMap::values);
+        let anchors: BTreeSet<&String> = anchors.collect();
+        let others = synced.files.keys().filter(|path| !anchors.contains(path));
+        for path in anchors.iter().copied().chain(others) {
+            let anchor = anchors.contains(path);
+            if !synced.is_open(path) || !(anchor || coverage.loose.contains(path)) {
+                continue;
+            }
             let arguments = json!({"file": self.absolute(path), "needFileNameList": true});
             let info = self.tsserver("projectInfo", arguments).await?;
             if info["languageServiceDisabled"] == true {
-                let dir = if dir.is_empty() { "." } else { dir };
+                let dir = nearest(&synced.projects, path).filter(|dir| !dir.is_empty());
+                let dir = dir.map_or(".", String::as_str);
                 coverage.disabled.get_or_insert(dir.to_owned());
             }
             for file in info["fileNames"].as_array().into_iter().flatten() {
                 if let Some(File::Inside(path)) = file.as_str().map(|path| self.file_at(path)) {
-                    covered.insert(path);
+                    coverage.loose.remove(&path);
                 }
             }
+            if !anchor {
+                coverage.open.insert(path.clone());
+            }
         }
-        let handled = |path: &&String| self.session().server.language(path).is_some();
-        let files = self.synced.files.keys().filter(handled);
-        coverage.loose = files
-            .filter(|path| !covered.contains(*path))
-            .cloned()
-            .collect();
+        let room = MAX_LOOSE.saturating_sub(coverage.open.len());
+        let more: Vec<String> = if coverage.loose.len() <= room {
+            coverage.loose.iter().cloned().collect()
+        } else {
+            // The file that was opened for a project may be one that the project leaves out. Then
+            // one of its own loads it, and most of these are in it.
+            let tried: BTreeSet<&str> = coverage.open.iter().map(|path| parent(path)).collect();
+            let dirs: BTreeSet<&str> = coverage.loose.iter().map(|path| parent(path)).collect();
+            let dirs = dirs.difference(&tried).map(|dir| (*dir).to_owned());
+            let dirs: Vec<String> = dirs.collect();
+            let one = representatives(coverage.loose.iter(), &dirs, &BTreeMap::new());
+            let mut one: Vec<String> = one.into_values().collect();
+            one.sort_by_key(|path| path.matches('/').count());
+            one.into_iter().take(room).collect()
+        };
+        coverage.open.extend(more);
         Ok(coverage)
     }
 }
@@ -397,15 +512,14 @@ impl Session {
             Ok(true) => Ok(()),
             Ok(false) => {
                 let what = "is still loading the project";
-                let note = format!("{name} {what}; use workspace.search now, or ask again later");
-                Err(Stop::Note(note))
+                Err(Stop::Note(format!("{name} {what}; {LATER}")))
             }
             Err(end) => Err(end.into_error(name).into()),
         }
     }
 
     /// What the server says is wrong with it.
-    fn trouble(&self) -> Option<String> {
+    pub fn trouble(&self) -> Option<String> {
         let signals = self.events.signals.borrow();
         signals.status.as_ref()?.trouble.clone()
     }

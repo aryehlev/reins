@@ -96,7 +96,8 @@ pub const SETUP_FAILED: i32 = 125;
 /// Call it on a running launcher before killing its process group: the descendants that left
 /// the group (`setsid`) and whose parent ended were reparented to the launcher, a child
 /// subreaper, so they are still its descendants; once the launcher itself is killed they are
-/// reparented above it and out of reach. Each process is opened as a pidfd and checked again
+/// reparented above it and out of reach. Called on another program that runs, it does not find
+/// those whose parent has already ended. Each process is opened as a pidfd and checked again
 /// before it is signalled, so a reused process ID is never hit. It reads `/proc` and sleeps
 /// between passes: call it off the async threads.
 pub fn end_descendants(pid: u32) {
@@ -111,17 +112,23 @@ pub fn end_descendants(pid: u32) {
     let _ = pid;
 }
 
-/// `SIGTERM` to the process group of the launcher `pid`, but not to the launcher itself, which has
-/// no handler for it and would end before the program does. It reads `/proc`: call it off the async
-/// threads.
-#[cfg(target_os = "linux")]
-pub(crate) fn terminate_program(pid: u32) {
+/// `SIGTERM` to what the launcher `pid` started: to its process group, but on Linux not to the
+/// launcher itself, which has no handler for it and would end before the program does. Elsewhere it
+/// gets the signal and ends at once; on Windows there is no such signal, and nothing happens. It
+/// reads `/proc`: call it off the async threads.
+pub fn terminate_program(pid: u32) {
+    #[cfg(unix)]
     if let Some(group) = i32::try_from(pid)
         .ok()
         .and_then(rustix::process::Pid::from_raw)
     {
+        #[cfg(target_os = "linux")]
         unix::signal_members(group, rustix::process::Signal::TERM);
+        #[cfg(not(target_os = "linux"))]
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
     }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// The options of `unshare(1)` the sandbox uses: new user, network, mount and PID namespaces;
@@ -930,8 +937,8 @@ mod unix {
             .and_then(|stat| parse_stat(&stat))
     }
 
-    /// How many passes [`end_descendants`] makes at most; each kills every descendant it finds,
-    /// so a pass is only needed again for what was started while the previous one ran.
+    /// How many passes [`end_descendants`] makes at most; a pass is needed again for what was
+    /// started while the previous one ran.
     #[cfg(target_os = "linux")]
     const DESCENDANT_PASSES: usize = 64;
 
@@ -940,19 +947,36 @@ mod unix {
     const MAX_ANCESTRY: usize = 4096;
 
     /// Kill every live process that descends from `root` (not `root` itself), pass after pass
-    /// until none is found (Linux, through `/proc`).
+    /// until none is found (Linux, through `/proc`). All are stopped before the first is killed,
+    /// and children are killed before their parents: when `root` is not a subreaper, a parent that
+    /// ends first leaves its children to a process above `root`, out of reach, and one that runs
+    /// on can start others when its children end.
     #[cfg(target_os = "linux")]
     pub(super) fn end_descendants(root: Pid) {
+        let mut stopped = Vec::new();
         for _ in 0..DESCENDANT_PASSES {
             let found = descendants(root.as_raw_pid());
             if found.is_empty() {
                 return;
             }
-            for pid in found.into_iter().filter_map(Pid::from_raw) {
-                signal_while(pid, Signal::KILL, || {
-                    stat_of(pid.as_raw_pid()).is_some_and(|stat| alive(stat.state))
-                        && descends_from(pid.as_raw_pid(), root.as_raw_pid())
-                });
+            let send = |signal: Signal, pid: i32| {
+                let still = || {
+                    stat_of(pid).is_some_and(|stat| alive(stat.state))
+                        && descends_from(pid, root.as_raw_pid())
+                };
+                if let Some(pid) = Pid::from_raw(pid) {
+                    signal_while(pid, signal, still);
+                }
+            };
+            let before = stopped.len();
+            for &pid in &found {
+                if !stopped.contains(&pid) {
+                    send(Signal::STOP, pid);
+                    stopped.push(pid);
+                }
+            }
+            if stopped.len() == before {
+                found.iter().rev().for_each(|&pid| send(Signal::KILL, pid));
             }
             if root == rustix::process::getpid() {
                 reap();
@@ -961,7 +985,8 @@ mod unix {
         }
     }
 
-    /// The live processes whose chain of parents reaches `root`, from one reading of `/proc`.
+    /// The live processes whose chain of parents reaches `root`, parents before their children,
+    /// from one reading of `/proc`.
     #[cfg(target_os = "linux")]
     fn descendants(root: i32) -> Vec<i32> {
         let Ok(entries) = std::fs::read_dir("/proc") else {

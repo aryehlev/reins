@@ -502,12 +502,21 @@ pub type EnvironmentSource = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>
 /// server ended. On Windows it runs the server in a kill-on-close job object of its own, which
 /// [`McpServer::stop`](crate::McpServer::stop) ends by terminating the launcher; without a
 /// launcher the adapter puts each server in such a job itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// A launcher that stays needs the two functions, or it gets the signals that are meant for the
+/// server. They are called with its process ID, and may block for some milliseconds.
+#[derive(Clone, Debug)]
 pub struct Launcher {
     /// The launcher program.
     pub program: PathBuf,
     /// Its arguments before the server's program.
     pub args: Vec<OsString>,
+    /// Send SIGTERM to what the launcher started and not to the launcher
+    /// (`reins_tools::launch::terminate_program`). Without it, the whole process group gets it.
+    pub terminate: Option<fn(u32)>,
+    /// Kill what the launcher started, also what left its process group, before the group is
+    /// killed (`reins_tools::launch::end_descendants`). Without it, only the group is killed.
+    pub end_descendants: Option<fn(u32)>,
 }
 
 /// How the adapter runs servers. The defaults suit most uses.

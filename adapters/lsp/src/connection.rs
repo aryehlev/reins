@@ -3,17 +3,18 @@
 //! from the same numbers.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::events::Events;
 use crate::frame;
+use crate::session::lock;
 use crate::text::one_line;
 
 /// How many messages wait to be written before a sender waits.
@@ -21,21 +22,19 @@ const QUEUE: usize = 64;
 /// How many answers to the server's own requests may wait. One that sends requests and does not
 /// read the answers is stopped.
 const ANSWERS: usize = 1024;
-/// How many requests wait for an answer before the next one waits to be sent.
-const PENDING: usize = 64;
 /// A server that takes nothing for that long is stopped: whoever tells it of a change would wait
 /// for ever, and everybody else for them.
 const STUCK: Duration = Duration::from_secs(60);
-/// A message longer than this is parsed off the async threads.
-const LONG_BYTES: usize = 1 << 20;
 
 /// Why a session ended.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum End {
     /// The program is not installed.
     Missing(String),
-    /// It did not get as far as an answer to `initialize`.
+    /// It could not be started.
     Start(String),
+    /// It ran, but did not get as far as an answer to `initialize`.
+    Mute(String),
     /// The process exited.
     Exited,
     /// It broke the protocol; completes "the server ...".
@@ -45,27 +44,33 @@ pub(crate) enum End {
 }
 
 impl End {
+    /// What became of the server `name`.
+    pub fn what(&self, name: &str) -> String {
+        match self {
+            End::Missing(program) => format!("{program} is not installed"),
+            End::Start(why) | End::Mute(why) => format!("{name} cannot be started: {why}"),
+            End::Exited => format!("{name} exited"),
+            End::Fault(what) => format!("{name} {what}; it was stopped"),
+            End::Stopped => format!("{name} was stopped"),
+        }
+    }
+
     /// The error of a call that needed the server `name`.
     pub fn into_error(self, name: &str) -> ErrorObject {
-        let failed = |message| ErrorObject::new(ErrorCode::ToolFailed, message);
-        let retry = |message, reason: &str| {
-            failed(message)
-                .with_data("reason", reason)
-                .with_retryable(true)
+        let what = self.what(name);
+        let log = match self {
+            End::Mute(_) => "; what it wrote is in the log",
+            _ => "",
         };
-        match self {
-            End::Missing(program) => failed(format!(
-                "{program} is not installed; use workspace.search instead"
-            ))
-            .with_data("program", program),
-            End::Start(why) => retry(
-                format!("{name} cannot be started: {why}"),
-                "server_unavailable",
-            ),
-            End::Exited => retry(format!("{name} exited"), "server_exited"),
-            End::Fault(what) => retry(format!("{name} {what}; it was stopped"), "server_exited"),
-            End::Stopped => retry(format!("{name} was stopped"), "server_stopped"),
-        }
+        let message = format!("{what}{log}; use workspace.search instead");
+        let error = ErrorObject::new(ErrorCode::ToolFailed, message);
+        let reason = match self {
+            End::Missing(program) => return error.with_data("program", program),
+            End::Start(_) | End::Mute(_) => "server_unavailable",
+            End::Exited | End::Fault(_) => "server_exited",
+            End::Stopped => "server_stopped",
+        };
+        error.with_data("reason", reason).with_retryable(true)
     }
 }
 
@@ -94,7 +99,6 @@ pub(crate) struct Connection {
     table: Arc<Mutex<Table>>,
     /// `None` closes the server's standard input.
     queue: mpsc::Sender<Option<Value>>,
-    permits: Semaphore,
 }
 
 /// A connection and its tasks.
@@ -104,10 +108,6 @@ pub(crate) struct Opened {
     pub reader: JoinHandle<End>,
     /// Ends when the server takes no more.
     pub writer: JoinHandle<End>,
-}
-
-fn lock(table: &Mutex<Table>) -> MutexGuard<'_, Table> {
-    table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Connection {
@@ -121,11 +121,7 @@ impl Connection {
         let (answers, theirs) = mpsc::channel(ANSWERS);
         let writer = tokio::spawn(write(input, ours, theirs));
         let reader = tokio::spawn(read(output, table.clone(), answers, events));
-        let connection = Arc::new(Self {
-            table,
-            queue,
-            permits: Semaphore::new(PENDING),
-        });
+        let connection = Arc::new(Self { table, queue });
         Opened {
             connection,
             reader,
@@ -135,7 +131,6 @@ impl Connection {
 
     /// Ask the server. A request that is given up is cancelled, and its answer dropped.
     pub async fn request(&self, method: &str, params: Value) -> Reply {
-        let _permit = self.permits.acquire().await.expect("it is never closed");
         self.ask(method, params, false).await
     }
 
@@ -168,7 +163,10 @@ impl Connection {
     /// Tell the server something. Whoever sends several messages that belong together does so in a
     /// task that is not given up.
     pub async fn notify(&self, method: &str, params: Value) {
-        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        let mut message = json!({"jsonrpc": "2.0", "method": method});
+        if !params.is_null() {
+            message["params"] = params;
+        }
         let _ = self.queue.send(Some(message)).await;
     }
 
@@ -255,16 +253,13 @@ async fn read<R: AsyncRead + Unpin>(
         };
         // The parser refuses what is nested deeper than 128 levels, so nothing here can overflow
         // the stack.
-        let parsed = if message.len() > LONG_BYTES {
-            let parsed = tokio::task::spawn_blocking(move || serde_json::from_slice(&message));
-            parsed.await.unwrap_or(Ok(Value::Null))
-        } else {
-            serde_json::from_slice(&message)
-        };
-        let Ok(mut message) = parsed else {
+        let Ok(mut message) = serde_json::from_slice::<Value>(&message) else {
             let what = "sent a message that is not JSON or is nested too deeply";
             return End::Fault(what.to_owned());
         };
+        if !message.is_object() {
+            return End::Fault("sent a message that is not an object".to_owned());
+        }
         let id = message["id"].take();
         let Some(method) = message["method"].as_str() else {
             let waiting = id.as_i64().and_then(|id| lock(&table).pending.remove(&id));
@@ -276,6 +271,9 @@ async fn read<R: AsyncRead + Unpin>(
         };
         if id.is_null() {
             events.told(method, &message["params"]);
+            if events.overflows() {
+                return End::Fault("reports more than can be kept".to_owned());
+            }
             continue;
         }
         let answer = match events.asked(method, &message["params"]) {
@@ -398,6 +396,9 @@ mod tests {
         for (text, reason) in [
             ("hello\r\n\r\n", "not a message of the protocol"),
             (&*deep, "nested too deeply"),
+            ("Content-Length: 2\r\n\r\n[]", "not an object"),
+            ("Content-Length: 1\r\n\r\n1", "not an object"),
+            ("Content-Length: 4\r\n\r\nnull", "not an object"),
         ] {
             let (opened, _reads, mut writes) = pair();
             let text = text.to_owned();
@@ -415,13 +416,17 @@ mod tests {
         let (mut writes, output) = tokio::io::duplex(1 << 16);
         let events = Arc::new(Events::new(Value::Null));
         let opened = Connection::open(output, input, events);
-        for id in 0..2 * ANSWERS {
-            let request = json!({"id": id, "method": "window/showDocument"});
-            if writes.write_all(&frame::encode(&request)).await.is_err() {
-                break;
+        let asking = async {
+            for id in 0..2 * ANSWERS {
+                let request = json!({"id": id, "method": "window/showDocument"});
+                if writes.write_all(&frame::encode(&request)).await.is_err() {
+                    break;
+                }
             }
-        }
-        let end = opened.reader.await.unwrap();
+            opened.reader.await.unwrap()
+        };
+        let end = tokio::time::timeout(Duration::from_secs(30), asking).await;
+        let end = end.expect("it is stopped");
         assert_eq!(
             end,
             End::Fault("sends requests and does not read the answers".to_owned())
@@ -451,5 +456,46 @@ mod tests {
             Ok(None),
             "its input is closed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reports_without_end_is_stopped() {
+        let (opened, _reads, mut writes) = pair();
+        let reports = async {
+            for token in 0.. {
+                let work = json!({"token": token, "value": {"kind": "begin"}});
+                let report = json!({"method": "$/progress", "params": work});
+                if writes.write_all(&frame::encode(&report)).await.is_err() {
+                    break;
+                }
+            }
+            opened.reader.await.unwrap()
+        };
+        let end = tokio::time::timeout(Duration::from_secs(60), reports).await;
+        assert!(matches!(end, Ok(End::Fault(what)) if what.contains("more than can be kept")));
+    }
+
+    #[test]
+    fn an_error_says_what_to_do_instead() {
+        let why = || "no reason".to_owned();
+        for (end, what) in [
+            (End::Missing("x".to_owned()), "x is not installed"),
+            (End::Start(why()), "toy cannot be started: no reason"),
+            (
+                End::Mute(why()),
+                "toy cannot be started: no reason; what it wrote is in the log",
+            ),
+            (End::Exited, "toy exited"),
+            (End::Fault("broke".to_owned()), "toy broke; it was stopped"),
+            (End::Stopped, "toy was stopped"),
+        ] {
+            let retry = !matches!(end, End::Missing(_));
+            let error = end.into_error("toy");
+            assert_eq!(
+                error.message,
+                format!("{what}; use workspace.search instead")
+            );
+            assert_eq!(error.retryable == Some(true), retry);
+        }
     }
 }

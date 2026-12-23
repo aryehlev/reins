@@ -24,7 +24,7 @@ pub const MAX_RUNNING: usize = 64;
 /// into it where that is said below.
 ///
 /// ```json
-/// {"preset": "gopls", "env": {"GOFLAGS": "-tags=integration -mod=readonly"}}
+/// {"preset": "gopls", "env": {"GOFLAGS": "-tags=integration"}}
 /// ```
 ///
 /// ```json
@@ -53,7 +53,9 @@ pub struct ServerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initialization_options: Option<Value>,
     /// What the server gets when it asks for its settings (`workspace/configuration`): the section
-    /// `a.b` is the member `b` of the member `a`, and `null` when there is none.
+    /// `a.b` is the member `b` of the member `a`, and `null` when there is none. A server without
+    /// a preset is also sent all of them once after its start
+    /// (`workspace/didChangeConfiguration`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<Value>,
 }
@@ -124,6 +126,14 @@ impl Server {
     /// The language identifier of the file `path`, when the server handles it.
     pub fn language(&self, path: &str) -> Option<&str> {
         self.files.get(extension(path)?).map(String::as_str)
+    }
+
+    /// What a name in the file `path` may have beside letters, digits and `_`.
+    pub fn marks(&self, path: &str) -> &'static str {
+        match self.language(path) {
+            Some("javascript" | "javascriptreact" | "typescript" | "typescriptreact") => "$",
+            _ => "",
+        }
     }
 
     /// `rust (.rs)`: the server and its files in messages.

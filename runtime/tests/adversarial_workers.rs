@@ -403,3 +403,34 @@ async fn a_killed_worker_takes_along_what_it_started_in_a_session_of_its_own() {
     host.close().await;
     host.assert_clean();
 }
+
+/// The same when nobody stops the worker: the program that hosts the runtime ends its executor, and
+/// the task that owns the worker is dropped where it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dropped_worker_takes_along_what_it_started_in_a_session_of_its_own() {
+    let (_dir, log) = scratch();
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    let (worker_pid, detached) = executor.block_on(async {
+        let launcher = env!("CARGO_BIN_EXE_reins-runtime");
+        let options = RuntimeOptions::new(Settings::default()).with_worker_launcher(launcher);
+        let host = Host::with(options);
+        hello_as_driver(&host).await;
+        let tools = ["spawn", "pid"];
+        host.ok("start", driven("r1", worker(&log, true), &tools, json!({})))
+            .await;
+        let decide = host.next_request().await;
+        let decide = step(&host, &decide, call("pid", json!({}))).await;
+        let worker_pid = decide["event"]["value"]["pid"].as_u64().unwrap();
+        let decide = step(&host, &decide, call("spawn", json!({"setsid": true}))).await;
+        (
+            worker_pid,
+            decide["event"]["value"]["pid"].as_u64().unwrap(),
+        )
+    });
+    drop(executor);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        ends_or_is_killed(worker_pid, "the worker whose task was dropped").await;
+        ends_or_is_killed(detached, "a process the worker started with setsid").await;
+    });
+}

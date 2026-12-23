@@ -718,6 +718,29 @@ impl Resolver {
         Ok(())
     }
 
+    /// Refuse a tool of the language servers when there are none and nobody else provides it: the
+    /// engine could only say that it is unknown.
+    fn check_language_servers(
+        &self,
+        config: &RunConfig,
+        opened: &Opened,
+    ) -> Result<(), ErrorObject> {
+        let missing =
+            |name: &str| name.starts_with("code.") && self.tool_sources(opened, name).is_empty();
+        let mut tools = config.tools.iter().flatten().map(Name::as_str).enumerate();
+        match tools.find(|(_, name)| self.lsp.is_none() && missing(name)) {
+            None => Ok(()),
+            Some((index, name)) => Err(errors::validation_failed_at(
+                "config",
+                &format!("/config/tools/{index}"),
+                format!(
+                    "unknown tool {name}; the tools of language servers need the setting \
+                     lsp.servers, which is missing or empty"
+                ),
+            )),
+        }
+    }
+
     /// The specifications of the run's tools, from wherever they come.
     fn run_tool_specs(&self, config: &RunConfig, opened: &Opened) -> Vec<ToolSpec> {
         let workers = &opened.workers;
@@ -953,7 +976,11 @@ impl Resolver {
             host,
             observers: Mutex::new(Vec::new()),
         };
-        if let Err(error) = self.check_sources(config, &opened) {
+        let mut checked = self.check_sources(config, &opened);
+        if !info.recovering {
+            checked = checked.and_then(|()| self.check_language_servers(config, &opened));
+        }
+        if let Err(error) = checked {
             opened.stop().await;
             return Err(error);
         }
@@ -1266,26 +1293,27 @@ impl Extensions for Resolver {
     }
 
     async fn close(&self, run: &RunId) {
-        let (opened, last) = {
+        let opened = {
             let mut runs = self.lock();
             let opened = runs
                 .get_mut(run.as_str())
                 .and_then(|opens| opens.pop_front());
-            let last = runs.get(run.as_str()).is_none_or(VecDeque::is_empty);
-            if last {
+            if runs.get(run.as_str()).is_none_or(VecDeque::is_empty) {
                 runs.remove(run.as_str());
             }
             // Listed as closing before it is out of the other list: `stop_all` finds it in one.
             self.closing().extend(opened.clone());
-            (opened, last)
+            opened
         };
         if let Some(opened) = opened {
             opened.finish().await;
             self.closing()
                 .retain(|closing| !Arc::ptr_eq(closing, &opened));
         }
-        // A newer activation of the run still uses its servers.
-        if let (Some(servers), true) = (&self.lsp, last) {
+        // A newer activation of the run still uses its servers. It may have been opened while the
+        // workers of this one ended.
+        let open = self.lock().contains_key(run.as_str());
+        if let (Some(servers), false) = (&self.lsp, open) {
             servers.release(run).await;
         }
         self.remove_empty_run_dir(run);
