@@ -761,11 +761,12 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   parent environment) and `launch::terminate_program` (`SIGTERM` for a program, but not for its launcher).
 - `reins-lsp` (new, `adapters/lsp`): four tools that ask language servers. `code.definition`, `code.references`,
   `code.symbols` and `code.diagnostics` answer about the files of the workspace as they are, also right after a patch,
-  and say when an answer may be incomplete. `also_in` lists the lines that have the name although the server finds no
-  use there. There are presets for `rust-analyzer`, `gopls`, `pyright` and `typescript-language-server`, and any other
-  server can be configured. The servers are not installed for you. The tools need the grants `fs.read` and `exec`,
-  because a server runs code of the project ([`docs/reference/lsp.md`](docs/reference/lsp.md)). In the crate `reins` it
-  is the module `lsp`, behind the feature `lsp`.
+  and say when an answer may be incomplete. A symbol can be asked about by any name that an import gives it. `also_in`
+  lists the lines that have one of its names although the server finds no use there. There are presets for
+  `rust-analyzer`, `gopls`, `pyright` and `typescript-language-server`, and any other server can be configured. The
+  servers are not installed for you. The tools need the grants `fs.read` and `exec`, because a server runs code of the
+  project ([`docs/reference/lsp.md`](docs/reference/lsp.md)). In the crate `reins` it is the module `lsp`, behind the
+  feature `lsp`.
 - `reins-runtime`: the settings `lsp.servers` and `lsp.*`. With a server, runs may name the `code.*` tools. Without one,
   `start` refuses them and names the setting `lsp.servers`.
 - `reins-coding`: the repair loop offers the `code.*` tools by default when the run has them, and tells the model what

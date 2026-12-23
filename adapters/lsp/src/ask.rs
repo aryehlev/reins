@@ -366,20 +366,55 @@ impl Turn {
 
     /// The locations of an answer: `Location`, `Location[]`, `LocationLink[]` or null.
     pub fn locations(&self, answer: &Value) -> Vec<Spot> {
+        let ranges = self.ranges(answer).into_iter();
+        ranges.map(|(start, _)| start).collect()
+    }
+
+    /// The same with the end of each place.
+    pub fn ranges(&self, answer: &Value) -> Vec<(Spot, Spot)> {
         let items = match answer {
             Value::Array(items) => &items[..],
             Value::Null => &[],
             one => std::slice::from_ref(one),
         };
-        let spot = |item: &Value| {
+        let ends = |item: &Value| {
             let (uri, range) = match item["targetUri"].as_str() {
                 Some(uri) => (uri, &item["targetSelectionRange"]),
                 None => (item["uri"].as_str()?, &item["range"]),
             };
             let file = self.file(uri);
-            (!self.is_gone(&file)).then(|| Spot::new(file, &range["start"]))
+            let end = Spot::new(file.clone(), &range["end"]);
+            (!self.is_gone(&file)).then(|| (Spot::new(file, &range["start"]), end))
         };
-        items.iter().filter_map(spot).collect()
+        items.iter().filter_map(ends).collect()
+    }
+
+    /// The references to what is defined at `line` and `character` of the file `path`.
+    pub async fn references(
+        &self,
+        path: &str,
+        line: usize,
+        character: usize,
+    ) -> Result<Vec<Spot>, Stop> {
+        if self.session().server.traits.projects != Projects::TypeScript {
+            let params = json!({
+                "textDocument": self.document(path),
+                "position": {"line": line, "character": character},
+                "context": {"includeDeclaration": true},
+            });
+            let answer = self.ask("textDocument/references", params).await?;
+            return Ok(self.locations(&answer));
+        }
+        // Through the protocol it finds nothing for a file that is not open.
+        let file = self.absolute(path);
+        let arguments = json!({"file": file, "line": line + 1, "offset": character + 1});
+        let answer = self.tsserver("references", arguments).await?;
+        let items = answer["refs"].as_array().map_or(&[][..], Vec::as_slice);
+        let spots = items.iter().filter_map(|item| {
+            let file = self.file_at(item["file"].as_str()?);
+            (!self.is_gone(&file)).then(|| Spot::from_one(file, &item["start"]))
+        });
+        Ok(spots.collect())
     }
 
     /// Why an answer is not about everything there is, if so; `wide` when it is about the whole

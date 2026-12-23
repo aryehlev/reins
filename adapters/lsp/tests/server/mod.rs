@@ -121,7 +121,8 @@ pub struct Behaviour {
 
 /// Whether the compiler does not find the problem that [`Kind::RustAnalyzer`] finds.
 fn only_seems(problem: &Value) -> bool {
-    problem["message"].as_str().unwrap().starts_with("seems")
+    let message = problem["message"].as_str().unwrap();
+    message.starts_with("seems") || message.starts_with("lacks:")
 }
 
 /// Requests and the capability of a server that answers them.
@@ -204,13 +205,6 @@ struct Place {
     line: usize,
     start: usize,
     end: usize,
-}
-
-impl Place {
-    fn line_of<'a>(&self, server: &'a Server) -> &'a str {
-        let text = server.text(&self.path).unwrap();
-        text.lines().nth(self.line).unwrap()
-    }
 }
 
 impl Server {
@@ -741,39 +735,7 @@ impl Server {
                 if self.behaviour.kind == Kind::Pyright && !self.has(&path) {
                     return Ok(Value::Null);
                 }
-                if let Some(project) = self.project(&path) {
-                    self.update(&project);
-                }
-                let at = &params["position"];
-                let line = at["line"].as_u64().unwrap() as usize;
-                let character = at["character"].as_u64().unwrap() as usize;
-                let text = self.text(&path).ok_or("no such file")?;
-                let line = text.lines().nth(line).ok_or("no such line")?;
-                let word = words(line)
-                    .find(|(start, word)| {
-                        let start = self.units(&line[..*start]);
-                        (start..start + self.units(word)).contains(&character)
-                    })
-                    .map(|(_, word)| word.to_owned())
-                    .ok_or("nothing there")?;
-                if word == "std" {
-                    let zero = json!({"line": 4, "character": 0});
-                    let range = json!({"start": zero, "end": zero});
-                    return Ok(json!({"uri": "file:///outside/std.toy", "range": range}));
-                }
-                let all = method == "textDocument/references";
-                let mut found = self.mentions(&word, |defines| all || defines);
-                if found.is_empty() {
-                    // `def a b` defines `a`, and `b` stands for it. What `export default b` stands
-                    // for has no name.
-                    found = self.mentions(&word, |_| true);
-                    found.retain_mut(|place| {
-                        let line = place.line_of(self);
-                        place.start = if line.starts_with("def ") { 4 } else { 0 };
-                        place.start == 4 || line.starts_with("export default ")
-                    });
-                }
-                Ok(found.iter().map(|place| self.location(place)).collect())
+                self.found(method, &path, &params["position"])
             }
             "textDocument/completion" if self.behaviour.kind == Kind::Pyright => {
                 let count = self.text(&path).unwrap_or_default().lines().count();
@@ -901,6 +863,68 @@ impl Server {
         }
     }
 
+    /// Where the word at `at` in the file `path` is defined, or everywhere it is.
+    fn found(&mut self, method: &str, path: &str, at: &Value) -> Result<Value, String> {
+        if let Some(project) = self.project(path) {
+            self.update(&project);
+        }
+        let line = at["line"].as_u64().unwrap() as usize;
+        let character = at["character"].as_u64().unwrap() as usize;
+        let text = self.text(path).ok_or("no such file")?;
+        let line = text.lines().nth(line).ok_or("no such line")?;
+        let word = words(line)
+            .find(|(start, word)| {
+                let start = self.units(&line[..*start]);
+                (start..start + self.units(word)).contains(&character)
+            })
+            .map(|(_, word)| word.to_owned())
+            .ok_or("nothing there")?;
+        let zero = json!({"line": 4, "character": 0});
+        let range = json!({"start": zero, "end": zero});
+        let outside = json!({"uri": "file:///outside/std.toy", "range": range});
+        if word == "std" {
+            return Ok(outside);
+        }
+        let all = method == "textDocument/references";
+        // `rust-analyzer` counts only the uses of the name that is defined, whichever it is asked
+        // about.
+        let alone = self.mentions(&word, |defines| defines).is_empty();
+        let word = match all && alone && self.behaviour.kind == Kind::RustAnalyzer {
+            true => {
+                let lines = self.code().flat_map(|(_, text)| text.lines());
+                let mut names = lines.filter_map(|line| line.strip_prefix("def "));
+                let names = names.find(|names| names.split(' ').any(|name| name == word));
+                let first = names.and_then(|names| names.split(' ').next());
+                first.map_or(word, str::to_owned)
+            }
+            false => word,
+        };
+        let mut found = self.mentions(&word, |defines| all || defines);
+        if !all {
+            // `def a b` defines `a`, and `b` stands for it. `std` is not one of its files. What
+            // `export default b` stands for has no name.
+            let mut others = self.mentions(&word, |defines| !defines);
+            others.retain_mut(|place| {
+                let line = self.text(&place.path).unwrap().lines().nth(place.line);
+                let line = line.unwrap();
+                (place.start, place.end) = match line.strip_prefix("def ") {
+                    Some(names) => (4, 4 + self.units(names.split(' ').next().unwrap())),
+                    None => (0, self.units(line)),
+                };
+                place.start == 4 || line.starts_with("export default ")
+            });
+            found.extend(others);
+        }
+        let location = |place: &Place| {
+            let line = self.text(&place.path).unwrap().lines().nth(place.line);
+            match !all && line.unwrap().starts_with("def std ") {
+                true => outside.clone(),
+                false => self.location(place),
+            }
+        };
+        Ok(found.iter().map(location).collect())
+    }
+
     /// A command of the TypeScript server.
     fn command(
         &mut self,
@@ -947,6 +971,20 @@ impl Server {
                     })
                 };
                 Ok(found.as_array().unwrap().iter().map(item).collect())
+            }
+            "references" => {
+                let number = |name: &str| arguments[name].as_u64().unwrap() - 1;
+                let at = json!({"line": number("line"), "character": number("offset")});
+                let found = self.found("textDocument/references", file.unwrap(), &at)?;
+                let item = |item: &Value| {
+                    let file = self.relative(&item["uri"]);
+                    json!({
+                        "file": format!("{}/{file}", slashes(&self.root)),
+                        "start": place(item), "end": place(item),
+                    })
+                };
+                let refs: Vec<Value> = found.as_array().unwrap().iter().map(item).collect();
+                Ok(json!({ "refs": refs }))
             }
             "syntacticDiagnosticsSync" => Ok(json!([])),
             "semanticDiagnosticsSync" => {
@@ -1163,6 +1201,7 @@ impl Server {
                     (_, "warn") => Some((2, "a warning".to_owned())),
                     (_, "hint") => Some((4, "a hint".to_owned())),
                     (_, "seems") => Some((1, "seems wrong".to_owned())),
+                    (_, "lacks") => Some((1, format!("lacks:{}", "\n- field".repeat(200)))),
                     (_, "looks") => Some((2, "seems odd".to_owned())),
                     _ => None,
                 };

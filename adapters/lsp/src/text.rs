@@ -169,7 +169,12 @@ fn imports(before: &str) -> bool {
     const HEADS: [&str; 5] = ["import ", "from ", "use ", "export {", "export type {"];
     // It goes on in the next line only within brackets.
     let mut within = false;
-    for (above, line) in before.rsplit('\n').take(1000).enumerate() {
+    for (above, line) in without_mark(before).rsplit('\n').take(1000).enumerate() {
+        let comment = ["//", "#"]
+            .iter()
+            .filter_map(|start| line.find(start))
+            .min();
+        let line = &line[..comment.filter(|_| above > 0).unwrap_or(line.len())];
         let end = line.rfind([';', '=', ')']);
         let line = line[end.map_or(0, |at| at + 1)..].trim_start();
         let line = line.strip_prefix("pub ").unwrap_or(line);
@@ -251,6 +256,16 @@ mod tests {
             ("import type a from 'm'", &[(0, "default", "a")]),
             ("import a, { x } from 'm'", &[(0, "default", "a")]),
             ("import { default as a } from 'm'", &[(0, "default", "a")]),
+            // Behind a byte order mark, and below comments.
+            ("\u{feff}from m import a as b", &[(0, "a", "b")]),
+            (
+                "from m import (\n  x,  # it (or y) = z\n  a as b,\n)",
+                &[(2, "a", "b")],
+            ),
+            (
+                "import {\n  x, // the first; (one)\n  a as b,\n} from 'm'",
+                &[(2, "a", "b")],
+            ),
             // The other name says nothing, or is no other one.
             ("export { a as default };", &[]),
             ("use m::a as _;", &[]),

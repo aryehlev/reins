@@ -166,7 +166,8 @@ tests![
     // Where the name is beside the places.
     lines_with_the_name_and_no_place_are_listed,
     a_name_that_was_given_later_is_looked_for_too,
-    a_question_about_a_name_that_was_given_later_says_so,
+    the_uses_under_every_name_are_listed,
+    a_name_whose_other_uses_are_not_found_is_said,
     a_line_end_that_only_the_server_knows_is_said,
 ];
 
@@ -2215,12 +2216,12 @@ async fn packages_that_come_start_the_server_again() {
             modules,
             &format!("../{modules}"),
         ),
-        // A project counts before the many other directories.
+        // Below many others.
         (
             Kind::TypeScript,
             "node_modules",
-            "web/tsconfig.json",
-            &format!("web/{modules}"),
+            "z/package.json",
+            &format!("z/{modules}"),
         ),
         (
             Kind::Pyright,
@@ -2233,8 +2234,8 @@ async fn packages_that_come_start_the_server_again() {
         files.push((".gitignore", ignored));
         files.push((there, "{}"));
         let bench = Bench::of(kind, &files).await;
-        if there == "web/tsconfig.json" {
-            for number in 0..60 {
+        if there == "z/package.json" {
+            for number in 0..200 {
                 bench.write(&format!("many/{number}/package.json"), "{}");
             }
         }
@@ -3589,7 +3590,14 @@ async fn what_only_seems_wrong_is_no_error_when_cargo_finds_none() {
         "cargo finds no error, but the server does in line 1 (seems wrong): it is wrong, or \
                 cargo does not build this file; only a check shows all errors";
     assert_eq!(note(&answer), said);
+    // An error may have many lines.
+    bench.write("a/src/b.rs", "lacks\n");
+    let answer = bench.ask("diagnostics", args.clone()).await.unwrap();
+    let start = "cargo finds no error, but the server does in line 1 (lacks: - field - field";
+    assert!(note(&answer).starts_with(start), "{answer}");
+    assert!(note(&answer).ends_with("does not build this file; only a check shows all errors"));
     // Cargo may not have come to this file.
+    bench.write("a/src/b.rs", "seems\nlooks\nwarn\n");
     bench.write("a/src/lib.rs", "def cry\nmod b;\nuse lost\n");
     let answer = bench.ask("diagnostics", args).await.unwrap();
     note(&answer);
@@ -3796,7 +3804,142 @@ async fn a_name_that_was_given_later_is_looked_for_too() {
     assert_eq!(answer["also_in"][1], beside);
 }
 
-async fn a_question_about_a_name_that_was_given_later_says_so() {
+async fn the_uses_under_every_name_are_listed() {
+    let at = |path: &str, line: usize, symbol: &str| json!({"path": path, "line": line, "symbol": symbol});
+    // `weep` stands for `cry`, and the server lists only the uses of the name it is asked about.
+    for kind in KINDS {
+        let configuration = [("tsconfig.json", "{}"), ("go.mod", ""), ("Cargo.toml", "")];
+        let bench = Bench::of(kind, &configuration).await;
+        let path = |name: &str| match kind {
+            Kind::RustAnalyzer => format!("src/{name}.rs"),
+            _ => format!("{name}.{}", bench.extension),
+        };
+        for (name, text) in [
+            (
+                "lib",
+                "def cry weep\nmod one;\nmod two;\nmod own;\nmod sobs;\nmod boos;\n",
+            ),
+            ("one", "import cry as weep\nuse weep\n"),
+            ("two", "import cry as yell\nuse yell\n"),
+            // Another one has its name.
+            ("own", "import cry as sob\ndef sob\nuse sob\n"),
+        ] {
+            bench.write(&path(name), text);
+        }
+        bench.write(&path("sobs"), "def boo sob\n");
+        bench.write(&path("boos"), "use boo\n");
+        let asks = !matches!(kind, Kind::RustAnalyzer | Kind::Gopls);
+        let of = |list: &[(&str, usize)]| -> Vec<String> {
+            let mut list: Vec<String> = list
+                .iter()
+                .map(|(name, line)| format!("{}:{line}", path(name)))
+                .collect();
+            list.sort();
+            list
+        };
+        let without_columns = |answer: &Value| -> Vec<String> {
+            let mut places = places(&items(answer));
+            places.sort();
+            places.dedup();
+            places
+        };
+        for line in [1, 2] {
+            let answer = bench
+                .ask("references", at(&path("one"), line, "weep"))
+                .await
+                .unwrap();
+            let mut all = vec![("lib", 1), ("one", 1)];
+            if kind != Kind::RustAnalyzer {
+                all.push(("one", 2));
+            }
+            if kind != Kind::Gopls {
+                all.extend([("two", 1), ("own", 1)]);
+                // The name that an import among them gives is looked for.
+                assert!(also_in(&answer).contains(&&path("two")[..]), "{answer:#}");
+            }
+            assert_eq!(without_columns(&answer), of(&all), "{kind:?}: {answer:#}");
+            let said = answer["note"].as_str().unwrap_or_default();
+            assert!(!said.contains("another name"), "{kind:?}: {said}");
+            assert_eq!(answer["complete"], said.is_empty());
+            assert_eq!(said.is_empty(), kind != Kind::Plain, "{kind:?}: {said}");
+        }
+        let asked = bench.peer(0).await.params("textDocument/definition").await;
+        assert_eq!(!asked.is_empty(), asks, "{kind:?}");
+
+        // It is defined in two places. The first is among those of the name, and the uses of the
+        // other one are missing all the same. In TypeScript that one is no more than a type.
+        let answer = bench
+            .ask("references", at(&path("own"), 3, "sob"))
+            .await
+            .unwrap();
+        let mut all = vec![("own", 1), ("own", 2), ("own", 3), ("sobs", 1)];
+        if matches!(kind, Kind::Pyright | Kind::Plain) {
+            all.push(("boos", 1));
+        }
+        assert_eq!(without_columns(&answer), of(&all), "{kind:?}: {answer:#}");
+    }
+
+    // `rust-analyzer` never counts the uses of a name that an import gives. Asked about one of them,
+    // the lines with every other one are listed beside.
+    let files = [
+        ("Cargo.toml", ""),
+        (
+            "src/lib.rs",
+            "def cry weep sob yell\nmod one;\nmod two;\nmod three;\npub use one::cry as weep;\n",
+        ),
+        ("src/one.rs", "use crate::weep as sob;\nsob\n"),
+        ("src/two.rs", "use crate::cry as yell;\nyell\n"),
+        ("src/three.rs", "use other::moan as wail;\nwail\n"),
+    ];
+    let bench = Bench::of(Kind::RustAnalyzer, &files).await;
+    for (path, line, name) in [
+        ("src/lib.rs", 1, "cry"),
+        ("src/lib.rs", 5, "weep"),
+        ("src/one.rs", 2, "sob"),
+        ("src/two.rs", 2, "yell"),
+    ] {
+        let args = at(path, line, name);
+        let answer = bench.ask("references", args).await.unwrap();
+        assert_eq!(answer["complete"], true, "{name}: {answer:#}");
+        let all = ["src/lib.rs:1", "src/lib.rs:5", "src/two.rs:1"];
+        assert_eq!(places(&items(&answer)), all, "{name}: {answer:#}");
+        let beside = json!([
+            {"path": "src/one.rs", "lines": [1, 2]}, {"path": "src/two.rs", "lines": [2]},
+        ]);
+        assert_eq!(answer["also_in"], beside, "{name}: {answer:#}");
+    }
+
+    // A server that cannot tell where something is defined has still answered.
+    let lacks = |claims| Behaviour {
+        lacks: vec!["textDocument/definition".to_owned()],
+        claims,
+        ..Behaviour::default()
+    };
+    let files = [("a.toy", "import cry as weep\nuse weep\n")];
+    for claims in [false, true] {
+        let bench = Bench::new(lacks(claims), json!({}), &files).await;
+        let answer = bench
+            .ask("references", at("a.toy", 2, "weep"))
+            .await
+            .unwrap();
+        assert_eq!(places(&items(&answer)), ["a.toy:1", "a.toy:2"]);
+        assert!(note(&answer).starts_with("\"weep\" is another name for \"cry\""));
+    }
+    // One that ends then has not.
+    let behaviour = Behaviour {
+        kind: Kind::Pyright,
+        exits_in: vec!["textDocument/definition".to_owned()],
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &project(Kind::Pyright)).await;
+    let error = bench
+        .ask("references", at("a.py", 1, "cry"))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), "server_exited");
+}
+
+async fn a_name_whose_other_uses_are_not_found_is_said() {
     let at = |path: &str, line: usize, symbol: &str| json!({"path": path, "line": line, "symbol": symbol});
     let files = [
         ("tsconfig.json", "{}"),
@@ -3812,60 +3955,49 @@ async fn a_question_about_a_name_that_was_given_later_says_so() {
         ("g.ts", "import roar from f\n"),
         ("i.ts", "export default howl\n"),
         ("j.ts", "import howl from i\n"),
+        // One declaration can stand for many files.
+        ("k.d.ts", "def hum tune\n"),
+        ("l.ts", "import hum as tune\n"),
     ];
     let bench = Bench::of(Kind::TypeScript, &files).await;
-    let weep = "\"weep\" is another name for \"cry\", given in b.ts:2; ask at \"cry\" there for \
-                all uses";
+    let named = |name: &str, first: &str, place: &str| {
+        let what = format!("{name:?} is another name for {first:?}, given in {place}");
+        format!("{what}; ask at {first:?} there for all uses")
+    };
+    let weep = named("weep", "cry", "b.ts:2");
     let default = |name: &str, place: &str| {
         let what = "is another name for a default export, given in";
         format!("{name:?} {what} {place}; ask where that is defined for all uses")
     };
     for (args, said) in [
-        (at("b.ts", 2, "weep"), weep.to_owned()),
-        (at("b.ts", 4, "weep"), weep.to_owned()),
+        (at("b.ts", 2, "weep"), weep.clone()),
+        (at("b.ts", 4, "weep"), weep),
         (at("c.ts", 3, "wail"), default("wail", "c.ts:1")),
         (at("c.ts", 3, "sob"), default("sob", "c.ts:2")),
+        (at("l.ts", 1, "tune"), named("tune", "hum", "l.ts:1")),
     ] {
         let answer = bench.ask("references", args).await.unwrap();
         assert_eq!(note(&answer), said);
         assert!(!items(&answer).is_empty());
     }
-    // `yell` is no name for it, and the places of the others have the definition.
+    // `yell` is no name for it, and it is known what the others stand for.
     bench.all("references", at("d.ts", 1, "yell")).await;
     bench.all("references", at("e.ts", 1, "moan")).await;
     bench.all("references", at("g.ts", 1, "roar")).await;
     bench.all("references", at("j.ts", 1, "howl")).await;
     bench.all("references", at("b.ts", 2, "cry")).await;
-    // A line that also has the first name is not its definition. The server for TypeScript may even
-    // list that, and still not follow the name.
-    for text in ["use weep cry\n", "def cry weep\n"] {
-        bench.write("h.ts", text);
-        let answer = bench.ask("references", at("b.ts", 4, "weep")).await;
-        assert_eq!(note(&answer.unwrap()), weep, "{text}");
-    }
 
-    // Others follow a name when they list what it stands for.
-    for (kind, text, follows) in [
-        (Kind::Pyright, "", false),
-        (Kind::Pyright, "use weep cry\n", false),
-        (Kind::Pyright, "def cry weep\n", true),
-        (Kind::RustAnalyzer, "def cry weep\n", true),
-        (Kind::Plain, "", false),
-        (Kind::Plain, "def cry weep\n", true),
-    ] {
-        let bench = Bench::of(kind, &project(kind)).await;
-        let path = declaring(kind);
-        bench.write(path, &format!("import cry as weep\nuse weep\n{text}"));
-        let answer = bench.ask("references", at(path, 2, "weep")).await;
-        let answer = answer.unwrap();
-        let said = answer["note"].as_str().unwrap_or_default();
-        let another = said.starts_with("\"weep\" is another name");
-        assert_eq!(another, !follows, "{kind:?}, {text}: {said}");
-        // Other reasons are said too.
-        let unknown = said.contains("toy gives no sign");
-        assert_eq!(unknown, kind == Kind::Plain, "{kind:?}, {text}: {said}");
-        assert_eq!(answer["complete"], said.is_empty());
-    }
+    // One of the two things it stands for is outside of the workspace.
+    let files = [
+        ("a.py", "import std as weep\ndef weep\nuse weep\n"),
+        ("b.py", "def std weep\n"),
+    ];
+    let bench = Bench::of(Kind::Pyright, &files).await;
+    let answer = bench
+        .ask("references", at("a.py", 3, "weep"))
+        .await
+        .unwrap();
+    assert_eq!(note(&answer), named("weep", "std", "a.py:1"));
 }
 
 async fn a_line_end_that_only_the_server_knows_is_said() {
@@ -3907,4 +4039,32 @@ async fn a_line_end_that_only_the_server_knows_is_said() {
             Err(error) => assert!(!known, "{kind:?} {end:?}: {error:?}"),
         }
     }
+    // The lines with the name are listed then too.
+    let behaviour = Behaviour {
+        kind: Kind::Pyright,
+        lacks: vec!["textDocument/references".to_owned()],
+        ..Behaviour::default()
+    };
+    let files = [("a.py", "# a\rb\ndef cry\n"), ("b.py", "use cry\n")];
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let args = json!({"path": "a.py", "line": 2, "symbol": "cry"});
+    let answer = bench.ask("references", args).await.unwrap();
+    assert!(items(&answer).is_empty());
+    assert_eq!(also_in(&answer), ["a.py", "b.py"]);
+    let said = note(&answer);
+    assert!(
+        said.ends_with("something else; use workspace.search"),
+        "{said}"
+    );
+    // One that ends is not said to have failed because of it.
+    let behaviour = Behaviour {
+        kind: Kind::Pyright,
+        exits_in: vec!["textDocument/definition".to_owned()],
+        ..Behaviour::default()
+    };
+    let files = [("a.py", "# a\rb\ndef cry\n")];
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let args = json!({"path": "a.py", "line": 2, "symbol": "cry"});
+    let error = bench.ask("definition", args).await.unwrap_err();
+    assert_eq!(reason(&error), "server_exited");
 }

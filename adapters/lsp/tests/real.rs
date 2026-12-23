@@ -1788,7 +1788,7 @@ async fn answers(bench: &Bench, cases: &[(Value, &[&str], Value, &str)]) {
 
 #[tokio::test]
 #[ignore = "needs typescript-language-server"]
-async fn real_typescript_follows_other_names_from_the_first_one_only() {
+async fn real_typescript_lists_the_uses_under_every_name() {
     let config = TSCONFIG.replace("}}", "}, \"include\": [\"src\"]}");
     let core =
         "export function add(a: number) {\n  return a;\n}\nexport default function make() {}\n\
@@ -1806,6 +1806,32 @@ async fn real_typescript_follows_other_names_from_the_first_one_only() {
         ),
         ("src/same.ts", "import make from './core';\nmake();\n"),
         ("src/other.ts", "import build from './core';\nbuild();\n"),
+        // Exports on a line of their own, without a name, and with a second place of definition.
+        ("src/shop.ts", "const shop = 1;\nexport default shop;\n"),
+        ("src/buy.ts", "import shop from './shop';\nshop;\n"),
+        (
+            "src/sell.ts",
+            "import store from './shop';\nexport default store;\n",
+        ),
+        ("src/arrow.ts", "export default (a: number) => a;\n"),
+        ("src/shoot.ts", "import shoot from './arrow';\nshoot(1);\n"),
+        ("src/fly.ts", "import fly from './arrow';\nfly(2);\n"),
+        (
+            "src/client.ts",
+            "export default class Client {\n  constructor(readonly url: string) {}\n}\n",
+        ),
+        ("src/web.ts", "import Web from './client';\nnew Web('a');\n"),
+        (
+            "src/api2.ts",
+            "import Api from './client';\nnew Api('b');\n",
+        ),
+        // One declaration for every file with this end.
+        (
+            "src/css.d.ts",
+            "declare module '*.css' {\n  const classes: any;\n  export default classes;\n}\n",
+        ),
+        ("src/a.ts", "import one from './a.css';\none.x;\n"),
+        ("src/b.ts", "import two from './b.css';\ntwo.x;\n"),
     ];
     let bench = with(&TYPESCRIPT, &files).await;
     let add = [
@@ -1814,7 +1840,6 @@ async fn real_typescript_follows_other_names_from_the_first_one_only() {
         "src/api.ts:5",
         "src/core.ts:1",
     ];
-    let user = json!({"src/user.ts": [1, 2]});
     let beside = json!({"src/core.ts": [5], "src/user.ts": [1, 2]});
     let make = [
         "src/core.ts:4",
@@ -1823,63 +1848,65 @@ async fn real_typescript_follows_other_names_from_the_first_one_only() {
         "src/same.ts:1",
         "src/same.ts:2",
     ];
-    let plus = "\"plus\" is another name for \"add\", given in src/api.ts:2; ask at \"add\" there";
-    let build = "\"build\" is another name for a default export, given in src/other.ts:1";
-    let cases = [
-        (at("src/core.ts", 1, "add"), &add[..], beside.clone(), ""),
-        (at("src/api.ts", 2, "add"), &add, beside, ""),
-        (at("src/api.ts", 4, "plus"), &add[..3], user, plus),
-        (at("src/core.ts", 4, "make"), &make, json!({}), ""),
-        (at("src/same.ts", 2, "make"), &make, json!({}), ""),
-        (
-            at("src/other.ts", 2, "build"),
-            &make[1..3],
-            json!({}),
-            build,
-        ),
-    ];
-    answers(&bench, &cases).await;
-
-    // The export is a line of its own, and it follows the name of the definition only.
-    let shop = "const shop = 1;\nexport default shop;\n";
-    for (path, text) in [
-        ("src/shop.ts", shop),
-        ("src/buy.ts", "import shop from './shop';\nshop;\n"),
-        (
-            "src/sell.ts",
-            "import store from './shop';\nexport default store;\n",
-        ),
-    ] {
-        write(&bench.root.join(path), text);
-    }
-    let all = [
+    let shop = [
         "src/buy.ts:1",
         "src/buy.ts:2",
         "src/sell.ts:1",
         "src/sell.ts:2",
+        "src/shop.ts:1",
         "src/shop.ts:2",
     ];
-    let store = "\"store\" is another name for a default export, given in src/sell.ts:1";
+    let arrow = [
+        "src/arrow.ts:1",
+        "src/fly.ts:1",
+        "src/fly.ts:2",
+        "src/shoot.ts:1",
+        "src/shoot.ts:2",
+    ];
+    let client = [
+        "src/api2.ts:1",
+        "src/api2.ts:2",
+        "src/client.ts:1",
+        "src/web.ts:1",
+        "src/web.ts:2",
+    ];
+    let one = "\"one\" is another name for a default export, given in src/a.ts:1; ask where that";
+    // The files with the definitions are not open before they are asked about.
     let cases = [
+        (at("src/api.ts", 4, "plus"), &add[..], beside.clone(), ""),
+        (at("src/other.ts", 2, "build"), &make, json!({}), ""),
+        (at("src/sell.ts", 2, "store"), &shop, json!({}), ""),
+        (at("src/buy.ts", 2, "shop"), &shop, json!({}), ""),
+        (at("src/shoot.ts", 1, "shoot"), &arrow, json!({}), ""),
+        (at("src/shoot.ts", 2, "shoot"), &arrow, json!({}), ""),
+        (at("src/web.ts", 2, "Web"), &client, json!({}), ""),
         (
-            at("src/buy.ts", 2, "shop"),
-            &all[..],
-            json!({"src/shop.ts": [1]}),
-            "",
+            at("src/a.ts", 2, "one"),
+            &["src/a.ts:1", "src/a.ts:2"],
+            json!({}),
+            one,
         ),
-        (at("src/sell.ts", 2, "store"), &all[2..4], json!({}), store),
+        (at("src/core.ts", 1, "add"), &add, beside.clone(), ""),
+        (at("src/api.ts", 2, "add"), &add, beside, ""),
+        (at("src/core.ts", 4, "make"), &make, json!({}), ""),
+        (at("src/same.ts", 2, "make"), &make, json!({}), ""),
     ];
     answers(&bench, &cases).await;
-    // A second project has uses of it, so the definition is listed too.
-    let test = "import { add as plus } from '../src/core';\nplus(1);\n";
+
+    // A second project has uses too, under one more name.
+    let test = "import { add as sum } from '../src/core';\nimport Http from '../src/client';\n\
+                import shot from '../src/arrow';\nsum(1);\nnew Http('c');\nshot(3);\n";
     write(&bench.root.join("tests/core.test.ts"), test);
-    let answer = bench.ask("references", at("src/api.ts", 4, "plus")).await;
-    assert!(
-        places(items(&answer)).contains("src/core.ts:1"),
-        "{answer:#}"
-    );
-    let note = answer["note"].as_str().unwrap();
-    assert!(note.starts_with(plus), "{note}");
+    for (args, all, lines) in [
+        (at("src/api.ts", 4, "plus"), &add[..], [1, 4]),
+        (at("src/web.ts", 2, "Web"), &client, [2, 5]),
+        (at("src/shoot.ts", 2, "shoot"), &arrow, [3, 6]),
+    ] {
+        let answer = bench.ask("references", args).await;
+        let mut all: BTreeSet<String> = all.iter().map(|place| (*place).to_owned()).collect();
+        all.extend(lines.map(|line| format!("tests/core.test.ts:{line}")));
+        assert_eq!(places(items(&answer)), all, "{answer:#}");
+    }
 
     // It ends lines where nobody else does.
     write(
@@ -1894,7 +1921,7 @@ async fn real_typescript_follows_other_names_from_the_first_one_only() {
 
 #[tokio::test]
 #[ignore = "needs pyright-langserver"]
-async fn real_pyright_does_not_follow_other_names() {
+async fn real_pyright_lists_the_uses_under_every_name() {
     let config = "[tool.pyright]\ninclude = [\"src\"]\nextraPaths = [\"src\"]\n";
     let bill = "class Bill:\n    def total(self) -> int:\n        return 1\n\n\n\
                 def show(bill):\n    return bill.total()\n\n\nBill().total()\n";
@@ -1910,20 +1937,41 @@ async fn real_pyright_does_not_follow_other_names() {
         ("src/bill.py", bill),
         ("src/more.py", more),
         ("src/lines.py", "# a\rfirst = 1\nsecond = first\n"),
+        // It counts the byte order mark of a file that is not open.
+        ("src/fast.py", "\u{feff}def fast(x):\n    return x\n"),
+        (
+            "src/both.py",
+            "try:\n    from fast import fast as run\nexcept ImportError:\n    run = None\nrun(1)\n",
+        ),
+        ("src/direct.py", "from fast import fast\n\nfast(2)\n"),
+        (
+            "src/names.py",
+            "import fast as module\nimport json as text\n\nmodule.fast(3)\n",
+        ),
     ];
     let bench = with(&PYTHON, &files).await;
+    let tests = json!({"tests/test_pay.py": [1, 3]});
+    let beside = json!({"src/api.py": [3], "src/user.py": [1, 3], "tests/test_pay.py": [1, 3]});
+    let left_out = "left out tests/test_pay.py";
+    let charge = ["src/api.py:1", "src/core.py:1"];
     let pay = [
         "src/api.py:1",
         "src/api.py:3",
+        "src/core.py:1",
         "src/user.py:1",
         "src/user.py:3",
     ];
-    let tests = json!({"tests/test_pay.py": [1, 3]});
-    let beside = json!({"src/api.py": [3], "src/user.py": [1, 3], "tests/test_pay.py": [1, 3]});
-    let another =
-        "\"pay\" is another name for \"charge\", given in src/api.py:1; ask at \"charge\" there";
-    let left_out = "left out tests/test_pay.py";
-    let charge = ["src/api.py:1", "src/core.py:1"];
+    let fast = [
+        "src/both.py:2",
+        "src/both.py:4",
+        "src/both.py:5",
+        "src/direct.py:1",
+        "src/direct.py:3",
+        "src/fast.py:1",
+        "src/names.py:4",
+    ];
+    let module = "\"module\" is another name for \"fast\", given in src/names.py:1; ask at";
+    let text = "\"text\" is another name for \"json\", given in src/names.py:2; ask at";
     // A use through a value without a type, and those of a class below.
     let total = json!({"src/bill.py": [7], "src/more.py": [5, 9]});
     let cases = [
@@ -1934,8 +1982,33 @@ async fn real_pyright_does_not_follow_other_names() {
             left_out,
         ),
         (at("src/api.py", 1, "charge"), &charge, beside, left_out),
-        (at("src/user.py", 3, "pay"), &pay, tests.clone(), another),
         (at("src/user.py", 3, "pay"), &pay, tests, left_out),
+        // Also when it is given again beside the import.
+        (
+            at("src/both.py", 2, "run"),
+            &fast,
+            json!({"src/names.py": [1]}),
+            "",
+        ),
+        (
+            at("src/both.py", 5, "run"),
+            &fast,
+            json!({"src/names.py": [1]}),
+            "",
+        ),
+        // Where a module begins is no name to ask about.
+        (
+            at("src/names.py", 4, "module"),
+            &["src/names.py:1", "src/names.py:4"],
+            json!({}),
+            module,
+        ),
+        (
+            at("src/names.py", 2, "text"),
+            &["src/names.py:2"],
+            json!({}),
+            text,
+        ),
         (
             at("src/bill.py", 2, "total"),
             &["src/bill.py:2", "src/bill.py:10"],
@@ -1962,8 +2035,13 @@ async fn real_rust_analyzer_takes_another_name_for_the_first_one() {
     let files = [
         ("Cargo.toml", ONE_CRATE),
         ("Cargo.lock", ONE_CRATE_LOCK),
-        ("src/lib.rs", "pub mod api;\npub mod core;\npub mod user;\n"),
+        ("src/lib.rs", "pub mod api;\npub mod core;\npub mod more;\npub mod user;\n"),
         ("src/core.rs", core),
+        (
+            "src/more.rs",
+            "use crate::api::pay as fee;\nuse std::cmp::max as most;\npub fn three() {\n    fee(3);\n    \
+             most(1, 2);\n}\n",
+        ),
         ("src/api.rs", "pub use crate::core::charge as pay;\npub fn one() {\n    pay(1);\n}\n"),
         (
             "src/user.rs",
@@ -1973,11 +2051,21 @@ async fn real_rust_analyzer_takes_another_name_for_the_first_one() {
     ];
     let bench = with(&RUST, &files).await;
     let charge = ["src/api.rs:1", "src/core.rs:7"];
-    let beside = json!({"src/api.rs": [3], "src/core.rs": [13], "src/user.rs": [1, 4]});
-    let pay = json!({"src/api.rs": [3], "src/user.rs": [1, 4]});
+    // The same for each of its names, also for one that is given to another one.
+    let beside = json!({
+        "src/api.rs": [3], "src/core.rs": [13], "src/more.rs": [1, 4], "src/user.rs": [1, 4],
+    });
     let cases = [
-        (at("src/core.rs", 7, "charge"), &charge[..], beside, ""),
-        (at("src/user.rs", 4, "pay"), &charge, pay, ""),
+        (
+            at("src/core.rs", 7, "charge"),
+            &charge[..],
+            beside.clone(),
+            "",
+        ),
+        (at("src/user.rs", 4, "pay"), &charge, beside.clone(), ""),
+        (at("src/api.rs", 1, "pay"), &charge, beside.clone(), ""),
+        (at("src/more.rs", 1, "pay"), &charge, beside.clone(), ""),
+        (at("src/more.rs", 4, "fee"), &charge, beside, ""),
         (
             at("src/core.rs", 8, "count"),
             &["src/core.rs:7", "src/core.rs:8"],

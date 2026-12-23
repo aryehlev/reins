@@ -225,7 +225,7 @@ that cannot be asked is named in the note, and the others still answer.
 | `complete` | always | `true`: the server has read the project, and nothing is known to be missing except what `more` says. `also_in` can still name lines to look at: see [below](#complete-and-also_in). |
 | `note` | when `complete` is `false` | Why, and what to do instead |
 | `more` | when it is `true` | The list was cut at `limit`, or at 54 KiB together with `also_in` |
-| `also_in` | references, when there are such lines | Up to 20 files with lines that have the name as a whole word but no place, also none that was cut: `path`, up to 10 `lines`, and `more` (`true`) when the file has others |
+| `also_in` | references, when there are such lines | Up to 20 files with lines that have the name as a whole word and are not in `locations`, nor were cut from it: `path`, up to 10 `lines`, and `more` (`true`) when the file has others |
 | `also_in_count` | when not all of these are listed | How many there are |
 | `revision` | always | The revision of the workspace that the answer is about |
 
@@ -240,7 +240,10 @@ that cannot be asked is named in the note, and the others still answer.
 - A `text` is cut at 200 characters, a message at 1000, a name at 200, a note at 1000.
 - `kind` is the name that the protocol has for it: `function`, `struct`, `class`, `method`, `enum member`, ... For a
   `query`, the TypeScript server gives its own names: `const`, `let`, `type`, `alias`, `getter`, ...
-- References include the definition.
+- References include the definition. An import or export can give a thing another name, as in
+  `from core import charge as pay`. You can ask about any of its names. The TypeScript server lists the uses of all of
+  them, `pyright` those of the first name and of the one you asked about, and `rust-analyzer` those of the first name.
+  Lines with the others are in [`also_in`](#complete-and-also_in).
 
 ### `complete` and `also_in`
 
@@ -254,10 +257,7 @@ be on a line of `also_in`. **So look at the lines of `also_in` before you rename
 - A line of `locations` is not listed, even if it has the name twice, or if `limit` cut it from the list.
 - At most 20 files are listed, and 10 lines of each. `more: true` says that the file has others. `also_in_count` counts
   the files when not all are listed.
-- An import or export can give a thing another name with `as` (Python, TypeScript, JavaScript, Rust). That name is
-  looked for too, when the line that gives it is a place of the answer. This is one step, and at most five names: a name
-  that is given to the new name is not looked for. A default import under another name (`import b from "./a"`) is not
-  looked for either. Search for the imports of the file.
+- Lines with another name that an import or export gives the symbol are listed too. At most six names are looked for.
 - `also_in` does not make `complete` false.
 - Looked at are the files that the server handles, for TypeScript also `.vue`, `.svelte`, `.astro`, `.html` and `.mdx`,
   for Python also `.ipynb` and `.pyx`. A file that is larger than 2 MiB is listed without lines and with `more: true`.
@@ -283,9 +283,10 @@ be on a line of `also_in`. **So look at the lines of `also_in` before you rename
   `rust-analyzer` finds in the file of `path` is not listed. The answer is not complete, and the note quotes the error.
   Either the server is wrong, or cargo does not build the file. Without `path` nothing is said of such a file.
 - **Code behind a cargo feature that is off is not checked.** That is an example or test whose `required-features` are
-  off, or a function behind `#[cfg(feature = "...")]`. `rust-analyzer` finds some errors there by itself, but not a call
-  of a function that is gone: the list is then empty and `complete` is `true`. To check such code, switch the features
-  on in the settings of the server: `"initialization_options": {"cargo": {"features": "all"}}`.
+  off, or a function behind `#[cfg(feature = "...")]`. In the example or test `rust-analyzer` finds some errors by
+  itself, but not a call of a function that is gone. In the function it finds none. The list is then empty and
+  `complete` is `true`. To check such code, switch the features on in the configuration of the server:
+  `"initialization_options": {"cargo": {"features": "all"}}`.
 - **One check at a time.** A second call joins the check that is running. A change of the files ends it, and the call
   starts another. When nothing has changed, the last result is used.
 - **Many files.** Without `path`, at most 200 files are asked about for each server that is asked file by file, the
@@ -348,11 +349,8 @@ see. Such uses are:
   comment;
 - a call of a method through its trait, interface or base class, or of one that overrides it: ask about the method there
   too;
-- a use behind another name that the server does not follow: `pyright` and `rust-analyzer` do not count the uses of a
-  name given with `as`;
-- in TypeScript, a use under a third name, when two things come together: you ask at a name that a file passes on under
-  the name of the definition (`export { default as Button } from "./Button"`), and a second project uses it too. Ask
-  where it is defined;
+- in Python and Rust, a use under [another name](#answers). It is in `also_in`;
+- in JavaScript, a use behind `require` or `module.exports`, when the name is another one there;
 - a use through text, such as reflection or `getattr`;
 - a use in a file that is not in the language of the server, such as a `.vue` file;
 - a use behind an import that the server cannot resolve. For Go the answer is not complete then, and the note names the
@@ -387,7 +385,7 @@ Each begins with the name of the server, unless it says otherwise. `...` stands 
 | `cargo check could not run (...)` | The same. The text is cargo's. |
 | `cargo does not check code that depends on a crate with errors (...)` | Correct the error that it names, and ask again. |
 | `cargo finds no error, but the server does in line N (...)` | Look at the line. Run a check that builds the file. |
-| `"..." is another name for "...", given in ...; ask at "..." there for all uses` | The server lists only the uses of the name that you asked about. Ask at the first name, in the line that the note names. For a default export: ask where it is defined. |
+| `"..." is another name for "...", given in ...; ask at "..." there for all uses` | What it is another name for could not be asked about, so only the uses of this name are listed. Ask at the first name, in the line that the note names. For a default export: ask where it is defined. |
 | `also ends a line at a character that is in this file before the symbol, ...` | `pyright` and TypeScript. Search, or remove the character: see [lines](#answers). |
 | `lists at most N symbols for a name` | Ask with more of the name. |
 | `N files were left out; ask about them with path` | Ask about them with `path`. |
@@ -423,9 +421,9 @@ answer is about this state, and `revision` names it.
 
 How newly installed packages are noticed:
 
-- **TypeScript**: by `node_modules` of the workspace directory, of the projects, of 50 other directories with a
-  `package.json`, and of the directories above the workspace. A package that is written by hand into a
-  scope that is there, such as `node_modules/@types`, or over one that is there, is not noticed. Change a file in
+- **TypeScript**: by `node_modules` of the workspace directory, of the projects, of up to 1000 other directories with
+  a `package.json`, and of the directories above the workspace. A package that is written by hand into a scope that is
+  there, such as `node_modules/@types`, or over one that is there, is not noticed. Change a file in
   `node_modules` itself, or start your program again.
 - **Python**: by the `site-packages` of
   - the virtual environments directly in the workspace directory or in the directory of a project (one with

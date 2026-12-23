@@ -15,6 +15,9 @@ use crate::projects::{file_name, parent};
 use crate::session::Session;
 use crate::sync::{Files, MAX_PROJECTS};
 
+/// In how many directories with a `package.json` packages are looked for.
+const MAX_PACKAGES: usize = 1000;
+
 /// What one installation has: a directory changes when something is added to it.
 pub(crate) type Installed = Vec<Option<SystemTime>>;
 
@@ -27,7 +30,7 @@ impl Session {
             let packages = packages.filter(|(_, name)| *name == "package.json");
             let first: BTreeSet<&str> = projects.iter().map(String::as_str).chain([""]).collect();
             let others: BTreeSet<&str> = packages.map(|(dir, _)| dir).collect();
-            let others = others.difference(&first).take(MAX_PROJECTS);
+            let others = others.difference(&first).take(MAX_PACKAGES);
             let dirs = first.iter().chain(others).map(|dir| root.join(dir));
             // Packages are looked for in the directories above, too.
             let dirs = dirs.chain(root.ancestors().skip(1).map(Path::to_owned));

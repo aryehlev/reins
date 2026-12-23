@@ -1,6 +1,6 @@
 //! The four tools.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +35,8 @@ pub(crate) const MAX_LIMIT: u64 = 1000;
 const MAX_LINE: u64 = i32::MAX as u64;
 /// How many names of one symbol are looked for.
 const MAX_NAMES: usize = 6;
+/// The ends of the files that only declare what is written elsewhere.
+const DECLARATIONS: [&str; 3] = [".d.ts", ".d.mts", ".d.cts"];
 /// What is left of a call's deadline when the waiting ends, for the answer that says so.
 const MARGIN: Duration = Duration::from_secs(2);
 
@@ -317,8 +319,9 @@ impl CodeTool {
             "textDocument/definition"
         };
         let word = word_at(text, byte, marks);
+        let mut words = vec![word.to_owned()];
         let mut named = match wide && !word.is_empty() {
-            true => turn.having(|text| mentions(text, &[word], marks)).await?,
+            true => turn.having(|text| mentions(text, &words, marks)).await?,
             false => Vec::new(),
         };
         let mut missed = turn.missed(named.iter().map(|(path, _)| *path)).await?;
@@ -326,15 +329,36 @@ impl CodeTool {
         let spots = answer.as_ref().map(|answer| turn.locations(answer));
         let mut spots = spots.unwrap_or_default();
 
-        let places: BTreeSet<_> = spots.iter().filter_map(Spot::inside).collect();
-        let (words, origins) = names(word, &named, &places);
-        if words.len() > 1 {
-            let known: BTreeSet<&String> = named.iter().map(|(path, _)| *path).collect();
-            named = turn.having(|text| mentions(text, &words, marks)).await?;
-            let paths = named.iter().map(|(path, _)| *path);
-            let new = paths.filter(|path| !known.contains(path));
-            missed.extend(turn.missed(new).await?);
+        let mut another = None;
+        if wide && !word.is_empty() && !spots.is_empty() {
+            let origin = names(&mut words.clone(), &named, &spots, None);
+            let (names, all) =
+                by_definition(&turn, word, params, marks, origin.is_some(), &mut spots).await?;
+            words.extend(names.into_iter().filter(|name| name != word));
+            // A server that lists what is outside of the workspace follows the name to there.
+            let inside = spots.iter().all(|spot| spot.inside().is_some());
+            another = origin
+                .filter(|_| !all && inside)
+                .map(|origin| origin.note(word));
         }
+        // An import among the places can give one more name to look for.
+        let counts_first_only = (server.traits.projects == Projects::Cargo).then_some(path);
+        let mut known = 1;
+        loop {
+            if words.len() > known {
+                known = words.len();
+                let before: BTreeSet<&String> = named.iter().map(|(path, _)| *path).collect();
+                named = turn.having(|text| mentions(text, &words, marks)).await?;
+                let paths = named.iter().map(|(path, _)| *path);
+                let new = paths.filter(|path| !before.contains(path));
+                missed.extend(turn.missed(new).await?);
+            }
+            names(&mut words, &named, &spots, counts_first_only);
+            if words.len() == known {
+                break;
+            }
+        }
+        let places: BTreeSet<_> = spots.iter().filter_map(Spot::inside).collect();
         let also_in = named.into_iter().filter_map(|(path, found)| {
             let Some(Mentions { mut lines, .. }) = found else {
                 return Some(beside(path, None));
@@ -343,28 +367,24 @@ impl CodeTool {
             (!lines.is_empty()).then(|| beside(path, Some(&lines)))
         });
         let also_in = also_in.collect();
-        let another = match spots.iter().all(|spot| spot.inside().is_some()) {
-            true => another_name(&turn, word, &origins, &places, params, marks).await?,
-            false => None,
-        };
         let mut before = lines(&content);
         before.truncate(line);
         before.push(&text[..byte]);
         let moved = moved(server, &before);
-        if let (Err(Stop::Failed(_)), Some(note)) = (&answer, &moved) {
-            // Its line may be shorter than the place that is asked about.
-            return Err(Stop::Note(note.clone()));
-        }
         let mut note = if spots.is_empty() && !turn.covers(path).await? {
             Some(turn.left_out(path))
         } else {
-            answer?;
+            match answer {
+                // Its line may be shorter than the place that is asked about.
+                Err(Stop::Failed(_)) if moved.is_some() && turn.session().end().is_none() => {}
+                answer => drop(answer?),
+            }
             turn.note(wide).or_else(|| turn.without(&missed))
         };
         if wide && note.is_none() {
             note = turn.apart(&spots);
         }
-        if spots.is_empty() && note.is_none() {
+        if spots.is_empty() && note.is_none() && moved.is_none() {
             // It is a name of something, if only of itself.
             let (name, symbol) = (&server.name, cut(target.symbol, 100));
             let what = "finds nothing for";
@@ -602,76 +622,138 @@ fn moved(server: &Server, before: &[&str]) -> Option<String> {
     })
 }
 
-/// The lines that give a symbol another name, with the one it has there before.
-type Origins<'a> = BTreeMap<(&'a str, usize), String>;
-
-/// What the imports and exports among `places` call a symbol, for which `word` is looked for in the
-/// files `named`: `word` and the names that are given to it, and the lines that give it `word`.
-fn names<'a>(
-    word: &str,
-    named: &[(&'a String, Option<Mentions>)],
-    places: &BTreeSet<(&str, usize)>,
-) -> (Vec<String>, Origins<'a>) {
-    let (mut words, mut origins) = (vec![word.to_owned()], BTreeMap::new());
-    for (path, found) in named {
-        let renames = found.iter().flat_map(|found| &found.renames);
-        for (line, from, to) in renames.filter(|(line, ..)| places.contains(&(path, *line))) {
-            if to == word {
-                origins.insert((path.as_str(), *line), from.clone());
-            } else if words.len() < MAX_NAMES && !words.contains(to) {
-                words.push(to.clone());
-            }
-        }
-    }
-    (words, origins)
+/// The line of an import or an export that gives a symbol the name that is asked about.
+struct Origin {
+    path: String,
+    line: usize,
+    /// What it is called before: `default` for a default export.
+    from: String,
 }
 
-/// The note for an answer about `word` when that is another name for something and the server lists
-/// only the uses of this name. `params` is where it is asked about.
-async fn another_name(
-    turn: &Turn,
-    word: &str,
-    origins: &Origins<'_>,
-    places: &BTreeSet<(&str, usize)>,
-    params: Value,
-    marks: &str,
-) -> Result<Option<String>, ErrorObject> {
-    let Some(((at, line), first)) = origins.first_key_value() else {
-        return Ok(None);
-    };
-    let default = first == "default";
-    // A server that follows the name lists the definition of what it stands for.
-    let defined = turn.ask("textDocument/definition", params).await;
-    let defined = turn.locations(&defined.unwrap_or_default());
-    let follows = turn.session().server.traits.projects != Projects::TypeScript;
-    let mut lines = Lines::new(turn);
-    for spot in &defined {
-        let Some((path, line)) = spot.inside() else {
-            continue;
+impl Origin {
+    /// The note for an answer that has only the uses of the name `word`.
+    fn note(&self, word: &str) -> String {
+        let (what, there) = match &self.from[..] {
+            "default" => (
+                "a default export".to_owned(),
+                "where that is defined".to_owned(),
+            ),
+            from => (format!("{from:?}"), format!("at {from:?} there")),
         };
-        if places.contains(&(path, line)) {
-            // The one for TypeScript lists it also because another project has uses of it. It
-            // follows the name of the definition, and any for a default export without a name.
-            let named = lines.word(spot, marks).await?;
-            if follows || named == word || (default && named == "export") {
-                return Ok(None);
-            }
-        } else if default && places.iter().any(|(listed, _)| *listed == path) {
-            // The export is a line of its own.
-            return Ok(None);
+        let (path, line) = (&self.path, self.line + 1);
+        format!(
+            "{word:?} is another name for {what}, given in {path}:{line}; ask {there} for all uses"
+        )
+    }
+}
+
+/// Add to `words`, the names of a symbol, those that the imports and exports among its places
+/// `spots` give it. `named` is where the words are in the text. Returned is what gives it the first
+/// one.
+///
+/// `rust-analyzer` counts only the uses of the name that is in the definition, whichever it is asked
+/// about. So with it, for a question about the file `asked`, the names are followed from the text
+/// alone, and in both directions.
+fn names(
+    words: &mut Vec<String>,
+    named: &[(&String, Option<Mentions>)],
+    spots: &[Spot],
+    asked: Option<&str>,
+) -> Option<Origin> {
+    let places: BTreeSet<_> = spots.iter().filter_map(Spot::inside).collect();
+    let renames = named.iter().flat_map(|(path, found)| {
+        let renames = found.iter().flat_map(|found| &found.renames);
+        renames.map(move |(line, from, to)| (*path, *line, from, to))
+    });
+    let origin = renames.clone().find(|(path, line, _, to)| {
+        **to == words[0] && (places.contains(&(*path, *line)) || asked == Some(&path[..]))
+    });
+    for (path, line, from, to) in renames {
+        // The definition has another name than the first one, or none of the others.
+        let given = match *from == words[0] {
+            true => origin.is_some(),
+            false => words.contains(from) || (*to == words[0] && asked == Some(&path[..])),
+        };
+        if !(places.contains(&(path, line)) || (asked.is_some() && given)) {
+            continue;
+        }
+        let name = match asked.is_some() && words.contains(to) {
+            true => from,
+            false => to,
+        };
+        if words.len() < MAX_NAMES && !words.contains(name) {
+            words.push(name.clone());
         }
     }
-    let (what, there) = match &first[..] {
-        "default" => (
-            "a default export".to_owned(),
-            "where that is defined".to_owned(),
-        ),
-        _ => (format!("{first:?}"), format!("at {first:?} there")),
+    origin.map(|(path, line, from, _)| Origin {
+        path: path.clone(),
+        line,
+        from: from.clone(),
+    })
+}
+
+/// Add to `spots`, the references to a symbol, those that the server lists where the symbol is
+/// defined. Asked about another name of it, a server can list only the uses of that name, or only
+/// those of one project. `renamed` is whether the text shows that it is another name, and `params`
+/// where it is. Returned are the names it has there, and whether that is all it stands for.
+async fn by_definition(
+    turn: &Turn,
+    word: &str,
+    params: Value,
+    marks: &str,
+    renamed: bool,
+    spots: &mut Vec<Spot>,
+) -> Result<(Vec<String>, bool), Stop> {
+    let projects = turn.session().server.traits.projects;
+    let typescript = projects == Projects::TypeScript;
+    match projects {
+        // They find what a name stands for by themselves.
+        Projects::Cargo | Projects::Go => return Ok((Vec::new(), true)),
+        Projects::TypeScript | Projects::Python => {}
+        Projects::Root if renamed => {}
+        Projects::Root => return Ok((Vec::new(), true)),
+    }
+    // A server that cannot do this has still answered the question itself.
+    let known = |stop| match stop {
+        Stop::Failed(_) if turn.session().end().is_none() => Ok(()),
+        Stop::Note(_) if Instant::now() < turn.until => Ok(()),
+        stop => Err(stop),
     };
-    let line = line + 1;
-    Ok(Some(format!(
-        "{word:?} is another name for {what}, given in {at}:{line}; ask {there} for all uses"
-    )))
+    let defined = match turn.ask("textDocument/definition", params).await {
+        Ok(answer) => turn.ranges(&answer),
+        Err(stop) => known(stop).map(|()| Vec::new())?,
+    };
+    // The others the server for TypeScript gives are signatures: a constructor, or the type of a
+    // function.
+    let most = if typescript { 1 } else { defined.len() };
+    let (mut names, mut all) = (Vec::new(), !defined.is_empty());
+    let mut lines = Lines::new(turn);
+    for range in &defined[..most.min(defined.len())] {
+        let place = lines.defined(range, marks).await?;
+        let (Some((character, name)), Some((path, line))) = (place, range.0.inside()) else {
+            all = false;
+            continue;
+        };
+        if name == word && spots.contains(&range.0) {
+            // It has followed the name.
+            continue;
+        }
+        // What is declared there can stand for many files: `declare module "*.css"`.
+        if typescript && DECLARATIONS.iter().any(|end| path.ends_with(end)) {
+            all = false;
+            continue;
+        }
+        let more = match turn.references(path, line, character).await {
+            Ok(more) => more,
+            Err(stop) => known(stop).map(|()| Vec::new())?,
+        };
+        all &= !more.is_empty();
+        spots.extend(more);
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok((names, all))
 }
 
 /// The symbols one server finds for `query`.

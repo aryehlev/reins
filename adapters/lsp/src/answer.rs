@@ -8,7 +8,7 @@ use reins_protocol::ErrorObject;
 use serde_json::{json, Value};
 
 use crate::ask::Turn;
-use crate::text::{cut, lines, shown, to_column, word_at, word_of};
+use crate::text::{cut, lines, shown, to_character, to_column, word_at, word_of};
 
 /// The most the lists of an answer may take, as JSON. The rest of it stays below 6 KiB.
 const MAX_ITEMS_BYTES: usize = 54 * 1024;
@@ -220,18 +220,38 @@ impl<'a> Lines<'a> {
         })
     }
 
-    /// The word at `spot`, which is in the workspace.
-    pub async fn word(&mut self, spot: &Spot, marks: &str) -> Result<String, ErrorObject> {
+    /// Where to ask a server about what is defined from `start` to `end`: the character, and the
+    /// name that is there. A default export without a name is known at its `default`. `None` for a
+    /// place outside of the workspace, a whole file and other code without a name.
+    pub async fn defined(
+        &mut self,
+        (start, end): &(Spot, Spot),
+        marks: &str,
+    ) -> Result<Option<(usize, String)>, ErrorObject> {
         let utf8 = self.turn.session().link().utf8;
-        let Some((path, number)) = spot.inside() else {
-            return Ok(String::new());
+        let Some((path, number)) = start.inside() else {
+            return Ok(None);
         };
         let text = lines(self.text(path).await?);
         let line = text.get(number).copied().unwrap_or_default();
-        let column = to_column(line, spot.character, utf8);
+        let column = to_column(line, start.character, utf8);
         let byte = line.char_indices().nth(column - 1);
-        let byte = byte.map_or(line.len(), |(byte, _)| byte);
-        Ok(word_at(line, byte, marks).to_owned())
+        let word = word_at(line, byte.map_or(line.len(), |(byte, _)| byte), marks);
+        let units = |part: &str| to_character(part, part.len(), utf8);
+        let length = end.character.checked_sub(start.character);
+        if start.line == end.line && !word.is_empty() && length == Some(units(word)) {
+            // In its middle, as every symbol.
+            let half = word.char_indices().nth(word.chars().count() / 2);
+            let half = &word[..half.map_or(0, |(at, _)| at)];
+            return Ok(Some((start.character + units(half), word.to_owned())));
+        }
+        const EXPORT: &str = "export ";
+        let export = line.trim_start().strip_prefix(EXPORT);
+        let default = export.is_some_and(|export| word_at(export, 0, marks) == "default");
+        Ok((default && start < end).then(|| {
+            let at = line.len() - line.trim_start().len() + EXPORT.len();
+            (to_character(line, at, utf8), String::new())
+        }))
     }
 
     pub async fn location(&mut self, spot: &Spot) -> Result<Value, ErrorObject> {

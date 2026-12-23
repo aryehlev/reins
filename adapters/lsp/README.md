@@ -124,7 +124,7 @@ the executor a [launcher](../../docs/reference/tools.md#the-launcher): it ends t
 | Tool | The model gives | The answer has |
 |---|---|---|
 | `code.definition` | `path`, `line`, `symbol` | Where the name on this line is defined |
-| `code.references` | `path`, `line`, `symbol` | Where this name is used and defined |
+| `code.references` | `path`, `line`, `symbol` | Where the thing with this name is used and defined |
 | `code.symbols` | `path` or `query` | The names that a file defines, or all names that contain a text |
 | `code.diagnostics` | `path`, or nothing | The errors and warnings in a file, or in the whole project. For a proof use a [check](../../docs/reference/tools.md#checks). |
 
@@ -169,7 +169,7 @@ The model gets these messages. You find them in the events of the run.
 | `... is not installed` | Its directory must be on the `PATH` with which your program runs. `go install` writes to `~/go/bin`. |
 | `policy denied ...` | Give the agent a policy that allows the tool. |
 | `the grants do not cover exec` | Grant `exec`, to the agent and to the workspace. The tools need it because a language server can run code of your project, such as a build script. |
-| `... cannot be started` | Run the command by hand, in the project. A healthy server waits until you press Ctrl-C. A broken one ends and says why. [The log](../../docs/reference/lsp.md#the-log) has that text too. If the project has a `rust-toolchain.toml`, run the `rustup` command from the first table in its directory. |
+| `... cannot be started` | Run the command by hand, in the project. A healthy server waits until you press Ctrl-C. A broken one ends and says why. [The log](../../docs/reference/lsp.md#the-log) has that text too. If the project has a `rust-toolchain.toml`, go to its directory and run the `rustup` command from the first table there. |
 | `... is still loading the project` | Ask again, or raise [`wait_ms`](../../docs/reference/lsp.md#options). |
 | `... reports a problem` | Often a dependency is missing, because Reins starts the servers for Rust and Go offline. Run `cargo fetch` or `go mod download`, or [allow downloads](../../docs/reference/lsp.md#dependencies). |
 | Empty answers, or an error at every import | The server lacks files. A disposable copy has no files that Git ignores, such as `node_modules`: [copy them too](../../docs/reference/tools.md#options), or use a `local` workspace as above. For C++ it can be `compile_commands.json`. |
