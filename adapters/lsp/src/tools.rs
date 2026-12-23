@@ -180,7 +180,10 @@ impl CodeTool {
         };
         let mut answer = match answer {
             Ok(answer) => answer,
-            Err(Stop::Failed(error)) => return Err(error),
+            Err(Stop::Failed(mut error)) => {
+                self.advise(&path, &mut error.message);
+                return Err(error);
+            }
             Err(Stop::Note(note)) => Answer {
                 list: self.list(),
                 items: Vec::new(),
@@ -190,20 +193,25 @@ impl CodeTool {
                 revision: subject.workspace.revision().await?,
             },
         };
-        // A search by text finds no errors, and an outline needs no other file.
-        const SEARCH: [&str; 2] = ["use workspace.search instead", "use workspace.search"];
-        let (instead, search) = match (self.question, &path) {
-            (Question::Diagnostics, _) => ("; only a check shows all errors", &SEARCH[..]),
-            (Question::Symbols, Some(_)) => ("", &[][..]),
-            _ => return Ok(answer),
-        };
         if let Some(note) = &mut answer.note {
-            *note = note.replace(LATER, "ask again later");
-            for end in [INSTEAD, AGAIN].iter().chain(search) {
-                *note = note.replace(&format!("; {end}"), instead);
-            }
+            self.advise(&path, note);
         }
         Ok(answer)
+    }
+
+    /// Make the advice in `text` fit this question: a search by text finds no errors, and an
+    /// outline needs no other file.
+    fn advise(&self, path: &Option<String>, text: &mut String) {
+        const SEARCH: [&str; 2] = ["use workspace.search instead", "use workspace.search"];
+        let (instead, search) = match (self.question, path) {
+            (Question::Diagnostics, _) => ("; only a check shows all errors", &SEARCH[..]),
+            (Question::Symbols, Some(_)) => ("", &[][..]),
+            _ => return,
+        };
+        *text = text.replace(LATER, "ask again later");
+        for end in [INSTEAD, AGAIN].iter().chain(search) {
+            *text = text.replace(&format!("; {end}"), instead);
+        }
     }
 
     fn list(&self) -> &'static str {
@@ -314,7 +322,7 @@ impl CodeTool {
             false => Vec::new(),
         };
         let mut missed = turn.missed(named.iter().map(|(path, _)| *path)).await?;
-        let answer = turn.ask(method, params).await;
+        let answer = turn.ask(method, params.clone()).await;
         let spots = answer.as_ref().map(|answer| turn.locations(answer));
         let mut spots = spots.unwrap_or_default();
 
@@ -336,13 +344,17 @@ impl CodeTool {
         });
         let also_in = also_in.collect();
         let another = match spots.iter().all(|spot| spot.inside().is_some()) {
-            true => another_name(&turn, word, &origins, &places, marks).await?,
+            true => another_name(&turn, word, &origins, &places, params, marks).await?,
             false => None,
         };
         let mut before = lines(&content);
         before.truncate(line);
         before.push(&text[..byte]);
         let moved = moved(server, &before);
+        if let (Err(Stop::Failed(_)), Some(note)) = (&answer, &moved) {
+            // Its line may be shorter than the place that is asked about.
+            return Err(Stop::Note(note.clone()));
+        }
         let mut note = if spots.is_empty() && !turn.covers(path).await? {
             Some(turn.left_out(path))
         } else {
@@ -614,29 +626,38 @@ fn names<'a>(
     (words, origins)
 }
 
-/// The note for an answer about `word` when that is another name for something, and `places` has
-/// only this name: a server that follows it also lists a place with the first name.
+/// The note for an answer about `word` when that is another name for something and the server lists
+/// only the uses of this name. `params` is where it is asked about.
 async fn another_name(
     turn: &Turn,
     word: &str,
     origins: &Origins<'_>,
     places: &BTreeSet<(&str, usize)>,
+    params: Value,
     marks: &str,
 ) -> Result<Option<String>, ErrorObject> {
     let Some(((at, line), first)) = origins.first_key_value() else {
         return Ok(None);
     };
-    // `module.exports = a` is a default export too.
-    let shown = match &first[..] {
-        "default" => &["default", "exports"][..],
-        first => &[first],
-    };
-    let paths: BTreeSet<&str> = places.iter().map(|(path, _)| *path).collect();
-    for path in paths {
-        let text = turn.text(path).await?.unwrap_or_default();
-        let found = mentions(&text, shown, marks).unwrap_or_default();
-        let mut found = found.lines.iter().map(|line| (path, *line));
-        if found.any(|place| places.contains(&place) && !origins.contains_key(&place)) {
+    let default = first == "default";
+    // A server that follows the name lists the definition of what it stands for.
+    let defined = turn.ask("textDocument/definition", params).await;
+    let defined = turn.locations(&defined.unwrap_or_default());
+    let follows = turn.session().server.traits.projects != Projects::TypeScript;
+    let mut lines = Lines::new(turn);
+    for spot in &defined {
+        let Some((path, line)) = spot.inside() else {
+            continue;
+        };
+        if places.contains(&(path, line)) {
+            // The one for TypeScript lists it also because another project has uses of it. It
+            // follows the name of the definition, and any for a default export without a name.
+            let named = lines.word(spot, marks).await?;
+            if follows || named == word || (default && named == "export") {
+                return Ok(None);
+            }
+        } else if default && places.iter().any(|(listed, _)| *listed == path) {
+            // The export is a line of its own.
             return Ok(None);
         }
     }

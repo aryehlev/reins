@@ -8,7 +8,7 @@ answers are about the files as they are now, also right after the agent has chan
 
 ## Install a language server
 
-Reins does not bring any. Install the ones for your languages. Each program must be on your `PATH`.
+Reins does not include one. Install the ones for your languages. Each program must be on your `PATH`.
 
 | Language | Install it with | Reins starts |
 |---|---|---|
@@ -57,7 +57,7 @@ async def ask(project: str, model: reins.ModelBinding, question: str) -> None:
 ```
 
 `project` is the path of your project. [Choose a model](../../bindings/python/README.md#choose-a-model) says what to
-give as `model`. Go and TypeScript have the same tools in `tools`, and take the file like this:
+give as `model`. Go and TypeScript have the same tools in `tools`. Give them the settings file like this:
 
 - Go, in `reins.Config`: `Runtime: reins.Options{Args: []string{"--settings", "settings.json"}}`
 - TypeScript, in the options of `new Agent`: `runtime: { settings: "settings.json" }`
@@ -72,7 +72,7 @@ cargo add serde_json && cargo add tokio --features macros,rt-multi-thread
 ```
 
 [This small project](examples/shapes/src/lib.rs) has two methods named `area`: one of `Circle`, and one of `Square` on
-line 11. Where is the one of `Square` used?
+line 11. Where is `area` of `Square` used?
 
 ```rust
 use std::{error::Error, path::Path, sync::Arc};
@@ -85,7 +85,7 @@ use reins_protocol::host::ResultResult;
 use reins_tools::{DirWorkspaces, Executor};
 use serde_json::{from_value, json};
 
-/// `state` is a directory in which the engine keeps its files.
+/// `project` is an absolute path. `state` is a directory in which the engine keeps its files.
 pub async fn find_uses(project: &Path, state: &Path) -> Result<ResultResult, Box<dyn Error>> {
     let options: Options = from_value(json!({"servers": {"rust": {"preset": "rust-analyzer"}}}))?;
     let executor = Arc::new(Executor::new());
@@ -169,7 +169,7 @@ The model gets these messages. You find them in the events of the run.
 | `... is not installed` | Its directory must be on the `PATH` with which your program runs. `go install` writes to `~/go/bin`. |
 | `policy denied ...` | Give the agent a policy that allows the tool. |
 | `the grants do not cover exec` | Grant `exec`, to the agent and to the workspace. The tools need it because a language server can run code of your project, such as a build script. |
-| `... cannot be started` | Run the command by hand, in the project. A healthy server waits until you press Ctrl-C. A broken one ends and says why. [The log](../../docs/reference/lsp.md#the-log) has that text too. If the project has a `rust-toolchain.toml`, run the `rustup` command from above inside of it. |
+| `... cannot be started` | Run the command by hand, in the project. A healthy server waits until you press Ctrl-C. A broken one ends and says why. [The log](../../docs/reference/lsp.md#the-log) has that text too. If the project has a `rust-toolchain.toml`, run the `rustup` command from the first table in its directory. |
 | `... is still loading the project` | Ask again, or raise [`wait_ms`](../../docs/reference/lsp.md#options). |
 | `... reports a problem` | Often a dependency is missing, because Reins starts the servers for Rust and Go offline. Run `cargo fetch` or `go mod download`, or [allow downloads](../../docs/reference/lsp.md#dependencies). |
 | Empty answers, or an error at every import | The server lacks files. A disposable copy has no files that Git ignores, such as `node_modules`: [copy them too](../../docs/reference/tools.md#options), or use a `local` workspace as above. For C++ it can be `compile_commands.json`. |
@@ -177,8 +177,8 @@ The model gets these messages. You find them in the events of the run.
 ## Limits
 
 - **No sandbox.** A server has your permissions. Do not use one on code that you do not trust.
-- **Memory.** `rust-analyzer` takes about 3 GB for this repository, and each disposable copy of a project has a server
-  of its own. At most four run at once. One ends after 10 minutes without a question.
+- **Memory.** `rust-analyzer` takes 3 to 4 GB for this repository, and each disposable copy of a project has a server
+  of its own. At most four servers run at once. A server ends after 10 minutes without a question.
 - **Your system only.** Files for another system, tag or feature are not read. If one has the name, `complete` is
   `false`.
 - **Reading only.** There is no renaming and no formatting.

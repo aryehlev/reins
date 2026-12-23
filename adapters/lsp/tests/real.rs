@@ -590,6 +590,13 @@ impl Bench {
             assert!(!self.processes().is_empty(), "the mark is not found");
         }
         self.servers.stop().await;
+        // `gopls` starts a process that ends by itself, a moment after it.
+        for _ in 0..100 {
+            if self.processes().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert_eq!(self.processes(), [""; 0]);
     }
 
@@ -1832,6 +1839,47 @@ async fn real_typescript_follows_other_names_from_the_first_one_only() {
         ),
     ];
     answers(&bench, &cases).await;
+
+    // The export is a line of its own, and it follows the name of the definition only.
+    let shop = "const shop = 1;\nexport default shop;\n";
+    for (path, text) in [
+        ("src/shop.ts", shop),
+        ("src/buy.ts", "import shop from './shop';\nshop;\n"),
+        (
+            "src/sell.ts",
+            "import store from './shop';\nexport default store;\n",
+        ),
+    ] {
+        write(&bench.root.join(path), text);
+    }
+    let all = [
+        "src/buy.ts:1",
+        "src/buy.ts:2",
+        "src/sell.ts:1",
+        "src/sell.ts:2",
+        "src/shop.ts:2",
+    ];
+    let store = "\"store\" is another name for a default export, given in src/sell.ts:1";
+    let cases = [
+        (
+            at("src/buy.ts", 2, "shop"),
+            &all[..],
+            json!({"src/shop.ts": [1]}),
+            "",
+        ),
+        (at("src/sell.ts", 2, "store"), &all[2..4], json!({}), store),
+    ];
+    answers(&bench, &cases).await;
+    // A second project has uses of it, so the definition is listed too.
+    let test = "import { add as plus } from '../src/core';\nplus(1);\n";
+    write(&bench.root.join("tests/core.test.ts"), test);
+    let answer = bench.ask("references", at("src/api.ts", 4, "plus")).await;
+    assert!(
+        places(items(&answer)).contains("src/core.ts:1"),
+        "{answer:#}"
+    );
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.starts_with(plus), "{note}");
 
     // It ends lines where nobody else does.
     write(

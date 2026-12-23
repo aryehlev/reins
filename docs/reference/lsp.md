@@ -251,7 +251,7 @@ be on a line of `also_in`. **So look at the lines of `also_in` before you rename
 - `also_in` lists, by file, the lines that have the name as a whole word and that the server does not count as a use:
   `{"path": "a.py", "lines": [7, 11]}`. Such a line has another symbol of that name, a comment, a string, or a use that
   the server cannot see. Files of `locations` can be in it too.
-- A line with a place is not listed, also when it has the name twice or when `limit` cut the place.
+- A line of `locations` is not listed, even if it has the name twice, or if `limit` cut it from the list.
 - At most 20 files are listed, and 10 lines of each. `more: true` says that the file has others. `also_in_count` counts
   the files when not all are listed.
 - An import or export can give a thing another name with `as` (Python, TypeScript, JavaScript, Rust). That name is
@@ -281,8 +281,11 @@ be on a line of `also_in`. **So look at the lines of `also_in` before you rename
   can then be empty and `complete` be `true` although `cargo check` fails. Only a [check](tools.md#checks) shows them.
 - **What only the server takes for an error.** When `cargo check` finds no error anywhere, an error that only
   `rust-analyzer` finds in the file of `path` is not listed. The answer is not complete, and the note quotes the error.
-  Either the server is wrong, or cargo does not build the file, as with an example whose `required-features` are off.
-  Without `path` nothing is said of such a file.
+  Either the server is wrong, or cargo does not build the file. Without `path` nothing is said of such a file.
+- **Code behind a cargo feature that is off is not checked.** That is an example or test whose `required-features` are
+  off, or a function behind `#[cfg(feature = "...")]`. `rust-analyzer` finds some errors there by itself, but not a call
+  of a function that is gone: the list is then empty and `complete` is `true`. To check such code, switch the features
+  on in the settings of the server: `"initialization_options": {"cargo": {"features": "all"}}`.
 - **One check at a time.** A second call joins the check that is running. A change of the files ends it, and the call
   starts another. When nothing has changed, the last result is used.
 - **Many files.** Without `path`, at most 200 files are asked about for each server that is asked file by file, the
@@ -347,6 +350,9 @@ see. Such uses are:
   too;
 - a use behind another name that the server does not follow: `pyright` and `rust-analyzer` do not count the uses of a
   name given with `as`;
+- in TypeScript, a use under a third name, when two things come together: you ask at a name that a file passes on under
+  the name of the definition (`export { default as Button } from "./Button"`), and a second project uses it too. Ask
+  where it is defined;
 - a use through text, such as reflection or `getattr`;
 - a use in a file that is not in the language of the server, such as a `.vue` file;
 - a use behind an import that the server cannot resolve. For Go the answer is not complete then, and the note names the
@@ -355,8 +361,8 @@ see. Such uses are:
 - in Rust, a use in another crate that includes the same module file, such as `tests/common/mod.rs`;
 - in Python, a use in a file that `exclude` names but that a file of the project imports.
 
-Not listed in `also_in` are a second use on a line that has a place, and a use without the name. `code.symbols` with a
-`query` does not look into files that the server does not handle, and does not say so.
+`also_in` does not list a second use on a line of `locations`, or a use without the name. `code.symbols` with a `query`
+does not look into files that the server does not handle, and does not say so.
 
 ### All notes
 
@@ -407,6 +413,8 @@ Before every question the workspace is compared with what the server was told, b
 is told of every file that was changed, added, renamed or deleted, whether a tool, a command or a person did it. The
 answer is about this state, and `revision` names it.
 
+- When a file changes while a question is being answered, the answer can already have the new text. The next question is
+  right again.
 - Questions at the same time about the same state run together. A change waits until they are answered.
 - A server is started again when telling it is not enough: more than 500 files changed at once, a project came or went,
   a project file of `pyright` changed, a document that the server has open grew over 2 MiB or is not UTF-8 any more, or
@@ -415,8 +423,8 @@ answer is about this state, and `revision` names it.
 
 How newly installed packages are noticed:
 
-- **TypeScript**: by `node_modules` of the workspace directory, of the projects and of every directory with a
-  `package.json` (the first 50), and of the directories above the workspace. A package that is written by hand into a
+- **TypeScript**: by `node_modules` of the workspace directory, of the projects, of 50 other directories with a
+  `package.json`, and of the directories above the workspace. A package that is written by hand into a
   scope that is there, such as `node_modules/@types`, or over one that is there, is not noticed. Change a file in
   `node_modules` itself, or start your program again.
 - **Python**: by the `site-packages` of
@@ -454,8 +462,8 @@ The codes below reach the controller as they are. `reason` is `data.reason`.
 | The call was cancelled | `cancelled` |
 
 When a server is missing, cannot be started, exits or is stopped, the message ends with what the model can do instead,
-such as `use workspace.search instead`. When the server ran but did not get as far as an answer to `initialize`, the
-message says that what it wrote is in the log.
+such as `use workspace.search instead`, or for `code.diagnostics` `only a check shows all errors`. When the server ran
+but did not get as far as an answer to `initialize`, the message says that what it wrote is in the log.
 
 ### The log
 
@@ -622,7 +630,7 @@ repository. The dependencies were there. Your projects differ, so take this as t
 | References | 4.4 to 4.7 s | 0.2 to 1.1 s | 0.2 to 1.2 s | 0.4 to 0.6 s |
 | First diagnostics of everything | 25 s, 83 s with an empty `target` | 1.8 s, 5.3 s with empty caches | 16 s | 4.5 s |
 | Diagnostics after a change | 15 to 30 s | 1.2 to 2.7 s | 12.5 s | 3.9 s |
-| Memory | 2.7 to 3.2 GB | 108 to 294 MB | 217 to 765 MB | 307 to 447 MB |
+| Memory | 2.7 to 4.3 GB | 108 to 294 MB | 217 to 765 MB | 307 to 447 MB |
 
 - The Rust numbers are for names with more than 100 uses, and for a change in a crate that all others depend on.
 - A search for a name in Rust also asks for the outline of each built file with the text, about 25 ms each.

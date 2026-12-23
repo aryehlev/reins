@@ -206,6 +206,13 @@ struct Place {
     end: usize,
 }
 
+impl Place {
+    fn line_of<'a>(&self, server: &'a Server) -> &'a str {
+        let text = server.text(&self.path).unwrap();
+        text.lines().nth(self.line).unwrap()
+    }
+}
+
 impl Server {
     fn start(behaviour: Behaviour) -> Self {
         let test = TcpStream::connect(("127.0.0.1", behaviour.port)).unwrap();
@@ -755,7 +762,17 @@ impl Server {
                     return Ok(json!({"uri": "file:///outside/std.toy", "range": range}));
                 }
                 let all = method == "textDocument/references";
-                let found = self.mentions(&word, |defines| all || defines);
+                let mut found = self.mentions(&word, |defines| all || defines);
+                if found.is_empty() {
+                    // `def a b` defines `a`, and `b` stands for it. What `export default b` stands
+                    // for has no name.
+                    found = self.mentions(&word, |_| true);
+                    found.retain_mut(|place| {
+                        let line = place.line_of(self);
+                        place.start = if line.starts_with("def ") { 4 } else { 0 };
+                        place.start == 4 || line.starts_with("export default ")
+                    });
+                }
                 Ok(found.iter().map(|place| self.location(place)).collect())
             }
             "textDocument/completion" if self.behaviour.kind == Kind::Pyright => {

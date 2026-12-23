@@ -527,7 +527,7 @@ return reins.ChatOutput{
 ```
 
 The loop runs them and calls the model again. The last message of that call has the results: a block for each in
-`Blocks`, with `ToolUseID` (`"patch_1"` here), `Content` and `IsError`.
+`Blocks`, with `ToolUseID` (`"patch_1"` here), `Content` (JSON: a string, or a list of blocks) and `IsError`.
 
 `call.Model` and `call.Options` come from the run's binding, `call.Role` from the controller.
 

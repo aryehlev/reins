@@ -2215,6 +2215,13 @@ async fn packages_that_come_start_the_server_again() {
             modules,
             &format!("../{modules}"),
         ),
+        // A project counts before the many other directories.
+        (
+            Kind::TypeScript,
+            "node_modules",
+            "web/tsconfig.json",
+            &format!("web/{modules}"),
+        ),
         (
             Kind::Pyright,
             "venv",
@@ -2224,8 +2231,13 @@ async fn packages_that_come_start_the_server_again() {
     ] {
         let mut files = project(kind);
         files.push((".gitignore", ignored));
-        files.push((there, "old"));
+        files.push((there, "{}"));
         let bench = Bench::of(kind, &files).await;
+        if there == "web/tsconfig.json" {
+            for number in 0..60 {
+                bench.write(&format!("many/{number}/package.json"), "{}");
+            }
+        }
         write_old(&bench.root.join(packages).join("old.py"), "");
         let before = bench.workspace.revision().await.unwrap();
         for _ in 0..2 {
@@ -3691,8 +3703,17 @@ async fn a_note_about_problems_advises_no_search() {
     };
     let bench = Bench::new(behaviour, json!({"missing": {"rb": "ruby"}}), &files).await;
     let answer = bench.ask("diagnostics", json!({})).await.unwrap();
-    let missing = "missing could not be asked: no-such-server is not installed";
-    assert_eq!(note(&answer), format!("{missing}{check}"));
+    let missing = "no-such-server is not installed";
+    let said = format!("missing could not be asked: {missing}{check}");
+    assert_eq!(note(&answer), said);
+    let path = json!({"path": "c.rb"});
+    let error = bench.ask("diagnostics", path.clone()).await.unwrap_err();
+    assert_eq!(error.message, format!("{missing}{check}"));
+    let error = bench.ask("symbols", path).await.unwrap_err();
+    assert_eq!(
+        error.message,
+        format!("{missing}; use workspace.search instead")
+    );
 }
 
 // ----------------------------------------------------------------------------------------
@@ -3789,6 +3810,8 @@ async fn a_question_about_a_name_that_was_given_later_says_so() {
         ("e.ts", "import moan from a\n"),
         ("f.ts", "module.exports = def roar\n"),
         ("g.ts", "import roar from f\n"),
+        ("i.ts", "export default howl\n"),
+        ("j.ts", "import howl from i\n"),
     ];
     let bench = Bench::of(Kind::TypeScript, &files).await;
     let weep = "\"weep\" is another name for \"cry\", given in b.ts:2; ask at \"cry\" there for \
@@ -3807,23 +3830,42 @@ async fn a_question_about_a_name_that_was_given_later_says_so() {
         assert_eq!(note(&answer), said);
         assert!(!items(&answer).is_empty());
     }
-    // `yell` is no name for it, and what is behind the others is among the places.
+    // `yell` is no name for it, and the places of the others have the definition.
     bench.all("references", at("d.ts", 1, "yell")).await;
     bench.all("references", at("e.ts", 1, "moan")).await;
     bench.all("references", at("g.ts", 1, "roar")).await;
+    bench.all("references", at("j.ts", 1, "howl")).await;
     bench.all("references", at("b.ts", 2, "cry")).await;
-    // A server that follows the name lists what it stands for.
-    bench.write("h.ts", "use weep cry\n");
-    bench.all("references", at("b.ts", 4, "weep")).await;
+    // A line that also has the first name is not its definition. The server for TypeScript may even
+    // list that, and still not follow the name.
+    for text in ["use weep cry\n", "def cry weep\n"] {
+        bench.write("h.ts", text);
+        let answer = bench.ask("references", at("b.ts", 4, "weep")).await;
+        assert_eq!(note(&answer.unwrap()), weep, "{text}");
+    }
 
-    // Other reasons are said too.
-    let files = [("a.toy", "import cry as weep\nuse weep\n")];
-    let bench = Bench::of(Kind::Plain, &files).await;
-    let answer = bench.ask("references", at("a.toy", 2, "weep")).await;
-    let answer = answer.unwrap();
-    let said = note(&answer).split_once(". ").unwrap();
-    assert!(said.0.starts_with("\"weep\" is another name"), "{said:?}");
-    assert!(said.1.starts_with("toy gives no sign"), "{said:?}");
+    // Others follow a name when they list what it stands for.
+    for (kind, text, follows) in [
+        (Kind::Pyright, "", false),
+        (Kind::Pyright, "use weep cry\n", false),
+        (Kind::Pyright, "def cry weep\n", true),
+        (Kind::RustAnalyzer, "def cry weep\n", true),
+        (Kind::Plain, "", false),
+        (Kind::Plain, "def cry weep\n", true),
+    ] {
+        let bench = Bench::of(kind, &project(kind)).await;
+        let path = declaring(kind);
+        bench.write(path, &format!("import cry as weep\nuse weep\n{text}"));
+        let answer = bench.ask("references", at(path, 2, "weep")).await;
+        let answer = answer.unwrap();
+        let said = answer["note"].as_str().unwrap_or_default();
+        let another = said.starts_with("\"weep\" is another name");
+        assert_eq!(another, !follows, "{kind:?}, {text}: {said}");
+        // Other reasons are said too.
+        let unknown = said.contains("toy gives no sign");
+        assert_eq!(unknown, kind == Kind::Plain, "{kind:?}, {text}: {said}");
+        assert_eq!(answer["complete"], said.is_empty());
+    }
 }
 
 async fn a_line_end_that_only_the_server_knows_is_said() {
@@ -3853,6 +3895,16 @@ async fn a_line_end_that_only_the_server_knows_is_said() {
                     assert!(note(&answer).contains("also ends a line at a character"));
                 }
             }
+        }
+        // The server may fail because of it: this one does where no name is.
+        bench.write(&path, &format!("# a{end}b\na + b\n"));
+        let args = json!({"path": path, "line": 2, "symbol": "+"});
+        match bench.ask("definition", args).await {
+            Ok(answer) => {
+                assert!(known && items(&answer).is_empty(), "{kind:?} {end:?}");
+                assert!(note(&answer).contains("also ends a line at a character"));
+            }
+            Err(error) => assert!(!known, "{kind:?} {end:?}: {error:?}"),
         }
     }
 }

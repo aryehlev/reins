@@ -158,8 +158,9 @@ impl LanguageServers {
         Self::build(options, executor, None)
     }
 
-    /// As [`new`](Self::new). `log` is told when a server ends by itself, with the end of what it
-    /// wrote to its standard error; the errors of the tools do not contain that.
+    /// As [`new`](Self::new). `log` is told when a server cannot be started, ends by itself or is
+    /// stopped for a fault, with the end of what it wrote to its standard error. The errors of the
+    /// tools do not contain that.
     ///
     /// # Errors
     /// What is wrong with the options, and where.

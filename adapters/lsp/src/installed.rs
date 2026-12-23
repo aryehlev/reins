@@ -25,12 +25,10 @@ impl Session {
         let marks: Vec<PathBuf> = if traits.projects == Projects::TypeScript {
             let packages = files.keys().map(|path| (parent(path), file_name(path)));
             let packages = packages.filter(|(_, name)| *name == "package.json");
-            let dirs = projects.iter().map(String::as_str).chain([""]);
-            let dirs: BTreeSet<&str> = dirs.chain(packages.map(|(dir, _)| dir)).collect();
-            let dirs = dirs
-                .into_iter()
-                .take(MAX_PROJECTS)
-                .map(|dir| root.join(dir));
+            let first: BTreeSet<&str> = projects.iter().map(String::as_str).chain([""]).collect();
+            let others: BTreeSet<&str> = packages.map(|(dir, _)| dir).collect();
+            let others = others.difference(&first).take(MAX_PROJECTS);
+            let dirs = first.iter().chain(others).map(|dir| root.join(dir));
             // Packages are looked for in the directories above, too.
             let dirs = dirs.chain(root.ancestors().skip(1).map(Path::to_owned));
             let modules = dirs.map(|dir| dir.join("node_modules"));

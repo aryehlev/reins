@@ -12,7 +12,7 @@ use reins_protocol::host::ResultResult;
 use reins_tools::{DirWorkspaces, Executor};
 use serde_json::{from_value, json};
 
-/// `state` is a directory in which the engine keeps its files.
+/// `project` is an absolute path. `state` is a directory in which the engine keeps its files.
 pub async fn find_uses(project: &Path, state: &Path) -> Result<ResultResult, Box<dyn Error>> {
     let options: Options = from_value(json!({"servers": {"rust": {"preset": "rust-analyzer"}}}))?;
     let executor = Arc::new(Executor::new());

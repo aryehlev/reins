@@ -20,7 +20,7 @@ use crate::pool::Lease;
 use crate::preset::{Diagnostics, Open, Projects};
 use crate::session::lock;
 use crate::sync::{MAX_OPEN, MAX_PROJECTS, UNREADABLE};
-use crate::text::one_line;
+use crate::text::{cut, one_line};
 
 /// How many files are asked about one by one.
 const MAX_FILES: usize = 200;
@@ -69,7 +69,7 @@ impl Report {
             .0
             .clone();
         found.retain(|(problem, _)| problem.warning);
-        let (line, says) = (first.spot.line + 1, first_line(&first));
+        let (line, says) = (first.spot.line + 1, cut(&one_line(&first.message), 300));
         let what = "it is wrong, or cargo does not build this file";
         Some(format!(
             "cargo finds no error, but the server does in line {line} ({says}): {what}; {INSTEAD}"

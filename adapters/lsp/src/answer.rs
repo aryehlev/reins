@@ -8,7 +8,7 @@ use reins_protocol::ErrorObject;
 use serde_json::{json, Value};
 
 use crate::ask::Turn;
-use crate::text::{cut, lines, shown, to_column, word_of};
+use crate::text::{cut, lines, shown, to_column, word_at, word_of};
 
 /// The most the lists of an answer may take, as JSON. The rest of it stays below 6 KiB.
 const MAX_ITEMS_BYTES: usize = 54 * 1024;
@@ -100,7 +100,7 @@ pub(crate) struct Answer {
     pub list: &'static str,
     pub items: Vec<Value>,
     pub more: bool,
-    /// The files with [lines that have the name](beside) but no place in the list.
+    /// The files with lines that have the name and are no place: see [`beside`].
     pub also_in: Vec<Value>,
     /// Why it is not complete.
     pub note: Option<String>,
@@ -218,6 +218,20 @@ impl<'a> Lines<'a> {
             Some(line) => (to_column(line, spot.character, utf8), shown(line)),
             None => (spot.character + 1, String::new()),
         })
+    }
+
+    /// The word at `spot`, which is in the workspace.
+    pub async fn word(&mut self, spot: &Spot, marks: &str) -> Result<String, ErrorObject> {
+        let utf8 = self.turn.session().link().utf8;
+        let Some((path, number)) = spot.inside() else {
+            return Ok(String::new());
+        };
+        let text = lines(self.text(path).await?);
+        let line = text.get(number).copied().unwrap_or_default();
+        let column = to_column(line, spot.character, utf8);
+        let byte = line.char_indices().nth(column - 1);
+        let byte = byte.map_or(line.len(), |(byte, _)| byte);
+        Ok(word_at(line, byte, marks).to_owned())
     }
 
     pub async fn location(&mut self, spot: &Spot) -> Result<Value, ErrorObject> {
