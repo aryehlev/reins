@@ -744,16 +744,16 @@ async fn deltas_reach_subscribers_tool_errors_fail_calls_and_models_are_served_t
             .await;
         assert_eq!(delta.status, 200, "{:?}", delta.json());
         assert_eq!(delta.json(), json!({}));
+        // Each is waited for: two that nobody has read yet are merged into one event.
+        let progress = loop {
+            let message = events.next(EXCHANGE).await.expect("a message");
+            if message.event.as_deref() == Some("tool.progress") {
+                assert_eq!(message.id, None, "an ephemeral event has no ID");
+                break message.data.unwrap();
+            }
+        };
+        assert_eq!(progress["delta"], json!({"step": step}), "{progress}");
     }
-    let mut progress = Vec::new();
-    while progress.len() < 2 {
-        let message = events.next(EXCHANGE).await.expect("a message");
-        if message.event.as_deref() == Some("tool.progress") {
-            assert_eq!(message.id, None, "an ephemeral event has no ID");
-            progress.push(message.data.unwrap());
-        }
-    }
-    assert_eq!(progress[0]["delta"], json!({"step": 1}), "{progress:?}");
     let bad = server
         .on_lease(&lease, "delta", Some(json!({"v": 1, "id": id, "value": 1})))
         .await;
