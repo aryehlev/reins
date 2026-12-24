@@ -387,22 +387,22 @@ setuptools 84.2.1; Node.js 22.23.5 with npm 10.9.9; Go 1.24.7.
 
 **`cargo package --workspace --allow-dirty`**, on a fresh target directory: every crate packaged and verified in
 4 min 30 s on a machine with 4 cores, the crates that depend on unpublished members against a local overlay registry
-that cargo builds from the packages themselves. The sizes are of 2026-12-23, with `reins-lsp`, from the same command
+that cargo builds from the packages themselves. The sizes are of 2026-12-24, with `reins-lsp`, from the same command
 with `--no-verify`:
 
 | Crate | Files | Packaged size (compressed) |
 |---|---|---|
-| `reins-protocol` | 33 | 1.1 MiB (279.9 KiB) |
+| `reins-protocol` | 33 | 1.1 MiB (280.0 KiB) |
 | `reins-core` | 78 | 2.0 MiB (460.9 KiB) |
 | `reins-sys` | 9 | 29.0 KiB (10.2 KiB) |
 | `reins-models` | 73 | 534.2 KiB (125.4 KiB) |
-| `reins-tools` | 48 | 1.2 MiB (301.8 KiB) |
+| `reins-tools` | 48 | 1.2 MiB (302.1 KiB) |
 | `reins-sqlite` | 18 | 381.0 KiB (98.2 KiB) |
 | `reins-mcp` | 35 | 637.0 KiB (155.8 KiB) |
 | `reins-lsp` | 30 | 756.6 KiB (188.5 KiB) |
 | `reins-coding` | 38 | 690.5 KiB (160.4 KiB) |
 | `reins-runtime` | 74 | 1.9 MiB (456.4 KiB) |
-| `reins` | 8 | 219.0 KiB (72.0 KiB) |
+| `reins` | 8 | 219.2 KiB (72.1 KiB) |
 
 It also packages and verifies `reins-bench` (9 files), which has `publish = false` and is never published;
 `bench/test_bench.py` checks what that package holds. The only warnings are `ignoring test ...` for tests that a package
