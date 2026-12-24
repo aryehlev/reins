@@ -1832,6 +1832,30 @@ async fn real_typescript_lists_the_uses_under_every_name() {
         ),
         ("src/a.ts", "import one from './a.css';\none.x;\n"),
         ("src/b.ts", "import two from './b.css';\ntwo.x;\n"),
+        // The function has a name that nobody else uses.
+        (
+            "src/wait.ts",
+            "export const wait = function inner(ms: number) {};\n",
+        ),
+        (
+            "src/pause.ts",
+            "import { wait as pause } from './wait';\npause(1);\n",
+        ),
+        ("src/sleep.ts", "import { wait } from './wait';\nwait(2);\n"),
+        // A module, and what it exports as default behind a comment.
+        (
+            "src/conf.ts",
+            "/* The settings. */ export  default { size: 1 };\n",
+        ),
+        (
+            "src/all.ts",
+            "import * as conf from './conf';\nconf.default;\n",
+        ),
+        (
+            "src/some.ts",
+            "import settings from './conf';\nsettings.size;\n",
+        ),
+        ("src/rest.ts", "import conf from './conf';\nconf.size;\n"),
     ];
     let bench = with(&TYPESCRIPT, &files).await;
     let add = [
@@ -1870,6 +1894,21 @@ async fn real_typescript_lists_the_uses_under_every_name() {
         "src/web.ts:1",
         "src/web.ts:2",
     ];
+    let wait = [
+        "src/pause.ts:1",
+        "src/pause.ts:2",
+        "src/sleep.ts:1",
+        "src/sleep.ts:2",
+        "src/wait.ts:1",
+    ];
+    let conf = [
+        "src/all.ts:2",
+        "src/conf.ts:1",
+        "src/rest.ts:1",
+        "src/rest.ts:2",
+        "src/some.ts:1",
+        "src/some.ts:2",
+    ];
     let one = "\"one\" is another name for a default export, given in src/a.ts:1; ask where that";
     // The files with the definitions are not open before they are asked about.
     let cases = [
@@ -1885,6 +1924,15 @@ async fn real_typescript_lists_the_uses_under_every_name() {
             &["src/a.ts:1", "src/a.ts:2"],
             json!({}),
             one,
+        ),
+        (at("src/pause.ts", 2, "pause"), &wait, json!({}), ""),
+        (at("src/sleep.ts", 2, "wait"), &wait, json!({}), ""),
+        (at("src/some.ts", 2, "settings"), &conf, json!({}), ""),
+        (
+            at("src/all.ts", 2, "conf"),
+            &["src/all.ts:1", "src/all.ts:2"],
+            json!({"src/rest.ts": [1, 2], "src/some.ts": [1]}),
+            "",
         ),
         (at("src/core.ts", 1, "add"), &add, beside.clone(), ""),
         (at("src/api.ts", 2, "add"), &add, beside, ""),
@@ -1948,6 +1996,17 @@ async fn real_pyright_lists_the_uses_under_every_name() {
             "src/names.py",
             "import fast as module\nimport json as text\n\nmodule.fast(3)\n",
         ),
+        // Imports over the end of a line, and one name for two functions.
+        ("src/slow.py", "def slow(x):\n    return x\n"),
+        (
+            "src/long.py",
+            "from slow \\\n    import slow \\\n    as late\n\nlate(1)\n",
+        ),
+        (
+            "src/two.py",
+            "try:\n    from slow import slow as go\nexcept ImportError:\n    from bill import show as go\n\n\
+             go(2)\n",
+        ),
     ];
     let bench = with(&PYTHON, &files).await;
     let tests = json!({"tests/test_pay.py": [1, 3]});
@@ -1996,11 +2055,11 @@ async fn real_pyright_lists_the_uses_under_every_name() {
             json!({"src/names.py": [1]}),
             "",
         ),
-        // Where a module begins is no name to ask about.
+        // Where a module begins is no name to ask about. The lines have it as the name of a function.
         (
             at("src/names.py", 4, "module"),
             &["src/names.py:1", "src/names.py:4"],
-            json!({}),
+            json!({"src/both.py": [2, 4, 5], "src/direct.py": [1, 3], "src/fast.py": [1]}),
             module,
         ),
         (
@@ -2008,6 +2067,31 @@ async fn real_pyright_lists_the_uses_under_every_name() {
             &["src/names.py:2"],
             json!({}),
             text,
+        ),
+        (
+            at("src/long.py", 5, "late"),
+            &[
+                "src/long.py:2",
+                "src/long.py:3",
+                "src/long.py:5",
+                "src/slow.py:1",
+                "src/two.py:2",
+            ],
+            json!({"src/long.py": [1], "src/two.py": [4, 6]}),
+            "",
+        ),
+        (
+            at("src/two.py", 6, "go"),
+            &[
+                "src/bill.py:6",
+                "src/long.py:2",
+                "src/slow.py:1",
+                "src/two.py:2",
+                "src/two.py:4",
+                "src/two.py:6",
+            ],
+            json!({"src/long.py": [1, 3, 5]}),
+            "",
         ),
         (
             at("src/bill.py", 2, "total"),
@@ -2035,12 +2119,21 @@ async fn real_rust_analyzer_takes_another_name_for_the_first_one() {
     let files = [
         ("Cargo.toml", ONE_CRATE),
         ("Cargo.lock", ONE_CRATE_LOCK),
-        ("src/lib.rs", "pub mod api;\npub mod core;\npub mod more;\npub mod user;\n"),
+        (
+            "src/lib.rs",
+            "pub mod api;\npub mod core;\npub mod fail;\npub mod more;\npub mod user;\n",
+        ),
         ("src/core.rs", core),
+        // The standard library has things of the same name, with other names too.
+        (
+            "src/fail.rs",
+            "use std::fmt::Error as FmtError;\npub struct Error;\npub fn four(_: FmtError) -> Error {\n    \
+             Error\n}\n",
+        ),
         (
             "src/more.rs",
-            "use crate::api::pay as fee;\nuse std::cmp::max as most;\npub fn three() {\n    fee(3);\n    \
-             most(1, 2);\n}\n",
+            "use crate::api::pay as fee;\nuse std::cmp::max as most;\nuse crate::fail::Error as Broken;\n\
+             pub fn three() {\n    fee(3);\n    most(1, 2);\n}\npub fn five(_: Broken) {}\n",
         ),
         ("src/api.rs", "pub use crate::core::charge as pay;\npub fn one() {\n    pay(1);\n}\n"),
         (
@@ -2053,7 +2146,7 @@ async fn real_rust_analyzer_takes_another_name_for_the_first_one() {
     let charge = ["src/api.rs:1", "src/core.rs:7"];
     // The same for each of its names, also for one that is given to another one.
     let beside = json!({
-        "src/api.rs": [3], "src/core.rs": [13], "src/more.rs": [1, 4], "src/user.rs": [1, 4],
+        "src/api.rs": [3], "src/core.rs": [13], "src/more.rs": [1, 5], "src/user.rs": [1, 4],
     });
     let cases = [
         (
@@ -2065,7 +2158,29 @@ async fn real_rust_analyzer_takes_another_name_for_the_first_one() {
         (at("src/user.rs", 4, "pay"), &charge, beside.clone(), ""),
         (at("src/api.rs", 1, "pay"), &charge, beside.clone(), ""),
         (at("src/more.rs", 1, "pay"), &charge, beside.clone(), ""),
-        (at("src/more.rs", 4, "fee"), &charge, beside, ""),
+        (at("src/more.rs", 5, "fee"), &charge, beside, ""),
+        (
+            at("src/fail.rs", 4, "Error"),
+            &[
+                "src/fail.rs:2",
+                "src/fail.rs:3",
+                "src/fail.rs:4",
+                "src/more.rs:3",
+            ],
+            json!({"src/fail.rs": [1], "src/more.rs": [8]}),
+            "",
+        ),
+        (
+            at("src/more.rs", 8, "Broken"),
+            &[
+                "src/fail.rs:2",
+                "src/fail.rs:3",
+                "src/fail.rs:4",
+                "src/more.rs:3",
+            ],
+            json!({"src/fail.rs": [1], "src/more.rs": [8]}),
+            "",
+        ),
         (
             at("src/core.rs", 8, "count"),
             &["src/core.rs:7", "src/core.rs:8"],

@@ -76,7 +76,8 @@ pub struct Behaviour {
     pub exits: bool,
     /// Requests it exits in.
     pub exits_in: Vec<String>,
-    /// Requests it does not answer before the test says `answer`. With `begin` a check begins only
+    /// Requests it does not answer before the test says `answer`, all of them or those about one
+    /// file (`textDocument/references a.py`) or for one command. With `begin` a check begins only
     /// when the test says so, and never when it is ended before that.
     pub holds: Vec<String>,
     /// How many `textDocument/references` it refuses because the content was modified.
@@ -697,7 +698,13 @@ impl Server {
         let held = self.behaviour.holds.clone();
         for message in std::mem::take(&mut self.waiting) {
             let method = message["method"].as_str().unwrap();
-            if held.iter().any(|held| held == method) {
+            let params = &message["params"];
+            let about = match params["arguments"][0].as_str() {
+                Some(command) => command.to_owned(),
+                None => self.relative(&params["textDocument"]["uri"]),
+            };
+            let about = format!("{method} {about}");
+            if held.iter().any(|held| held == method || *held == about) {
                 self.waiting.push(message);
             } else if self.behaviour.modified > 0 && method == "textDocument/references" {
                 self.behaviour.modified -= 1;
@@ -900,6 +907,15 @@ impl Server {
             false => word,
         };
         let mut found = self.mentions(&word, |defines| all || defines);
+        if all && word == "default" {
+            // `import a from b` is one of the default export of the file `b`.
+            let file = path.split('.').next().unwrap();
+            let end = format!(" from {file}");
+            let mut lines = self.code().flat_map(|(_, text)| text.lines());
+            let import = lines.find(|line| line.starts_with("import ") && line.ends_with(&end));
+            let name = import.and_then(|line| line.split([' ', ',']).nth(1));
+            found.extend(name.map_or(Vec::new(), |name| self.mentions(name, |_| true)));
+        }
         if !all {
             // `def a b` defines `a`, and `b` stands for it. `std` is not one of its files. What
             // `export default b` stands for has no name.
@@ -940,8 +956,8 @@ impl Server {
                 return Err("No Project.".to_owned());
             }
         }
-        let place = |item: &Value| {
-            let at = &item["range"]["start"];
+        let place = |item: &Value, end: &str| {
+            let at = &item["range"][end];
             let (line, offset) = (
                 at["line"].as_u64().unwrap(),
                 at["character"].as_u64().unwrap(),
@@ -967,24 +983,28 @@ impl Server {
                     json!({
                         "name": item["name"], "kind": "function",
                         "file": format!("{}/{}", slashes(&self.root), self.relative(&item["location"]["uri"])),
-                        "start": place(&item["location"]), "end": place(&item["location"]),
+                        "start": place(&item["location"], "start"), "end": place(&item["location"], "end"),
                     })
                 };
                 Ok(found.as_array().unwrap().iter().map(item).collect())
             }
-            "references" => {
+            "references" | "definition" => {
                 let number = |name: &str| arguments[name].as_u64().unwrap() - 1;
                 let at = json!({"line": number("line"), "character": number("offset")});
-                let found = self.found("textDocument/references", file.unwrap(), &at)?;
+                let found = self.found(&format!("textDocument/{name}"), file.unwrap(), &at)?;
                 let item = |item: &Value| {
                     let file = self.relative(&item["uri"]);
                     json!({
                         "file": format!("{}/{file}", slashes(&self.root)),
-                        "start": place(item), "end": place(item),
+                        "start": place(item, "start"), "end": place(item, "end"),
                     })
                 };
-                let refs: Vec<Value> = found.as_array().unwrap().iter().map(item).collect();
-                Ok(json!({ "refs": refs }))
+                let found = found.as_array().map_or(&[][..], Vec::as_slice);
+                let found: Vec<Value> = found.iter().map(item).collect();
+                Ok(match name {
+                    "references" => json!({ "refs": found }),
+                    _ => found.into(),
+                })
             }
             "syntacticDiagnosticsSync" => Ok(json!([])),
             "semanticDiagnosticsSync" => {
@@ -993,7 +1013,7 @@ impl Server {
                     let severity = item["severity"].as_u64().unwrap() as usize;
                     json!({
                         "message": item["message"], "category": category[severity - 1],
-                        "start": place(&item), "end": place(&item), "code": 1,
+                        "start": place(&item, "start"), "end": place(&item, "end"), "code": 1,
                     })
                 };
                 // What a file uses is in its project too, as it is now.
@@ -1138,8 +1158,10 @@ impl Server {
     fn mentions(&self, word: &str, wanted: impl Fn(bool) -> bool) -> Vec<Place> {
         let mut found = Vec::new();
         for (path, text) in self.code() {
+            // What is behind `other::` has the name too, but is something else.
             let lines = text.lines().enumerate();
-            for (number, line) in lines.filter(|(_, line)| !line.starts_with('#')) {
+            let about = |line: &str| !line.starts_with('#') && !line.contains("other::");
+            for (number, line) in lines.filter(|(_, line)| about(line)) {
                 let mut before = "";
                 for (at, here) in words(line) {
                     if here == word && wanted(before == "def") {

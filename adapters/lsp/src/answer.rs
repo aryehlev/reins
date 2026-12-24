@@ -1,14 +1,17 @@
 //! What the tools return: places, symbols and problems, sorted, without duplicates, and short
 //! enough for a model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use reins_protocol::ident::RevisionId;
 use reins_protocol::ErrorObject;
+use reins_tools::objects::Kind;
 use serde_json::{json, Value};
 
 use crate::ask::Turn;
-use crate::text::{cut, lines, shown, to_character, to_column, word_at, word_of};
+use crate::text::{
+    cut, default_at, lines, middle, shown, to_character, to_column, without_mark, word_at, word_of,
+};
 
 /// The most the lists of an answer may take, as JSON. The rest of it stays below 6 KiB.
 const MAX_ITEMS_BYTES: usize = 54 * 1024;
@@ -100,8 +103,9 @@ pub(crate) struct Answer {
     pub list: &'static str,
     pub items: Vec<Value>,
     pub more: bool,
-    /// The files with lines that have the name and are no place: see [`beside`].
-    pub also_in: Vec<Value>,
+    /// The files with lines that have the name and are no place: see [`beside`]. Those with `true`
+    /// are left out first.
+    pub also_in: Vec<(bool, Value)>,
     /// Why it is not complete.
     pub note: Option<String>,
     pub revision: RevisionId,
@@ -110,11 +114,14 @@ pub(crate) struct Answer {
 impl Answer {
     pub fn into_value(mut self) -> Value {
         let mut size = 0;
-        let also_in = self.also_in.iter().take(MAX_ALSO_IN).take_while(|file| {
-            size += file.to_string().len() + 1;
+        let mut order: Vec<usize> = (0..self.also_in.len()).collect();
+        order.sort_by_key(|index| self.also_in[*index].0);
+        let listed = order.into_iter().take(MAX_ALSO_IN).take_while(|index| {
+            size += self.also_in[*index].1.to_string().len() + 1;
             size <= MAX_ALSO_IN_BYTES
         });
-        let also_in: Vec<&Value> = also_in.collect();
+        let listed: BTreeSet<usize> = listed.collect();
+        let also_in: Vec<&Value> = listed.iter().map(|index| &self.also_in[*index].1).collect();
         size = size.min(MAX_ALSO_IN_BYTES);
         let fitting = self.items.iter().take_while(|item| {
             size += item.to_string().len() + 1;
@@ -144,11 +151,12 @@ impl Answer {
     }
 }
 
-/// The file `path` with the name on `lines`, which count from 0. `None` when it is too large to be
-/// read.
+/// The file `path` with the name on `lines`, which count from 0, the most important ones first.
+/// `None` when it is too large to be read.
 pub(crate) fn beside(path: &str, lines: Option<&[usize]>) -> Value {
     let all = lines.unwrap_or_default().iter().map(|line| line + 1);
-    let listed: Vec<usize> = all.clone().take(MAX_ALSO_IN_LINES).collect();
+    let mut listed: Vec<usize> = all.clone().take(MAX_ALSO_IN_LINES).collect();
+    listed.sort_unstable();
     let more = lines.is_none() || all.len() > listed.len();
     let mut value = json!({"path": path, "lines": listed});
     if more {
@@ -170,6 +178,8 @@ pub(crate) fn cut_to<T, K: Ord>(items: &mut Vec<T>, limit: usize, key: impl Fn(&
 pub(crate) struct Lines<'a> {
     turn: &'a Turn,
     read: BTreeMap<String, Option<String>>,
+    /// Whether a file has no such line as the server says: it has read another text.
+    pub moved: bool,
 }
 
 impl<'a> Lines<'a> {
@@ -177,6 +187,7 @@ impl<'a> Lines<'a> {
         Self {
             turn,
             read: BTreeMap::new(),
+            moved: false,
         }
     }
 
@@ -216,41 +227,57 @@ impl<'a> Lines<'a> {
         let text = self.text(path).await?;
         Ok(match lines(text).get(spot.line) {
             Some(line) => (to_column(line, spot.character, utf8), shown(line)),
-            None => (spot.character + 1, String::new()),
+            None => {
+                // The server can end a line where nobody else does. It also reads a file that is
+                // no UTF-8, and what a link leads to; here that is only the link.
+                let ends = ['\r', '\u{2028}', '\u{2029}'];
+                let same = lines(text).iter().all(|line| !line.contains(ends));
+                let kind = self.turn.synced.files.get(path).map(|(kind, _)| *kind);
+                let known = self.read[path].is_some() && kind != Some(Kind::Link);
+                self.moved |= same && known;
+                (spot.character + 1, String::new())
+            }
         })
     }
 
-    /// Where to ask a server about what is defined from `start` to `end`: the character, and the
-    /// name that is there. A default export without a name is known at its `default`. `None` for a
-    /// place outside of the workspace, a whole file and other code without a name.
+    /// Where to ask a server about what is defined from `start` to `end`: the line and the
+    /// character, and the name that is there. A default export without a name is known at its
+    /// `default`. `None` for a place outside of the workspace, a whole file and other code without
+    /// a name.
     pub async fn defined(
         &mut self,
         (start, end): &(Spot, Spot),
         marks: &str,
-    ) -> Result<Option<(usize, String)>, ErrorObject> {
+    ) -> Result<Option<(usize, usize, String)>, ErrorObject> {
         let utf8 = self.turn.session().link().utf8;
         let Some((path, number)) = start.inside() else {
             return Ok(None);
         };
-        let text = lines(self.text(path).await?);
-        let line = text.get(number).copied().unwrap_or_default();
+        let text = without_mark(self.text(path).await?);
+        let first: usize = text
+            .split('\n')
+            .take(number)
+            .map(|line| line.len() + 1)
+            .sum();
+        let first = first.min(text.len());
+        let line = lines(&text[first..])[0];
         let column = to_column(line, start.character, utf8);
         let byte = line.char_indices().nth(column - 1);
-        let word = word_at(line, byte.map_or(line.len(), |(byte, _)| byte), marks);
-        let units = |part: &str| to_character(part, part.len(), utf8);
+        let byte = byte.map_or(line.len(), |(byte, _)| byte);
+        let word = word_at(line, byte, marks);
         let length = end.character.checked_sub(start.character);
-        if start.line == end.line && !word.is_empty() && length == Some(units(word)) {
+        let whole = length == Some(to_character(word, word.len(), utf8));
+        if start.line == end.line && !word.is_empty() && whole {
             // In its middle, as every symbol.
-            let half = word.char_indices().nth(word.chars().count() / 2);
-            let half = &word[..half.map_or(0, |(at, _)| at)];
-            return Ok(Some((start.character + units(half), word.to_owned())));
+            let character = start.character + middle(word, utf8);
+            return Ok(Some((number, character, word.to_owned())));
         }
-        const EXPORT: &str = "export ";
-        let export = line.trim_start().strip_prefix(EXPORT);
-        let default = export.is_some_and(|export| word_at(export, 0, marks) == "default");
-        Ok((default && start < end).then(|| {
-            let at = line.len() - line.trim_start().len() + EXPORT.len();
-            (to_character(line, at, utf8), String::new())
+        let default = default_at(text, first + byte).filter(|_| start < end);
+        Ok(default.map(|at| {
+            let start = text[..at].rfind('\n').map_or(0, |at| at + 1);
+            let line = text[..at].matches('\n').count();
+            let character = to_character(&text[start..], at - start, utf8);
+            (line, character, String::new())
         }))
     }
 
@@ -479,7 +506,7 @@ mod tests {
 
     #[test]
     fn an_answer_stays_below_the_size_a_model_is_shown() {
-        let answer = |count: usize, also_in: Vec<Value>| {
+        let answer = |count: usize, also_in: Vec<(bool, Value)>| {
             Answer {
                 list: "locations",
                 items: vec![json!({"text": "\"é".repeat(100)}); count],
@@ -498,17 +525,32 @@ mod tests {
             let file = beside(&"\"".repeat(length / 2), Some(&[1_000_000; 11]));
             assert_eq!(file["lines"], json!(vec![1_000_001; 10]));
             assert_eq!(file["more"], true);
-            let large = answer(1000, vec![file; 21]);
+            let large = answer(1000, vec![(true, file); 21]);
             assert_eq!(large["more"], true);
             assert!(large.to_string().len() < 60 * 1024);
             assert!(large["locations"].as_array().unwrap().len() > 100);
             assert_eq!(large["also_in"].as_array().unwrap().len(), listed);
             assert_eq!(large["also_in_count"], 21);
         }
-        let few = answer(1, vec![beside("a", Some(&[0, 2])); 20]);
+        let few = answer(1, vec![(false, beside("a", Some(&[0, 2]))); 20]);
         assert_eq!(few["also_in"][19], json!({"path": "a", "lines": [1, 3]}));
         assert_eq!(few["also_in"].as_array().unwrap().len(), 20);
         assert!(few.get("also_in_count").is_none());
+
+        // What matters more is kept, and the order stays.
+        let file = |path: usize, last| (last, beside(&path.to_string(), Some(&[0])));
+        let files = (0..30).map(|path| file(path, path % 10 != 9)).collect();
+        let kept = answer(1, files);
+        let paths = kept["also_in"].as_array().unwrap().iter();
+        let paths: Vec<&str> = paths.map(|file| file["path"].as_str().unwrap()).collect();
+        let expected: Vec<String> = (0..18)
+            .chain([19, 29])
+            .map(|path| path.to_string())
+            .collect();
+        assert_eq!(paths, expected);
+        let lines = [30, 20, 10, 1, 2, 3, 4, 5, 6, 7, 8];
+        let listed = json!([2, 3, 4, 5, 6, 7, 8, 11, 21, 31]);
+        assert_eq!(beside("a", Some(&lines))["lines"], listed);
     }
 
     #[test]

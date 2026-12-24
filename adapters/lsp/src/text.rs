@@ -4,6 +4,8 @@
 //! A byte order mark is not part of the first line. Most servers think so too; one that counts it
 //! is off by one in that line, which is why a symbol is asked for in its middle.
 
+use std::ops::Range;
+
 /// The most of a line that is shown, in characters.
 const MAX_SHOWN_CHARS: usize = 200;
 
@@ -110,52 +112,109 @@ pub(crate) fn find_symbol(line: &str, symbol: &str, marks: &str) -> Option<usize
 
 /// The word around the byte `byte` of `line`; empty when there is an operator.
 pub(crate) fn word_at<'a>(line: &'a str, byte: usize, marks: &str) -> &'a str {
-    let is_word = is_word(marks);
-    let before = line[..byte].trim_end_matches(is_word).len();
-    let after = line[byte..].trim_start_matches(is_word).len();
-    &line[before..line.len() - after]
+    let after = line[byte..].trim_start_matches(is_word(marks)).len();
+    &line[word_start(line, byte, marks)..line.len() - after]
+}
+
+/// Where the word around the byte `byte` of `line` starts.
+pub(crate) fn word_start(line: &str, byte: usize, marks: &str) -> usize {
+    line[..byte].trim_end_matches(is_word(marks)).len()
+}
+
+/// How far the middle of `word` is from its start, for the server.
+pub(crate) fn middle(word: &str, utf8: bool) -> usize {
+    let half = word.char_indices().nth(word.chars().count() / 2);
+    to_character(word, half.map_or(0, |(at, _)| at), utf8)
+}
+
+/// A word where a server has it: its line, and its start in the units of the server.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Name {
+    pub word: String,
+    pub line: usize,
+    pub character: usize,
+}
+
+/// `import from as to`. For `import to from "a"`, `from` is `default` in the place of `to`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Rename {
+    pub from: Name,
+    pub to: Name,
 }
 
 /// Where a text has names as whole words.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Mentions {
-    /// The lines, from 0.
-    pub lines: Vec<usize>,
-    /// Where an import or an export gives something another name, and one of the two is looked
-    /// for: the line, `a` and `b` of `import a as b`. `a` is `default` for `import b from "c"`.
-    pub renames: Vec<(usize, String, String)>,
+    /// The lines, from 0, each with the number of the name.
+    pub lines: Vec<(usize, usize)>,
+    /// Where an import or an export gives something another name, and one of the two is looked for.
+    pub renames: Vec<Rename>,
 }
 
 /// Where `text` has one of `words`, if it does.
-pub(crate) fn mentions(text: &str, words: &[impl AsRef<str>], marks: &str) -> Option<Mentions> {
+pub(crate) fn mentions(
+    text: &str,
+    words: &[impl AsRef<str>],
+    marks: &str,
+    utf8: bool,
+) -> Option<Mentions> {
+    let text = without_mark(text);
     let is_word = is_word(marks);
     let mut found = Mentions::default();
-    for word in words {
+    for (index, word) in words.iter().enumerate() {
         let word = word.as_ref();
         let (mut line, mut counted) = (0, 0);
         for (at, _) in text.match_indices(word) {
-            let (before, after) = (&text[..at], &text[at + word.len()..]);
+            let end = at + word.len();
+            let (before, after) = (&text[..at], &text[end..]);
             if before.ends_with(is_word) || after.starts_with(is_word) {
                 continue;
             }
             line += text[counted..at].matches('\n').count();
             counted = at;
-            found.lines.push(line);
+            found.lines.push((line, index));
+            let from = before_as(before).map(|before| {
+                let start = before.trim_end_matches(is_word).len();
+                start..before.len()
+            });
+            let to = behind_as(after).map(|after| {
+                let start = text.len() - after.len();
+                start..text.len() - after.trim_start_matches(is_word).len()
+            });
+            let name = |range: Range<usize>| {
+                let start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+                let lines = |range: Range<usize>| text[range].matches('\n').count();
+                Name {
+                    word: text[range.clone()].to_owned(),
+                    line: match range.start < at {
+                        true => line - lines(range.start..at),
+                        false => line + lines(at..range.start),
+                    },
+                    character: to_character(&text[start..], range.start - start, utf8),
+                }
+            };
             let alone = before.ends_with("import ") || before.ends_with("import type ");
             let ends = [" from ", ", {", ", *"];
-            let from = match before.strip_suffix(" as ") {
-                Some(before) => &before[before.trim_end_matches(is_word).len()..],
-                None if alone && ends.iter().any(|end| after.starts_with(end)) => "default",
-                None => "",
-            };
-            let to = after.strip_prefix(" as ").unwrap_or_default();
-            let to = &to[..to.len() - to.trim_start_matches(is_word).len()];
-            for (from, to) in [(from, word), (word, to)] {
-                let named = !["", "self"].contains(&from) && !["", "_", "default"].contains(&to);
-                if named && from != to && imports(before) {
-                    found.renames.push((line, from.to_owned(), to.to_owned()));
-                }
-            }
+            let default = alone && ends.iter().any(|end| after.starts_with(end));
+            let default = default.then(|| Rename {
+                from: Name {
+                    word: "default".to_owned(),
+                    ..name(at..end)
+                },
+                to: name(at..end),
+            });
+            let pairs = [(from, Some(at..end)), (Some(at..end), to)];
+            let pairs = pairs.into_iter().filter_map(|(from, to)| {
+                let (from, to) = (from?, to?);
+                let (first, second) = (&text[from.clone()], &text[to.clone()]);
+                let named =
+                    !["", "self"].contains(&first) && !["", "_", "default"].contains(&second);
+                (named && first != second && imports(before)).then(|| Rename {
+                    from: name(from),
+                    to: name(to),
+                })
+            });
+            found.renames.extend(default.into_iter().chain(pairs));
         }
     }
     found.lines.sort_unstable();
@@ -163,22 +222,56 @@ pub(crate) fn mentions(text: &str, words: &[impl AsRef<str>], marks: &str) -> Op
     (!found.lines.is_empty()).then_some(found)
 }
 
+/// What can be around the `as` of an import: also the end of a line, in Python behind a `\`.
+fn is_gap(c: char) -> bool {
+    c.is_whitespace() || c == '\\'
+}
+
+/// `text` without the `as` that it ends with.
+fn before_as(text: &str) -> Option<&str> {
+    let text = text.strip_suffix(is_gap)?.trim_end_matches(is_gap);
+    let text = text.strip_suffix("as")?;
+    Some(text.strip_suffix(is_gap)?.trim_end_matches(is_gap))
+}
+
+/// `text` without the `as` that it begins with.
+fn behind_as(text: &str) -> Option<&str> {
+    let text = text.strip_prefix(is_gap)?.trim_start_matches(is_gap);
+    let text = text.strip_prefix("as")?;
+    Some(text.strip_prefix(is_gap)?.trim_start_matches(is_gap))
+}
+
+/// Where the `default` is of an `export default` that begins at the byte `at` of `text`, or that
+/// ends there.
+pub(crate) fn default_at(text: &str, at: usize) -> Option<usize> {
+    let (before, after) = text.split_at(at);
+    if let Some(rest) = after.strip_prefix("export") {
+        let word = rest.trim_start();
+        let default = word.len() < rest.len() && word_at(word, 0, "") == "default";
+        return default.then(|| text.len() - word.len());
+    }
+    let word = before.trim_end().strip_suffix("default")?;
+    let export = word.trim_end();
+    (export.len() < word.len() && export.ends_with("export")).then_some(word.len())
+}
+
 /// Whether the end of `before` is in an import or an export. Only there does `as` give a name:
 /// elsewhere it is a cast, or the name of an exception.
 fn imports(before: &str) -> bool {
     const HEADS: [&str; 5] = ["import ", "from ", "use ", "export {", "export type {"];
-    // It goes on in the next line only within brackets.
+    // It goes on in the next line only within brackets, or behind a `\`.
     let mut within = false;
-    for (above, line) in without_mark(before).rsplit('\n').take(1000).enumerate() {
+    for (above, line) in before.rsplit('\n').take(1000).enumerate() {
         let comment = ["//", "#"]
             .iter()
             .filter_map(|start| line.find(start))
             .min();
         let line = &line[..comment.filter(|_| above > 0).unwrap_or(line.len())];
-        let end = line.rfind([';', '=', ')']);
+        // A colon ends what is before it in `try: import a as b`.
+        let end = line.rfind([';', '=', ')']).max(line.rfind(": "));
         let line = line[end.map_or(0, |at| at + 1)..].trim_start();
         let line = line.strip_prefix("pub ").unwrap_or(line);
-        within |= above > 0 && line.contains(['{', '(']);
+        within |= above > 0 && (line.contains(['{', '(']) || line.ends_with('\\'));
         let head = HEADS.iter().any(|head| line.starts_with(head));
         let import = head && (above == 0 || within);
         if import || end.is_some() {
@@ -221,18 +314,21 @@ mod tests {
             assert_eq!(word_at(line, byte, marks), word);
         }
         let on = |text: &str, words: &[&str], marks: &str| {
-            mentions(text, words, marks).map_or(Vec::new(), |found| found.lines)
+            let found = mentions(text, words, marks, true);
+            found.map_or(Vec::new(), |found| found.lines)
         };
         for (text, lines) in [
             ("retry try", &[0][..]),
             ("retry\ntry_", &[]),
             ("a\r\n(try)\ntry try\nretry\n\ntry", &[1, 2, 5]),
         ] {
+            let lines: Vec<_> = lines.iter().map(|line| (*line, 0)).collect();
             assert_eq!(on(text, &["try"], ""), lines, "{text}");
         }
-        assert_eq!(on("try$\n$try", &["try"], ""), [0, 1]);
+        assert_eq!(on("try$\n$try", &["try"], ""), [(0, 0), (1, 0)]);
         assert!(on("try$\n$try", &["try"], "$").is_empty());
-        assert_eq!(on("b a\nb\na\nc", &["a", "b"], ""), [0, 1, 2]);
+        let each = [(0, 0), (0, 1), (1, 1), (2, 0)];
+        assert_eq!(on("b a\nb\na a\nc", &["a", "b"], ""), each);
     }
 
     #[test]
@@ -266,6 +362,13 @@ mod tests {
                 "import {\n  x, // the first; (one)\n  a as b,\n} from 'm'",
                 &[(2, "a", "b")],
             ),
+            // On the line of something else, with other spaces, and over the end of a line.
+            ("if x: from m import a as b", &[(0, "a", "b")]),
+            ("try: import a as b\nexcept E: a = b", &[(0, "a", "b")]),
+            ("from m import a  as\tb", &[(0, "a", "b")]),
+            ("from m import (\n  a\n  as b\n)", &[(2, "a", "b")]),
+            ("from m import x, \\\n  a as b", &[(1, "a", "b")]),
+            ("from m \\\r\n  import a \\\r\n  as b", &[(2, "a", "b")]),
             // The other name says nothing, or is no other one.
             ("export { a as default };", &[]),
             ("use m::a as _;", &[]),
@@ -283,12 +386,60 @@ mod tests {
             ("try:\n  import x\nexcept x as a:", &[]),
             ("with x as a, a as b:", &[]),
             ("// use it\nx(a as b)", &[]),
+            ("x = {\n  y: a as b\n}", &[]),
+            ("from m import x\n\na as b", &[]),
         ] {
-            let found = mentions(text, &["a"], "").unwrap().renames;
-            let found = found
-                .iter()
-                .map(|(line, from, to)| (*line, &from[..], &to[..]));
+            let found = mentions(text, &["a"], "", false).unwrap().renames;
+            let found = found.iter().map(|Rename { from, to }| {
+                let lines: Vec<&str> = lines(text);
+                for name in [from, to] {
+                    let word = if name.word == "default" && from.character == to.character {
+                        &to.word
+                    } else {
+                        &name.word
+                    };
+                    assert!(
+                        lines[name.line][name.character..].starts_with(&word[..]),
+                        "{text}: {name:?}"
+                    );
+                }
+                (to.line, &from.word[..], &to.word[..])
+            });
             assert_eq!(found.collect::<Vec<_>>(), renames, "{text}");
+        }
+        // It is found from each of the two names, in the units of the server.
+        for (utf8, column) in [(false, 11), (true, 14)] {
+            for word in ["a", "b"] {
+                let found = mentions("use é😀::{a as b};", &[word], "", utf8).unwrap();
+                let [Rename { from, to }] = &found.renames[..] else {
+                    panic!("{found:?}");
+                };
+                let name = |word: &str, character| Name {
+                    word: word.to_owned(),
+                    line: 0,
+                    character,
+                };
+                let start = column - 1;
+                assert_eq!((from, to), (&name("a", start), &name("b", start + 5)));
+            }
+        }
+    }
+
+    #[test]
+    fn an_export_has_a_default() {
+        for (text, starts, default) in [
+            ("export default 1;", &[0, 15][..], Some(7)),
+            ("/* a */ export  default () => 1", &[8, 24], Some(16)),
+            ("export\n  default 1", &[0, 17], Some(9)),
+            ("export default\n  1", &[0, 17], Some(7)),
+            ("export const a = 1", &[0, 7, 13], None),
+            ("export defaults", &[0, 7], None),
+            ("exports default", &[0, 8], None),
+            ("a.default (1)", &[0, 10], None),
+        ] {
+            for at in starts {
+                assert_eq!(default_at(text, *at), default, "{text:?} at {at}");
+            }
         }
     }
 

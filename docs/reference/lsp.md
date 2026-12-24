@@ -243,7 +243,8 @@ that cannot be asked is named in the note, and the others still answer.
 - References include the definition. An import or export can give a thing another name, as in
   `from core import charge as pay`. You can ask about any of its names. The TypeScript server lists the uses of all of
   them, `pyright` those of the first name and of the one you asked about, and `rust-analyzer` those of the first name.
-  Lines with the others are in [`also_in`](#complete-and-also_in).
+  Lines with the others are in [`also_in`](#complete-and-also_in). Where Python code imports one name from two modules,
+  as with `try` and `except ImportError`, the uses of both functions are listed.
 
 ### `complete` and `also_in`
 
@@ -257,7 +258,10 @@ be on a line of `also_in`. **So look at the lines of `also_in` before you rename
 - A line of `locations` is not listed, even if it has the name twice, or if `limit` cut it from the list.
 - At most 20 files are listed, and 10 lines of each. `more: true` says that the file has others. `also_in_count` counts
   the files when not all are listed.
-- Lines with another name that an import or export gives the symbol are listed too. At most six names are looked for.
+- Lines with another name that an import or export gives the symbol are listed too. At most six names are looked for. An
+  import in `also_in` can give it a name that is not among them: ask about that one too.
+- When not all fit, the lines that have only the name from the definition are left out first. The server lists its uses,
+  so elsewhere it is mostly the name of something else, such as `Error` in Rust.
 - `also_in` does not make `complete` false.
 - Looked at are the files that the server handles, for TypeScript also `.vue`, `.svelte`, `.astro`, `.html` and `.mdx`,
   for Python also `.ipynb` and `.pyx`. A file that is larger than 2 MiB is listed without lines and with `more: true`.
@@ -386,6 +390,10 @@ Each begins with the name of the server, unless it says otherwise. `...` stands 
 | `cargo does not check code that depends on a crate with errors (...)` | Correct the error that it names, and ask again. |
 | `cargo finds no error, but the server does in line N (...)` | Look at the line. Run a check that builds the file. |
 | `"..." is another name for "...", given in ...; ask at "..." there for all uses` | What it is another name for could not be asked about, so only the uses of this name are listed. Ask at the first name, in the line that the note names. For a default export: ask where it is defined. |
+| `did not say in time where "..." is defined, so uses under another name can be missing` | The uses of this name are listed. Ask again later. |
+| `refused to say where "..." is defined, so uses under another name can be missing` | The same. Search for the other names. |
+| `had no time for the other names of "..."` | `also_in` has only lines with this name. Ask again later. |
+| `a file changed before ... had read it, so lines can be wrong` | Begins with these words. Ask again. |
 | `also ends a line at a character that is in this file before the symbol, ...` | `pyright` and TypeScript. Search, or remove the character: see [lines](#answers). |
 | `lists at most N symbols for a name` | Ask with more of the name. |
 | `N files were left out; ask about them with path` | Ask about them with `path`. |

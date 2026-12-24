@@ -399,7 +399,7 @@ with `--no-verify`:
 | `reins-tools` | 48 | 1.2 MiB (301.8 KiB) |
 | `reins-sqlite` | 18 | 381.0 KiB (98.2 KiB) |
 | `reins-mcp` | 35 | 637.0 KiB (155.8 KiB) |
-| `reins-lsp` | 29 | 680.7 KiB (171.4 KiB) |
+| `reins-lsp` | 30 | 713.0 KiB (178.8 KiB) |
 | `reins-coding` | 38 | 690.5 KiB (160.4 KiB) |
 | `reins-runtime` | 74 | 1.9 MiB (456.4 KiB) |
 | `reins` | 8 | 219.0 KiB (72.0 KiB) |

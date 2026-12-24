@@ -2,9 +2,11 @@
 //! answer leaves out.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::{poll_fn, Future};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use reins_core::error::errors;
@@ -27,6 +29,8 @@ use crate::uri;
 
 /// How many files are opened for the projects and because no project that is loaded has them.
 const MAX_LOOSE: usize = 70;
+/// About how many files a server is asked at once.
+const AT_ONCE: usize = 32;
 /// What a note ends with. The tools put something else there where a search by text is no help.
 pub(crate) const INSTEAD: &str = "use workspace.search for a full answer";
 /// The end of the note about a server that may only need more time.
@@ -71,6 +75,28 @@ pub(crate) struct Coverage {
     open: BTreeSet<String>,
     /// Projects it does not analyse because they are too large.
     disabled: Option<String>,
+}
+
+/// The results of `tasks`, which run at the same time.
+async fn all<T>(tasks: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
+    let mut results: Vec<Option<T>> = Vec::new();
+    let mut tasks: Vec<_> = tasks.map(Box::pin).collect();
+    results.resize_with(tasks.len(), || None);
+    poll_fn(|context| {
+        for (task, result) in tasks.iter_mut().zip(&mut results) {
+            if result.is_none() {
+                if let Poll::Ready(done) = task.as_mut().poll(context) {
+                    *result = Some(done);
+                }
+            }
+        }
+        match results.iter().all(Option::is_some) {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    })
+    .await;
+    results.into_iter().flatten().collect()
 }
 
 /// The capability a server without a preset has when it answers `method`, and what that is for.
@@ -304,10 +330,15 @@ impl Turn {
         &self,
         files: impl Iterator<Item = &'f String>,
     ) -> Result<Vec<&'f String>, Stop> {
+        let files = files.filter(|path| self.session().handles(path));
+        let files: Vec<&String> = files.collect();
         let mut missed = Vec::new();
-        for path in files {
-            if self.session().handles(path) && !self.covers(path).await? {
-                missed.push(path);
+        for some in files.chunks(AT_ONCE) {
+            let answers = all(some.iter().map(|path| self.covers(path))).await;
+            for (path, covers) in some.iter().zip(answers) {
+                if !covers? {
+                    missed.push(*path);
+                }
             }
         }
         Ok(missed)
@@ -387,6 +418,35 @@ impl Turn {
             (!self.is_gone(&file)).then(|| (Spot::new(file, &range["start"]), end))
         };
         items.iter().filter_map(ends).collect()
+    }
+
+    /// Where that is defined which is at `line` and `character` of the file `path`: from where to
+    /// where its name goes, or all of it.
+    pub async fn definition(
+        &self,
+        path: &str,
+        line: usize,
+        character: usize,
+    ) -> Result<Vec<(Spot, Spot)>, Stop> {
+        if self.session().server.traits.projects != Projects::TypeScript {
+            let params = json!({
+                "textDocument": self.document(path),
+                "position": {"line": line, "character": character},
+            });
+            let answer = self.ask("textDocument/definition", params).await?;
+            return Ok(self.ranges(&answer));
+        }
+        // As with `references`.
+        let file = self.absolute(path);
+        let arguments = json!({"file": file, "line": line + 1, "offset": character + 1});
+        let answer = self.tsserver("definition", arguments).await?;
+        let items = answer.as_array().map_or(&[][..], Vec::as_slice);
+        let ranges = items.iter().filter_map(|item| {
+            let file = self.file_at(item["file"].as_str()?);
+            let end = Spot::from_one(file.clone(), &item["end"]);
+            Some((Spot::from_one(file, &item["start"]), end))
+        });
+        Ok(ranges.collect())
     }
 
     /// The references to what is defined at `line` and `character` of the file `path`.

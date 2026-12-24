@@ -17,26 +17,23 @@ use serde_json::{json, Map, Value};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::answer::{beside, cut_to, outline, Answer, File, Lines, Problem, Spot, Symbol};
+use crate::answer::{beside, cut_to, outline, Answer, File, Lines, Problem, Symbol};
 use crate::ask::{Stop, Turn, AGAIN, INSTEAD, LATER};
 use crate::check::{Check, Joined};
 use crate::config::{extension, Server, MAX_MS};
+use crate::names::{by_definition, Asked, Names};
 use crate::pool::{LanguageServers, Subject};
 use crate::preset::{Diagnostics, Open, Projects};
 use crate::spec::spec;
 use crate::sync::{directory, Files, MAX_TEXT_BYTES};
 use crate::text::{
-    cut, find_symbol, last_part, lines, mentions, shown, to_character, word_at, Mentions,
+    cut, find_symbol, last_part, lines, mentions, shown, to_character, word_at, word_start, Name,
 };
 
 const DEFAULT_LIMIT: usize = 100;
 pub(crate) const MAX_LIMIT: u64 = 1000;
 /// The last line there is in the protocol.
 const MAX_LINE: u64 = i32::MAX as u64;
-/// How many names of one symbol are looked for.
-const MAX_NAMES: usize = 6;
-/// The ends of the files that only declare what is written elsewhere.
-const DECLARATIONS: [&str; 3] = [".d.ts", ".d.mts", ".d.cts"];
 /// What is left of a call's deadline when the waiting ends, for the answer that says so.
 const MARGIN: Duration = Duration::from_secs(2);
 
@@ -319,52 +316,77 @@ impl CodeTool {
             "textDocument/definition"
         };
         let word = word_at(text, byte, marks);
-        let mut words = vec![word.to_owned()];
+        let utf8 = turn.session().link().utf8;
+        let asked = Asked {
+            path,
+            name: Name {
+                word: word.to_owned(),
+                line,
+                character: to_character(text, word_start(text, byte, marks), utf8),
+            },
+        };
+        let mut names = Names::new(word);
         let mut named = match wide && !word.is_empty() {
-            true => turn.having(|text| mentions(text, &words, marks)).await?,
+            true => {
+                turn.having(|text| mentions(text, &names.words, marks, utf8))
+                    .await?
+            }
             false => Vec::new(),
         };
         let mut missed = turn.missed(named.iter().map(|(path, _)| *path)).await?;
-        let answer = turn.ask(method, params.clone()).await;
+        let answer = turn.ask(method, params).await;
         let spots = answer.as_ref().map(|answer| turn.locations(answer));
         let mut spots = spots.unwrap_or_default();
 
         let mut another = None;
         if wide && !word.is_empty() && !spots.is_empty() {
-            let origin = names(&mut words.clone(), &named, &spots, None);
-            let (names, all) =
-                by_definition(&turn, word, params, marks, origin.is_some(), &mut spots).await?;
-            words.extend(names.into_iter().filter(|name| name != word));
+            let origin = names.origin(&named, &spots);
+            let defined = by_definition(&turn, &asked, marks, origin.as_ref(), &mut spots).await?;
+            let first = defined.first.iter().filter(|name| *name != word);
+            names.words.extend(first.cloned());
+            names.first.extend(defined.first);
             // A server that lists what is outside of the workspace follows the name to there.
             let inside = spots.iter().all(|spot| spot.inside().is_some());
-            another = origin
-                .filter(|_| !all && inside)
-                .map(|origin| origin.note(word));
-        }
-        // An import among the places can give one more name to look for.
-        let counts_first_only = (server.traits.projects == Projects::Cargo).then_some(path);
-        let mut known = 1;
-        loop {
-            if words.len() > known {
-                known = words.len();
-                let before: BTreeSet<&String> = named.iter().map(|(path, _)| *path).collect();
-                named = turn.having(|text| mentions(text, &words, marks)).await?;
-                let paths = named.iter().map(|(path, _)| *path);
-                let new = paths.filter(|path| !before.contains(path));
-                missed.extend(turn.missed(new).await?);
+            let origin = origin.filter(|_| !defined.all && inside);
+            another = origin.map(|origin| origin.note()).or(defined.trouble);
+            // An import among the places can give one more name to look for.
+            let mut known = 1;
+            loop {
+                if names.words.len() > known {
+                    known = names.words.len();
+                    let mut in_time = Instant::now() < turn.until;
+                    if in_time {
+                        let files: BTreeSet<&String> =
+                            named.iter().map(|(path, _)| *path).collect();
+                        let wanted = |text: &str| mentions(text, &names.words, marks, utf8);
+                        named = turn.having(wanted).await?;
+                        let new = named.iter().map(|(path, _)| *path);
+                        match turn.missed(new.filter(|path| !files.contains(path))).await {
+                            Ok(more) => missed.extend(more),
+                            Err(Stop::Note(_)) => in_time = false,
+                            Err(stop) => return Err(stop),
+                        }
+                    }
+                    if !in_time {
+                        // What was found until now is an answer too.
+                        let what = "had no time for the other names of";
+                        let name = &server.name;
+                        another.get_or_insert_with(|| format!("{name} {what} {word:?}; {LATER}"));
+                        break;
+                    }
+                }
+                names.follow(&named, &spots, server.traits.projects, &asked);
+                if names.words.len() == known {
+                    break;
+                }
             }
-            names(&mut words, &named, &spots, counts_first_only);
-            if words.len() == known {
-                break;
-            }
         }
-        let places: BTreeSet<_> = spots.iter().filter_map(Spot::inside).collect();
-        let also_in = named.into_iter().filter_map(|(path, found)| {
-            let Some(Mentions { mut lines, .. }) = found else {
-                return Some(beside(path, None));
+        let also_in = named.iter().filter_map(|(path, found)| {
+            let Some(found) = found else {
+                return Some((false, beside(path, None)));
             };
-            lines.retain(|line| !places.contains(&(path, *line)));
-            (!lines.is_empty()).then(|| beside(path, Some(&lines)))
+            let (last, lines) = names.beside(path, found, &spots);
+            (!lines.is_empty()).then(|| (last, beside(path, Some(&lines))))
         });
         let also_in = also_in.collect();
         let mut before = lines(&content);
@@ -392,15 +414,19 @@ impl CodeTool {
                 "{name} {what} {symbol:?} there; use workspace.search"
             ));
         }
-        let notes: Vec<String> = [moved, another, note].into_iter().flatten().collect();
-        let note = (!notes.is_empty()).then(|| notes.join(". "));
-
         let more = cut_to(&mut spots, limit, |spot| spot);
         let mut lines = Lines::new(&turn);
         let mut items = Vec::new();
         for spot in &spots {
             items.push(lines.location(spot).await?);
         }
+        let name = &server.name;
+        let changed = lines.moved.then(|| {
+            format!("a file changed before {name} had read it, so lines can be wrong; {AGAIN}")
+        });
+        let notes = [moved, changed, another, note];
+        let notes: Vec<String> = notes.into_iter().flatten().collect();
+        let note = (!notes.is_empty()).then(|| notes.join(". "));
         Ok(Answer {
             also_in,
             ..self.of(&turn, items, more, note)
@@ -620,140 +646,6 @@ fn moved(server: &Server, before: &[&str]) -> Option<String> {
                     may have been asked about something else";
         format!("{name} {what}; use workspace.search")
     })
-}
-
-/// The line of an import or an export that gives a symbol the name that is asked about.
-struct Origin {
-    path: String,
-    line: usize,
-    /// What it is called before: `default` for a default export.
-    from: String,
-}
-
-impl Origin {
-    /// The note for an answer that has only the uses of the name `word`.
-    fn note(&self, word: &str) -> String {
-        let (what, there) = match &self.from[..] {
-            "default" => (
-                "a default export".to_owned(),
-                "where that is defined".to_owned(),
-            ),
-            from => (format!("{from:?}"), format!("at {from:?} there")),
-        };
-        let (path, line) = (&self.path, self.line + 1);
-        format!(
-            "{word:?} is another name for {what}, given in {path}:{line}; ask {there} for all uses"
-        )
-    }
-}
-
-/// Add to `words`, the names of a symbol, those that the imports and exports among its places
-/// `spots` give it. `named` is where the words are in the text. Returned is what gives it the first
-/// one.
-///
-/// `rust-analyzer` counts only the uses of the name that is in the definition, whichever it is asked
-/// about. So with it, for a question about the file `asked`, the names are followed from the text
-/// alone, and in both directions.
-fn names(
-    words: &mut Vec<String>,
-    named: &[(&String, Option<Mentions>)],
-    spots: &[Spot],
-    asked: Option<&str>,
-) -> Option<Origin> {
-    let places: BTreeSet<_> = spots.iter().filter_map(Spot::inside).collect();
-    let renames = named.iter().flat_map(|(path, found)| {
-        let renames = found.iter().flat_map(|found| &found.renames);
-        renames.map(move |(line, from, to)| (*path, *line, from, to))
-    });
-    let origin = renames.clone().find(|(path, line, _, to)| {
-        **to == words[0] && (places.contains(&(*path, *line)) || asked == Some(&path[..]))
-    });
-    for (path, line, from, to) in renames {
-        // The definition has another name than the first one, or none of the others.
-        let given = match *from == words[0] {
-            true => origin.is_some(),
-            false => words.contains(from) || (*to == words[0] && asked == Some(&path[..])),
-        };
-        if !(places.contains(&(path, line)) || (asked.is_some() && given)) {
-            continue;
-        }
-        let name = match asked.is_some() && words.contains(to) {
-            true => from,
-            false => to,
-        };
-        if words.len() < MAX_NAMES && !words.contains(name) {
-            words.push(name.clone());
-        }
-    }
-    origin.map(|(path, line, from, _)| Origin {
-        path: path.clone(),
-        line,
-        from: from.clone(),
-    })
-}
-
-/// Add to `spots`, the references to a symbol, those that the server lists where the symbol is
-/// defined. Asked about another name of it, a server can list only the uses of that name, or only
-/// those of one project. `renamed` is whether the text shows that it is another name, and `params`
-/// where it is. Returned are the names it has there, and whether that is all it stands for.
-async fn by_definition(
-    turn: &Turn,
-    word: &str,
-    params: Value,
-    marks: &str,
-    renamed: bool,
-    spots: &mut Vec<Spot>,
-) -> Result<(Vec<String>, bool), Stop> {
-    let projects = turn.session().server.traits.projects;
-    let typescript = projects == Projects::TypeScript;
-    match projects {
-        // They find what a name stands for by themselves.
-        Projects::Cargo | Projects::Go => return Ok((Vec::new(), true)),
-        Projects::TypeScript | Projects::Python => {}
-        Projects::Root if renamed => {}
-        Projects::Root => return Ok((Vec::new(), true)),
-    }
-    // A server that cannot do this has still answered the question itself.
-    let known = |stop| match stop {
-        Stop::Failed(_) if turn.session().end().is_none() => Ok(()),
-        Stop::Note(_) if Instant::now() < turn.until => Ok(()),
-        stop => Err(stop),
-    };
-    let defined = match turn.ask("textDocument/definition", params).await {
-        Ok(answer) => turn.ranges(&answer),
-        Err(stop) => known(stop).map(|()| Vec::new())?,
-    };
-    // The others the server for TypeScript gives are signatures: a constructor, or the type of a
-    // function.
-    let most = if typescript { 1 } else { defined.len() };
-    let (mut names, mut all) = (Vec::new(), !defined.is_empty());
-    let mut lines = Lines::new(turn);
-    for range in &defined[..most.min(defined.len())] {
-        let place = lines.defined(range, marks).await?;
-        let (Some((character, name)), Some((path, line))) = (place, range.0.inside()) else {
-            all = false;
-            continue;
-        };
-        if name == word && spots.contains(&range.0) {
-            // It has followed the name.
-            continue;
-        }
-        // What is declared there can stand for many files: `declare module "*.css"`.
-        if typescript && DECLARATIONS.iter().any(|end| path.ends_with(end)) {
-            all = false;
-            continue;
-        }
-        let more = match turn.references(path, line, character).await {
-            Ok(more) => more,
-            Err(stop) => known(stop).map(|()| Vec::new())?,
-        };
-        all &= !more.is_empty();
-        spots.extend(more);
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    Ok((names, all))
 }
 
 /// The symbols one server finds for `query`.
