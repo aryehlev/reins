@@ -99,6 +99,8 @@ pub(crate) struct Connection {
     table: Arc<Mutex<Table>>,
     /// `None` closes the server's standard input.
     queue: mpsc::Sender<Option<Value>>,
+    /// The requests that are not cancelled when they are given up.
+    kept: &'static [&'static str],
 }
 
 /// A connection and its tasks.
@@ -111,7 +113,12 @@ pub(crate) struct Opened {
 }
 
 impl Connection {
-    pub fn open<R, W>(output: R, input: W, events: Arc<Events>) -> Opened
+    pub fn open<R, W>(
+        output: R,
+        input: W,
+        events: Arc<Events>,
+        kept: &'static [&'static str],
+    ) -> Opened
     where
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
@@ -121,7 +128,7 @@ impl Connection {
         let (answers, theirs) = mpsc::channel(ANSWERS);
         let writer = tokio::spawn(write(input, ours, theirs));
         let reader = tokio::spawn(read(output, table.clone(), answers, events));
-        let connection = Arc::new(Self { table, queue });
+        let connection = Arc::new(Self { table, queue, kept });
         Opened {
             connection,
             reader,
@@ -129,7 +136,8 @@ impl Connection {
         }
     }
 
-    /// Ask the server. A request that is given up is cancelled, and its answer dropped.
+    /// Ask the server. A request that is given up is cancelled, if the server can take that, and
+    /// its answer dropped.
     pub async fn request(&self, method: &str, params: Value) -> Reply {
         self.ask(method, params, false).await
     }
@@ -147,7 +155,7 @@ impl Connection {
             Waiting {
                 connection: self,
                 id,
-                sent: false,
+                cancels: false,
             }
         };
         let mut message = json!({"jsonrpc": "2.0", "id": waiting.id, "method": method});
@@ -155,7 +163,8 @@ impl Connection {
             message["params"] = params;
         }
         // Fails when the writer has ended; the reader or the process will say why.
-        waiting.sent = self.queue.send(Some(message)).await.is_ok();
+        let sent = self.queue.send(Some(message)).await.is_ok();
+        waiting.cancels = sent && !self.kept.contains(&method);
         let ended = || Err(Failure::Over(End::Exited));
         reply.await.unwrap_or_else(|_| ended())
     }
@@ -196,13 +205,14 @@ impl Connection {
 struct Waiting<'a> {
     connection: &'a Connection,
     id: i64,
-    sent: bool,
+    /// Whether the server is told when it is given up.
+    cancels: bool,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let given_up = lock(&self.connection.table).pending.remove(&self.id);
-        if given_up.is_some() && self.sent {
+        if given_up.is_some() && self.cancels {
             let params = json!({"id": self.id});
             let cancel = json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": params});
             let _ = self.connection.queue.try_send(Some(cancel));
@@ -309,7 +319,7 @@ mod tests {
         let (input, reads) = tokio::io::duplex(1 << 16);
         let (writes, output) = tokio::io::duplex(1 << 16);
         let events = Arc::new(Events::new(Value::Null));
-        let opened = Connection::open(output, input, events);
+        let opened = Connection::open(output, input, events, &["kept"]);
         (opened, BufReader::new(reads), writes)
     }
 
@@ -369,8 +379,15 @@ mod tests {
     #[tokio::test]
     async fn a_request_that_is_given_up_is_cancelled_and_its_answer_dropped() {
         let (opened, mut reads, mut writes) = pair();
+        // The server is not told that this one is given up: the next message is another one.
+        let kept = asks(&opened.connection, "kept");
+        assert_eq!(next(&mut reads).await["method"], "kept");
+        kept.abort();
+        assert!(kept.await.unwrap_err().is_cancelled());
         let first = asks(&opened.connection, "first");
-        let id = next(&mut reads).await["id"].clone();
+        let request = next(&mut reads).await;
+        assert_eq!(request["method"], "first");
+        let id = request["id"].clone();
         first.abort();
         let cancel = next(&mut reads).await;
         assert_eq!(cancel["method"], "$/cancelRequest");
@@ -414,7 +431,7 @@ mod tests {
         let (input, _reads) = tokio::io::duplex(64);
         let (mut writes, output) = tokio::io::duplex(1 << 16);
         let events = Arc::new(Events::new(Value::Null));
-        let opened = Connection::open(output, input, events);
+        let opened = Connection::open(output, input, events, &["kept"]);
         let asking = async {
             for id in 0..2 * ANSWERS {
                 let request = json!({"id": id, "method": "window/showDocument"});

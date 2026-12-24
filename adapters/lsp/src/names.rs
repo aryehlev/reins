@@ -9,7 +9,10 @@ use tokio::time::Instant;
 use crate::answer::{Lines, Spot};
 use crate::ask::{Stop, Turn, INSTEAD, LATER};
 use crate::preset::Projects;
-use crate::text::{middle, Mentions, Name, Rename};
+use crate::text::{
+    imported, middle, to_character, to_column, without_mark, word_at, word_start, Import, Mentions,
+    Name, Rename,
+};
 
 /// How many names of one symbol are looked for.
 const MAX_NAMES: usize = 6;
@@ -42,8 +45,12 @@ impl<'a> Places<'a> {
     /// Whether `name` in the file `path` is one of them. A place can be one character off: before
     /// the name for a quote, behind its start for a byte order mark that a server counts.
     fn has(&self, path: &str, name: &Name) -> bool {
-        let near = name.character.saturating_sub(1)..=name.character + 1;
-        let starts = self.0.get(&(path, name.line));
+        self.has_at(path, name.line, name.character)
+    }
+
+    fn has_at(&self, path: &str, line: usize, character: usize) -> bool {
+        let near = character.saturating_sub(1)..=character + 1;
+        let starts = self.0.get(&(path, line));
         starts.is_some_and(|starts| starts.iter().any(|start| near.contains(start)))
     }
 
@@ -165,17 +172,18 @@ impl Names {
         }
     }
 
-    /// The lines that `found` has beside the places `spots` of the file `path`. Those that have
-    /// only a [first](Self::first) name come last; whether there are only such ones.
-    pub fn beside(&self, path: &str, found: &Mentions, spots: &[Spot]) -> (bool, Vec<usize>) {
-        let places = spots.iter().filter_map(Spot::inside);
-        let places: BTreeSet<usize> = places
-            .filter(|(place, _)| *place == path)
-            .map(|(_, line)| line)
-            .collect();
+    /// The lines that `found` has in the file `path` beside `places`, the lines of the answer.
+    /// Those that have only a [first](Self::first) name come last; whether there are only such
+    /// ones.
+    pub fn beside(
+        &self,
+        path: &str,
+        found: &Mentions,
+        places: &BTreeSet<(&str, usize)>,
+    ) -> (bool, Vec<usize>) {
         let mut lines: BTreeMap<usize, bool> = BTreeMap::new();
         for (line, word) in &found.lines {
-            if !places.contains(line) {
+            if !places.contains(&(path, *line)) {
                 *lines.entry(*line).or_insert(true) &= self.first.contains(&self.words[*word]);
             }
         }
@@ -215,8 +223,23 @@ pub(crate) async fn by_definition(
         ..Defined::default()
     };
     match projects {
-        // They find what a name stands for by themselves.
-        Projects::Cargo | Projects::Go => return Ok(found),
+        // They find what a name stands for by themselves. The places of the first have the name
+        // that is in the definition.
+        Projects::Go => return Ok(found),
+        Projects::Cargo => {
+            let mut lines = Lines::new(turn);
+            let other =
+                |name: &String| !["", "self", "Self", "super", "crate"].contains(&&name[..]);
+            if !Places::new(spots).has(asked.path, &asked.name) {
+                for spot in &*spots {
+                    if let Some(name) = lines.word(spot, marks).await?.filter(other) {
+                        found.first.push(name);
+                        break;
+                    }
+                }
+            }
+            return Ok(found);
+        }
         Projects::TypeScript | Projects::Python => {}
         Projects::Root if origin.is_some() => {}
         Projects::Root => return Ok(found),
@@ -300,4 +323,235 @@ pub(crate) async fn by_definition(
         }
     }
     Ok(found)
+}
+
+/// What a server that may refuse it says to a question: `None` when it does, or has no time.
+fn some<T>(turn: &Turn, answer: Result<T, Stop>) -> Result<Option<T>, Stop> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(Stop::Failed(_)) if turn.session().end().is_none() => Ok(None),
+        Err(Stop::Note(_)) => Ok(None),
+        Err(stop) => Err(stop),
+    }
+}
+
+/// What is asked once in a question about uses in TypeScript.
+#[derive(Default)]
+pub(crate) struct Once {
+    /// The files whose default export was asked about.
+    defaults: BTreeSet<String>,
+    /// How many places were checked.
+    checked: usize,
+    /// Whether what a module exports under a name is the symbol.
+    exports: BTreeMap<(String, String), bool>,
+}
+
+impl Once {
+    /// Add the uses of the default export, where that is only the name of a symbol with the places
+    /// `spots`: for `export default charge;` the server lists `module.default` only when it is
+    /// asked at the `default`.
+    pub async fn add_defaults(
+        &mut self,
+        turn: &Turn,
+        named: &Named<'_>,
+        spots: &mut Vec<Spot>,
+    ) -> Result<(), Stop> {
+        let mut more = Vec::new();
+        let places = Places::new(spots);
+        for (path, Rename { from, to }) in renames(named) {
+            let exports = to.word == "default" && places.has(path, from);
+            if exports && self.defaults.len() < MAX_NAMES && self.defaults.insert(path.to_owned()) {
+                let uses = turn.references(path, to.line, to.character).await;
+                more.extend(some(turn, uses)?.unwrap_or_default());
+            }
+        }
+        spots.extend(more);
+        Ok(())
+    }
+
+    /// Take out of `spots` the uses of other symbols. When a module passes on all that another one
+    /// has, but exports something else under one of the names, the server lists the uses of that
+    /// too. It does know where each import leads to. Whether there was time for all of them.
+    pub async fn leave_others(
+        &mut self,
+        turn: &Turn,
+        marks: &str,
+        asked: &Asked<'_>,
+        spots: &mut Vec<Spot>,
+    ) -> Result<bool, Stop> {
+        if self.checked == spots.len() {
+            return Ok(true);
+        }
+        let mut files: BTreeMap<&str, Vec<&Spot>> = BTreeMap::new();
+        for spot in &*spots {
+            if let Some((path, _)) = spot.inside() {
+                files.entry(path).or_default().push(spot);
+            }
+        }
+        let places = Places::new(spots);
+        let mut others: BTreeSet<Spot> = BTreeSet::new();
+        let mut in_time = true;
+        for (path, here) in files {
+            let Some(text) = turn.text(path).await? else {
+                continue;
+            };
+            let text = Text::new(&text, turn.session().link().utf8);
+            let here: Vec<(&Spot, usize)> = here
+                .into_iter()
+                .map(|spot| (spot, text.byte(spot)))
+                .collect();
+            for import in imported(text.text) {
+                if !here.iter().any(|(_, byte)| import.at.contains(byte)) {
+                    continue;
+                }
+                let export = (module(path, import.module), import.from.clone());
+                let same = match self.exports.get(&export) {
+                    Some(same) => *same,
+                    None if Instant::now() >= turn.until => {
+                        in_time = false;
+                        continue;
+                    }
+                    None => {
+                        let same = leads_to(turn, marks, path, &text, &import, &places).await?;
+                        self.exports.insert(export, same);
+                        same
+                    }
+                };
+                let of = |byte: usize| {
+                    let word = word_at(text.text, byte, marks);
+                    import.at.contains(&byte) || import.to.as_deref() == Some(word)
+                };
+                if !same {
+                    let of = here.iter().filter(|(_, byte)| of(*byte));
+                    others.extend(of.map(|(spot, _)| (*spot).clone()));
+                }
+            }
+        }
+        // What is asked about is a use of itself.
+        let others: Vec<Spot> = others.into_iter().collect();
+        if !Places::new(&others).has(asked.path, &asked.name) {
+            spots.retain(|spot| others.binary_search(spot).is_err());
+        }
+        self.checked = spots.len();
+        Ok(in_time)
+    }
+}
+
+/// Whether `import` in the file `path` leads to the symbol with these `places`. Yes when that is not
+/// known.
+async fn leads_to(
+    turn: &Turn,
+    marks: &str,
+    path: &str,
+    text: &Text<'_>,
+    import: &Import<'_>,
+    places: &Places<'_>,
+) -> Result<bool, Stop> {
+    // The last of its names is the one it has here.
+    let start = word_start(text.text, import.at.end, marks);
+    let name = &text.text[start..import.at.end];
+    let (line, character) = text.place(start);
+    let character = character + middle(name, text.utf8);
+    let defined = turn.definition(path, line, character).await;
+    let defined = some(turn, defined)?.unwrap_or_default();
+    let mut lines = Lines::new(turn);
+    for range in &defined {
+        let Some((path, line)) = range.0.inside() else {
+            return Ok(true);
+        };
+        let declares = DECLARATIONS.iter().any(|end| path.ends_with(end));
+        if declares || places.has_at(path, line, range.0.character) {
+            return Ok(true);
+        }
+        let Some((line, character, name)) = lines.defined(range, marks).await? else {
+            return Ok(true);
+        };
+        if places.has_at(path, line, character - middle(&name, text.utf8)) {
+            return Ok(true);
+        }
+    }
+    Ok(defined.is_empty())
+}
+
+/// The module that `name` stands for in the file `path`. Only a relative one is the same in the
+/// files of another directory.
+fn module(path: &str, name: &str) -> String {
+    let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+    if !name.starts_with('.') {
+        return format!("{directory}:{name}");
+    }
+    let mut parts: Vec<&str> = directory
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|part| *part != "..") => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// A text and where its lines begin.
+struct Text<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+    utf8: bool,
+}
+
+impl<'a> Text<'a> {
+    fn new(text: &'a str, utf8: bool) -> Self {
+        let text = without_mark(text);
+        let ends = text.match_indices('\n').map(|(at, _)| at + 1);
+        Self {
+            text,
+            starts: std::iter::once(0).chain(ends).collect(),
+            utf8,
+        }
+    }
+
+    /// The byte that `spot` begins at.
+    fn byte(&self, spot: &Spot) -> usize {
+        let Some(start) = self.starts.get(spot.line) else {
+            return self.text.len();
+        };
+        let line = self.text[*start..].split('\n').next().unwrap_or_default();
+        let column = to_column(line, spot.character, self.utf8);
+        let byte = line.char_indices().nth(column - 1);
+        start + byte.map_or(line.len(), |(byte, _)| byte)
+    }
+
+    /// The line and the character of the byte `at`.
+    fn place(&self, at: usize) -> (usize, usize) {
+        let line = self.starts.partition_point(|start| *start <= at) - 1;
+        let start = self.starts[line];
+        (
+            line,
+            to_character(&self.text[start..], at - start, self.utf8),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_has_one_name_in_every_file() {
+        for (path, name, same) in [
+            ("src/a/b.ts", "../index", "src/index"),
+            ("src/c.ts", "./index", "src/index"),
+            ("src/a/b/c.ts", "../../index/", "src/index"),
+            ("a.ts", ".", ""),
+            ("a.ts", "../b", "../b"),
+            ("a.ts", "../../b", "../../b"),
+            ("src/a.ts", "b/c", "src:b/c"),
+        ] {
+            assert_eq!(module(path, name), same, "{name} in {path}");
+        }
+    }
 }

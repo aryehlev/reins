@@ -77,8 +77,9 @@ pub struct Behaviour {
     /// Requests it exits in.
     pub exits_in: Vec<String>,
     /// Requests it does not answer before the test says `answer`, all of them or those about one
-    /// file (`textDocument/references a.py`) or for one command. With `begin` a check begins only
-    /// when the test says so, and never when it is ended before that.
+    /// file (`textDocument/references a.py`), for one command, or for that about one file
+    /// (`workspace/executeCommand definition a.ts`). With `begin` a check begins only when the
+    /// test says so, and never when it is ended before that.
     pub holds: Vec<String>,
     /// How many `textDocument/references` it refuses because the content was modified.
     pub modified: u32,
@@ -118,6 +119,8 @@ pub struct Behaviour {
     pub lazy: bool,
     /// It answers with what it read first, whatever has changed since.
     pub stale: bool,
+    /// Lines (`b.ts:2`) whose names are defined in another one, whatever has the same name.
+    pub leads: BTreeMap<String, String>,
 }
 
 /// Whether the compiler does not find the problem that [`Kind::RustAnalyzer`] finds.
@@ -704,7 +707,13 @@ impl Server {
                 None => self.relative(&params["textDocument"]["uri"]),
             };
             let about = format!("{method} {about}");
-            if held.iter().any(|held| held == method || *held == about) {
+            let file = params["arguments"][1]["file"].as_str();
+            let holds = |held: &String| match held.strip_prefix(&about) {
+                Some("") => true,
+                Some(end) => file.is_some_and(|file| file.ends_with(&end.replace(' ', "/"))),
+                None => held == method,
+            };
+            if held.iter().any(holds) {
                 self.waiting.push(message);
             } else if self.behaviour.modified > 0 && method == "textDocument/references" {
                 self.behaviour.modified -= 1;
@@ -886,13 +895,28 @@ impl Server {
             })
             .map(|(_, word)| word.to_owned())
             .ok_or("nothing there")?;
+        let all = method == "textDocument/references";
+        let from = format!("{path}:{}", at["line"].as_u64().unwrap() + 1);
+        if let Some((path, line)) = self.behaviour.leads.get(&from).filter(|_| !all).map(|to| {
+            let (path, line) = to.split_once(':').unwrap();
+            (path.to_owned(), line.parse::<usize>().unwrap() - 1)
+        }) {
+            let text = self.text(&path).unwrap().lines().nth(line).unwrap();
+            let end = 4 + words(text).nth(1).unwrap().1.len();
+            let place = Place {
+                path,
+                line,
+                start: 4,
+                end,
+            };
+            return Ok(json!([self.location(&place)]));
+        }
         let zero = json!({"line": 4, "character": 0});
         let range = json!({"start": zero, "end": zero});
         let outside = json!({"uri": "file:///outside/std.toy", "range": range});
         if word == "std" {
             return Ok(outside);
         }
-        let all = method == "textDocument/references";
         // `rust-analyzer` counts only the uses of the name that is defined, whichever it is asked
         // about.
         let alone = self.mentions(&word, |defines| defines).is_empty();
@@ -910,7 +934,7 @@ impl Server {
         if all && word == "default" {
             // `import a from b` is one of the default export of the file `b`.
             let file = path.split('.').next().unwrap();
-            let end = format!(" from {file}");
+            let end = format!(" from \"{file}\"");
             let mut lines = self.code().flat_map(|(_, text)| text.lines());
             let import = lines.find(|line| line.starts_with("import ") && line.ends_with(&end));
             let name = import.and_then(|line| line.split([' ', ',']).nth(1));

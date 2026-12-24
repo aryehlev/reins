@@ -245,6 +245,9 @@ that cannot be asked is named in the note, and the others still answer.
   them, `pyright` those of the first name and of the one you asked about, and `rust-analyzer` those of the first name.
   Lines with the others are in [`also_in`](#complete-and-also_in). Where Python code imports one name from two modules,
   as with `try` and `except ImportError`, the uses of both functions are listed.
+- The TypeScript server can take an import for a use although it leads to something else: to what an `index.ts` with
+  `export *` exports itself under the same name. Such uses are left out of `locations`. Asked about `config`, the
+  imports of `export default config.port` are left out too: they get the port.
 
 ### `complete` and `also_in`
 
@@ -393,6 +396,7 @@ Each begins with the name of the server, unless it says otherwise. `...` stands 
 | `did not say in time where "..." is defined, so uses under another name can be missing` | The uses of this name are listed. Ask again later. |
 | `refused to say where "..." is defined, so uses under another name can be missing` | The same. Search for the other names. |
 | `had no time for the other names of "..."` | `also_in` has only lines with this name. Ask again later. |
+| `had no time to see where the imports lead to, so uses of something else can be among these` | TypeScript. Look at the lines before you change them, or ask again later. |
 | `a file changed before ... had read it, so lines can be wrong` | Begins with these words. Ask again. |
 | `also ends a line at a character that is in this file before the symbol, ...` | `pyright` and TypeScript. Search, or remove the character: see [lines](#answers). |
 | `lists at most N symbols for a name` | Ask with more of the name. |

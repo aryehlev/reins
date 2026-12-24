@@ -399,7 +399,7 @@ impl Session {
             return Err(End::Start("it has no standard streams".to_owned()));
         };
         Ok(Started {
-            opened: Connection::open(output, input, self.events.clone()),
+            opened: Connection::open(output, input, self.events.clone(), self.server.traits.kept),
             process,
             last_words: LastWords::of(errors),
             options,

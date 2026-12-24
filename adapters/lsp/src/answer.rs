@@ -240,6 +240,20 @@ impl<'a> Lines<'a> {
         })
     }
 
+    /// The word that begins at `spot`; `None` outside of the workspace.
+    pub async fn word(&mut self, spot: &Spot, marks: &str) -> Result<Option<String>, ErrorObject> {
+        let utf8 = self.turn.session().link().utf8;
+        let Some((path, number)) = spot.inside() else {
+            return Ok(None);
+        };
+        let text = self.text(path).await?;
+        Ok(lines(text).get(number).map(|line| {
+            let column = to_column(line, spot.character, utf8);
+            let byte = line.char_indices().nth(column - 1);
+            word_at(line, byte.map_or(line.len(), |(byte, _)| byte), marks).to_owned()
+        }))
+    }
+
     /// Where to ask a server about what is defined from `start` to `end`: the line and the
     /// character, and the name that is there. A default export without a name is known at its
     /// `default`. `None` for a place outside of the workspace, a whole file and other code without

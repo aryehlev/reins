@@ -17,11 +17,11 @@ use serde_json::{json, Map, Value};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::answer::{beside, cut_to, outline, Answer, File, Lines, Problem, Symbol};
+use crate::answer::{beside, cut_to, outline, Answer, File, Lines, Problem, Spot, Symbol};
 use crate::ask::{Stop, Turn, AGAIN, INSTEAD, LATER};
 use crate::check::{Check, Joined};
 use crate::config::{extension, Server, MAX_MS};
-use crate::names::{by_definition, Asked, Names};
+use crate::names::{by_definition, Asked, Names, Once};
 use crate::pool::{LanguageServers, Subject};
 use crate::preset::{Diagnostics, Open, Projects};
 use crate::spec::spec;
@@ -349,8 +349,11 @@ impl CodeTool {
             let inside = spots.iter().all(|spot| spot.inside().is_some());
             let origin = origin.filter(|_| !defined.all && inside);
             another = origin.map(|origin| origin.note()).or(defined.trouble);
+            // Without the definition among the places, all imports seem to lead to something else.
+            let led = another.is_none();
             // An import among the places can give one more name to look for.
             let mut known = 1;
+            let mut once = Once::default();
             loop {
                 if names.words.len() > known {
                     known = names.words.len();
@@ -375,17 +378,28 @@ impl CodeTool {
                         break;
                     }
                 }
+                if server.traits.projects == Projects::TypeScript {
+                    once.add_defaults(&turn, &named, &mut spots).await?;
+                    let checked =
+                        !led || once.leave_others(&turn, marks, &asked, &mut spots).await?;
+                    if !checked {
+                        let what = "had no time to see where the imports lead to, so uses of \
+                                    something else can be among these";
+                        another.get_or_insert_with(|| format!("{} {what}; {LATER}", server.name));
+                    }
+                }
                 names.follow(&named, &spots, server.traits.projects, &asked);
                 if names.words.len() == known {
                     break;
                 }
             }
         }
+        let places: BTreeSet<_> = spots.iter().filter_map(Spot::inside).collect();
         let also_in = named.iter().filter_map(|(path, found)| {
             let Some(found) = found else {
                 return Some((false, beside(path, None)));
             };
-            let (last, lines) = names.beside(path, found, &spots);
+            let (last, lines) = names.beside(path, found, &places);
             (!lines.is_empty()).then(|| (last, beside(path, Some(&lines))))
         });
         let also_in = also_in.collect();

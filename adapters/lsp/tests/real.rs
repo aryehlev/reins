@@ -2199,6 +2199,191 @@ async fn real_rust_analyzer_takes_another_name_for_the_first_one() {
 }
 
 #[tokio::test]
+#[ignore = "needs rust-analyzer"]
+async fn real_rust_analyzer_has_names_that_are_written_in_other_ways() {
+    let files = [
+        ("Cargo.toml", ONE_CRATE),
+        ("Cargo.lock", ONE_CRATE_LOCK),
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod error;\npub mod kinds;\npub mod u;\n",
+        ),
+        ("src/error.rs", "pub fn make() {}\n"),
+        (
+            "src/a.rs",
+            "use crate::error::{self as err, make};\npub fn one() {\n    make();\n    err::make();\n}\n",
+        ),
+        (
+            "src/kinds.rs",
+            "pub fn r#type() {}\npub fn r#match(r: u8) -> u8 {\n    r\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "pub use crate::kinds::r#type as first;\npub mod c {\n    pub use super::first as second;\n}\n\
+             pub use c::second as third;\npub fn two() {\n    first();\n}\n",
+        ),
+        (
+            "src/u.rs",
+            "mod x { pub use crate::b::third as last; }\npub fn three() {\n    x::last();\n}\n",
+        ),
+    ];
+    let bench = with(&RUST, &files).await;
+    let kind = ["src/b.rs:1", "src/kinds.rs:1"];
+    let beside = json!({"src/b.rs": [3, 5, 7], "src/u.rs": [1, 3]});
+    let cases = [
+        (
+            at("src/lib.rs", 3, "error"),
+            &["src/a.rs:1", "src/lib.rs:3"][..],
+            json!({"src/a.rs": [4]}),
+            "",
+        ),
+        (at("src/kinds.rs", 1, "r#type"), &kind, beside.clone(), ""),
+        // Four names away from the one in the definition.
+        (at("src/u.rs", 3, "last"), &kind, beside, ""),
+        (
+            at("src/kinds.rs", 2, "r#match"),
+            &["src/kinds.rs:2"],
+            json!({}),
+            "",
+        ),
+    ];
+    answers(&bench, &cases).await;
+    bench.end().await;
+}
+
+#[tokio::test]
+#[ignore = "needs typescript-language-server"]
+async fn real_typescript_does_not_count_an_import_of_something_else() {
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        // The index passes on what the client has, but not its default, and one `load` of its own.
+        (
+            "src/client.ts",
+            "export default class Client {}\nexport function load() {}\nexport function save() {}\n",
+        ),
+        (
+            "src/index.ts",
+            "export * from './client';\nexport default function create() {}\nexport function load() {}\n",
+        ),
+        (
+            "src/app.ts",
+            "import create, { load, save } from './index';\ncreate();\nload();\nsave();\n",
+        ),
+        (
+            "src/in/app.ts",
+            "import Client, { load as first } from '../client';\nnew Client();\nfirst();\n",
+        ),
+        // The default is another thing.
+        (
+            "src/config.ts",
+            "export const config = { port: 80 };\nexport default config.port;\n",
+        ),
+        ("src/port.ts", "import port from './config';\nport;\n"),
+        // The default is only a name, and a use needs none.
+        (
+            "src/page.ts",
+            "const Page = () => 1;\nexport default Page;\n",
+        ),
+        (
+            "src/lazy.ts",
+            "import * as all from './page';\nall.default();\nimport late,{} from './page';\nlate();\n",
+        ),
+        // A name of a part of a namespace.
+        (
+            "src/api.ts",
+            "export namespace Api {\n  export class Http {}\n}\nnew Api.Http();\n",
+        ),
+        (
+            "src/http.ts",
+            "import { Api } from './api';\nimport Short = Api.Http;\nnew Short();\n\
+             export { Short as Shorter };\n",
+        ),
+        (
+            "src/call.ts",
+            "import { Shorter } from './http';\nnew Shorter();\n",
+        ),
+    ];
+    let bench = with(&TYPESCRIPT, &files).await;
+    let first = ["src/client.ts:2", "src/in/app.ts:1", "src/in/app.ts:3"];
+    let page = [
+        "src/lazy.ts:2",
+        "src/lazy.ts:3",
+        "src/lazy.ts:4",
+        "src/page.ts:1",
+        "src/page.ts:2",
+    ];
+    let cases = [
+        (
+            at("src/client.ts", 1, "Client"),
+            &["src/client.ts:1", "src/in/app.ts:1", "src/in/app.ts:2"][..],
+            json!({}),
+            "",
+        ),
+        (
+            at("src/client.ts", 2, "load"),
+            &first,
+            json!({"src/app.ts": [1, 3], "src/index.ts": [3]}),
+            "",
+        ),
+        (
+            at("src/in/app.ts", 3, "first"),
+            &first,
+            json!({"src/app.ts": [1, 3], "src/index.ts": [3]}),
+            "",
+        ),
+        (
+            at("src/client.ts", 3, "save"),
+            &["src/app.ts:1", "src/app.ts:4", "src/client.ts:3"],
+            json!({}),
+            "",
+        ),
+        (
+            at("src/app.ts", 3, "load"),
+            &["src/app.ts:1", "src/app.ts:3", "src/index.ts:3"],
+            json!({"src/client.ts": [2], "src/in/app.ts": [1]}),
+            "",
+        ),
+        (
+            at("src/app.ts", 2, "create"),
+            &["src/app.ts:1", "src/app.ts:2", "src/index.ts:2"],
+            json!({}),
+            "",
+        ),
+        (
+            at("src/config.ts", 1, "config"),
+            &["src/config.ts:1", "src/config.ts:2"],
+            json!({"src/port.ts": [1]}),
+            "",
+        ),
+        (at("src/page.ts", 1, "Page"), &page, json!({}), ""),
+        (at("src/lazy.ts", 4, "late"), &page, json!({}), ""),
+        (
+            at("src/http.ts", 3, "Short"),
+            &[
+                "src/api.ts:2",
+                "src/api.ts:4",
+                "src/call.ts:1",
+                "src/call.ts:2",
+                "src/http.ts:2",
+                "src/http.ts:3",
+                "src/http.ts:4",
+            ],
+            json!({}),
+            "",
+        ),
+        // The definition is not reached from here, and nothing that is found is left out for it.
+        (
+            at("src/call.ts", 2, "Shorter"),
+            &["src/call.ts:1", "src/call.ts:2", "src/http.ts:4"],
+            json!({"src/http.ts": [2, 3]}),
+            "\"Shorter\" is another name for \"Short\", given in src/http.ts:4",
+        ),
+    ];
+    answers(&bench, &cases).await;
+    bench.end().await;
+}
+
+#[tokio::test]
 #[ignore = "needs gopls"]
 async fn real_gopls_counts_no_method_of_an_interface_that_is_not_met() {
     let core = "package core\n\n// Shout is heard.\nfunc Shout() {}\n\n\

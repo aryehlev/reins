@@ -169,6 +169,9 @@ tests![
     the_uses_under_every_name_are_listed,
     a_name_whose_other_uses_are_not_found_is_said,
     the_uses_of_something_else_are_not_added,
+    an_import_of_something_else_is_no_use,
+    the_uses_of_a_default_export_are_added,
+    a_question_that_harms_the_server_when_it_is_cancelled_is_not,
     what_gives_a_name_away_is_read_from_the_text,
     what_is_found_in_time_is_an_answer,
     a_file_that_changes_before_it_is_read_is_said,
@@ -3905,11 +3908,13 @@ async fn the_uses_under_every_name_are_listed() {
         ("Cargo.toml", ""),
         (
             "src/lib.rs",
-            "def cry weep sob yell\nmod one;\nmod two;\nmod three;\npub use one::cry as weep;\n",
+            "def cry weep sob yell bawl\nmod one;\nmod two;\nmod three;\npub use one::cry as weep;\n\
+             mod four;\n",
         ),
         ("src/one.rs", "use crate::weep as sob;\nsob\n"),
         ("src/two.rs", "use crate::cry as yell;\nyell\n"),
         ("src/three.rs", "use other::moan as wail;\nwail\n"),
+        ("src/four.rs", "use crate::{one::{self, sob as bawl}};\nbawl\n"),
     ];
     let bench = Bench::of(Kind::RustAnalyzer, &files).await;
     for (path, line, name) in [
@@ -3917,6 +3922,8 @@ async fn the_uses_under_every_name_are_listed() {
         ("src/lib.rs", 5, "weep"),
         ("src/one.rs", 2, "sob"),
         ("src/two.rs", 2, "yell"),
+        // Three names away from the one in the definition.
+        ("src/four.rs", 2, "bawl"),
     ] {
         let args = at(path, line, name);
         let answer = bench.ask("references", args).await.unwrap();
@@ -3924,7 +3931,8 @@ async fn the_uses_under_every_name_are_listed() {
         let all = ["src/lib.rs:1", "src/lib.rs:5", "src/two.rs:1"];
         assert_eq!(places(&items(&answer)), all, "{name}: {answer:#}");
         let beside = json!([
-            {"path": "src/one.rs", "lines": [1, 2]}, {"path": "src/two.rs", "lines": [2]},
+            {"path": "src/four.rs", "lines": [1, 2]}, {"path": "src/one.rs", "lines": [1, 2]},
+            {"path": "src/two.rs", "lines": [2]},
         ]);
         assert_eq!(answer["also_in"], beside, "{name}: {answer:#}");
     }
@@ -3964,17 +3972,17 @@ async fn a_name_whose_other_uses_are_not_found_is_said() {
     let files = [
         ("tsconfig.json", "{}"),
         ("a.ts", "export default def moan\ndef cry\n"),
-        ("b.ts", "import {\n  cry as weep,\n} from a\nuse weep\n"),
+        ("b.ts", "import {\n  cry as weep,\n} from \"a\"\nuse weep\n"),
         (
             "c.ts",
-            "import wail from a\nimport sob, { x } from a\nuse wail sob\n",
+            "import wail from \"a\"\nimport sob, { x } from \"a\"\nuse wail sob\n",
         ),
         ("d.ts", "use yell\nx = weep as yell\n"),
-        ("e.ts", "import moan from a\n"),
+        ("e.ts", "import moan from \"a\"\n"),
         ("f.ts", "module.exports = def roar\n"),
-        ("g.ts", "import roar from f\n"),
+        ("g.ts", "import roar from \"f\"\n"),
         ("i.ts", "export default howl\n"),
-        ("j.ts", "import howl from i\n"),
+        ("j.ts", "import howl from \"i\"\n"),
         // One declaration can stand for many files.
         ("k.d.ts", "def hum tune\n"),
         ("l.ts", "import hum as tune\n"),
@@ -4076,6 +4084,164 @@ async fn the_uses_of_something_else_are_not_added() {
         let all = ["src/a.rs:13", "src/lib.rs:1", "src/z.rs:2"];
         assert_eq!(places(&items(&answer)), all, "{name}: {answer:#}");
         assert_eq!(answer["also_in"], json!(beside), "{name}: {answer:#}");
+    }
+}
+
+async fn an_import_of_something_else_is_no_use() {
+    let at = |path: &str, line: usize, symbol: &str| json!({"path": path, "line": line, "symbol": symbol});
+    // `index` passes on what `a` has, but has a `cry` of its own. The server takes the imports of
+    // that for uses of the first one, and knows better where each of them leads to.
+    let files = [
+        ("tsconfig.json", "{}"),
+        ("src/a.ts", "def cry\n"),
+        ("src/index.ts", "export * from \"./a\";\ndef other\n"),
+        ("src/b.ts", "import { cry } from \"./index\";\nuse cry\n"),
+        (
+            "src/in/c.ts",
+            "import {\n  cry,\n} from \"../index\";\nuse cry\n",
+        ),
+        ("src/d.ts", "import { cry } from \"./a\";\nuse cry\n"),
+        ("src/e.ts", "export { cry } from \"./index\";\nuse cry\n"),
+        ("src/f.ts", "import { x } from \"./index\";\nuse cry\n"),
+    ];
+    let leads = [
+        ("src/b.ts:1", "src/index.ts:2"),
+        ("src/in/c.ts:2", "src/index.ts:2"),
+        ("src/e.ts:1", "src/index.ts:2"),
+    ];
+    let leads = leads.map(|(from, to)| (from.to_owned(), to.to_owned()));
+    let behaviour = Behaviour {
+        kind: Kind::TypeScript,
+        leads: leads.into(),
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour.clone(), json!({}), &files).await;
+    let answer = bench.ask("references", at("src/a.ts", 1, "cry")).await;
+    let answer = answer.unwrap();
+    assert_eq!(answer["complete"], true, "{answer:#}");
+    // What is only passed on has no name in that file.
+    let all = [
+        "src/a.ts:1",
+        "src/d.ts:1",
+        "src/d.ts:2",
+        "src/e.ts:2",
+        "src/f.ts:2",
+    ];
+    assert_eq!(places(&items(&answer)), all, "{answer:#}");
+    let beside = json!([
+        {"path": "src/b.ts", "lines": [1, 2]}, {"path": "src/e.ts", "lines": [1]},
+        {"path": "src/in/c.ts", "lines": [2, 4]},
+    ]);
+    assert_eq!(answer["also_in"], beside, "{answer:#}");
+    // The same import in several files is asked about once.
+    let peer = bench.peer(0).await;
+    let asked = peer.params("workspace/executeCommand").await;
+    let asked = asked.iter().map(|params| &params["arguments"]);
+    let asked = asked.filter(|arguments| arguments[0] == "definition");
+    let asked = asked.map(|arguments| arguments[1]["file"].as_str().unwrap());
+    let asked: Vec<&str> = asked.map(|file| file.rsplit('/').next().unwrap()).collect();
+    assert_eq!(asked, ["a.ts", "b.ts", "d.ts"]);
+
+    // What is asked about stays, and without an answer everything does.
+    let answer = bench.ask("references", at("src/b.ts", 2, "cry")).await;
+    let found = places(&items(&answer.unwrap()));
+    assert!(found.contains(&"src/b.ts:2".to_owned()), "{found:?}");
+    let behaviour = Behaviour {
+        holds: vec!["workspace/executeCommand definition src/b.ts".to_owned()],
+        ..behaviour
+    };
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let cancel = CancelToken::new();
+    let args = at("src/a.ts", 1, "cry");
+    let asked = ask_within(
+        4_000,
+        &bench.servers,
+        &bench.workspace,
+        "references",
+        args,
+        cancel,
+    );
+    let answer = asked.await.unwrap();
+    assert_eq!(answer["complete"], false, "{answer:#}");
+    let said = "had no time to see where the imports lead to, so uses of something else can be";
+    assert!(note(&answer).contains(said), "{answer:#}");
+    assert!(places(&items(&answer)).contains(&"src/b.ts:2".to_owned()));
+
+    // Without the definition among the places nothing can be told from where an import leads to.
+    let files = [
+        ("tsconfig.json", "{}"),
+        ("a.ts", "def cry\n"),
+        ("b.ts", "import { cry as weep } from \"./a\";\nuse weep\n"),
+        ("c.ts", "import { weep } from \"./b\";\nuse weep\n"),
+        ("d.ts", "def moan\n"),
+    ];
+    let behaviour = Behaviour {
+        kind: Kind::TypeScript,
+        leads: [("c.ts:1".to_owned(), "a.ts:1".to_owned())].into(),
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let answer = bench.ask("references", at("b.ts", 2, "weep")).await;
+    let answer = answer.unwrap();
+    assert!(note(&answer).starts_with("\"weep\" is another name for \"cry\""));
+    let all = ["b.ts:1", "b.ts:2", "c.ts:1", "c.ts:2"];
+    assert_eq!(places(&items(&answer)), all, "{answer:#}");
+}
+
+async fn the_uses_of_a_default_export_are_added() {
+    let at = |path: &str, line: usize, symbol: &str| json!({"path": path, "line": line, "symbol": symbol});
+    // Asked about `cry` the server does not list what uses the default export.
+    let files = [
+        ("tsconfig.json", "{}"),
+        ("a.ts", "def cry\nexport default cry;\n"),
+        ("b.ts", "import weep from \"a\"\nuse weep\n"),
+        ("c.ts", "a.default\n"),
+    ];
+    let behaviour = Behaviour {
+        kind: Kind::TypeScript,
+        leads: [("a.ts:2".to_owned(), "a.ts:1".to_owned())].into(),
+        ..Behaviour::default()
+    };
+    let bench = Bench::new(behaviour, json!({}), &files).await;
+    let found = bench.all("references", at("a.ts", 1, "cry")).await;
+    let all = ["a.ts:1", "a.ts:2", "a.ts:2", "b.ts:1", "b.ts:2", "c.ts:1"];
+    assert_eq!(places(&found), all);
+    // Asked at the `default` it lists only that, and says that `cry` is defined there.
+    let found = bench.all("references", at("c.ts", 1, "default")).await;
+    assert_eq!(places(&found), all);
+}
+
+async fn a_question_that_harms_the_server_when_it_is_cancelled_is_not() {
+    let args = json!({"path": "a.py", "line": 1, "symbol": "cry"});
+    for (kind, cancelled) in [(Kind::Pyright, false), (Kind::Plain, true)] {
+        let behaviour = Behaviour {
+            kind,
+            holds: vec!["textDocument/references".to_owned()],
+            ..Behaviour::default()
+        };
+        let bench = Bench::new(behaviour, json!({}), &project(kind)).await;
+        let mut args = args.clone();
+        args["path"] = format!("a.{}", bench.extension).into();
+        let cancel = CancelToken::new();
+        let asked = tokio::spawn(ask_within(
+            60_000,
+            &bench.servers,
+            &bench.workspace,
+            "references",
+            args.clone(),
+            cancel.clone(),
+        ));
+        let peer = bench.peer(0).await;
+        peer.received("textDocument/references", 1).await;
+        cancel.cancel();
+        asked.await.unwrap().unwrap_err();
+        // Whatever is told about it comes before the next question.
+        bench
+            .ask("symbols", json!({"path": args["path"]}))
+            .await
+            .unwrap();
+        let told = peer.params("$/cancelRequest").await.len();
+        assert_eq!(told, usize::from(cancelled), "{kind:?}");
     }
 }
 

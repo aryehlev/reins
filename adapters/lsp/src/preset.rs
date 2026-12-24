@@ -99,6 +99,8 @@ pub(crate) struct Traits {
     pub restarts: bool,
     pub open: Open,
     pub diagnostics: Diagnostics,
+    /// The requests it is not told to give up, because it takes harm from that.
+    pub kept: &'static [&'static str],
     /// How many symbols a search returns at most, without saying that it left some out.
     pub symbol_limit: usize,
     /// Whether its search for a name leaves out what the outline of a file has: fields and what is
@@ -128,6 +130,7 @@ pub(crate) static GENERIC: Traits = Traits {
     restarts: false,
     open: Open::Always,
     diagnostics: Diagnostics::Offered,
+    kept: &[],
     symbol_limit: usize::MAX,
     outlines: false,
 };
@@ -170,6 +173,7 @@ static RUST_ANALYZER: Traits = Traits {
     restarts: false,
     open: Open::Changed,
     diagnostics: Diagnostics::Flycheck,
+    kept: &[],
     symbol_limit: 1000,
     outlines: true,
 };
@@ -196,6 +200,7 @@ static GOPLS: Traits = Traits {
     restarts: false,
     open: Open::Never,
     diagnostics: Diagnostics::Pull,
+    kept: &[],
     symbol_limit: 100,
     outlines: false,
 };
@@ -214,6 +219,9 @@ static PYRIGHT: Traits = Traits {
     // Diagnostics of a file that is not open are empty without a sign.
     open: Open::ForDiagnostics,
     diagnostics: Diagnostics::Pull,
+    // One that is cancelled while it begins makes it refuse all that come after it. A new one
+    // ends the one before by itself.
+    kept: &["textDocument/references"],
     symbol_limit: usize::MAX,
     outlines: true,
 };
@@ -248,6 +256,7 @@ static TYPESCRIPT: Traits = Traits {
     restarts: false,
     open: Open::Always,
     diagnostics: Diagnostics::TsServer,
+    kept: &[],
     symbol_limit: 1000,
     outlines: false,
 };
